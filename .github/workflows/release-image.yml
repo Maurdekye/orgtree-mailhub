@@ -13,8 +13,12 @@
 #   - then, on each platform, the published <v> is pulled (anonymously when
 #     the package is public), checked to be the release's image by config
 #     digest, started on PostgreSQL 18, and /healthz must answer its version.
-# The tag must match hub/Cargo.toml's version. Nothing runs for a draft: it
-# starts when the release is published. Re-run or backfill a published release:
+# From 2.6.1 on, release.yml builds, smokes and attaches the images to the DRAFT, so a
+# published release already holds them: then nothing is rebuilt or attached here, the
+# release's own archives are checked against SHA256SUMS and build-info-docker.json and
+# pushed. A release without them (2.6.0 and older, or a backfill) is built and attached as
+# before. The tag must match hub/Cargo.toml's version. Nothing runs for a draft: it
+# starts when the release is published (or tools/publish-release.mjs dispatches it). Re-run or backfill a published release:
 #   gh workflow run release-image.yml -R Maurdekye/orgtree-mailhub -f tag=v2.5.0
 # index_only=true (for a release published before the OCI index): builds, attaches and uploads nothing; the
 # existing <v>-amd64 and <v>-arm64 images are kept as they are (optionally re-pointed with amd64_manifest and
@@ -58,6 +62,7 @@ jobs:
       sha: ${{ steps.r.outputs.sha }}
       version: ${{ steps.r.outputs.version }}
       prerelease: ${{ steps.r.outputs.prerelease }}
+      prebuilt: ${{ steps.r.outputs.prebuilt }}
     env:
       TAG: ${{ inputs.tag || github.event.release.tag_name }}
       GH_TOKEN: ${{ github.token }}
@@ -65,26 +70,33 @@ jobs:
       - name: The release, its commit and version
         id: r
         run: |
-          json="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName)"
+          json="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName,assets)"
           [ "$(jq -r .isDraft <<<"$json")" = false ] || { echo "::error::$TAG is a draft: publish it first"; exit 1; }
           sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
           version="$(gh api "repos/$GITHUB_REPOSITORY/contents/hub/Cargo.toml?ref=$sha" --jq .content | base64 -d \
             | tr -d '\r' | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n1)"
           [ "v$version" = "$TAG" ] || { echo "::error::$TAG is not hub/Cargo.toml's version ($version) at $sha"; exit 1; }
           prerelease="$(jq -r .isPrerelease <<<"$json")"
-          { echo "tag=$TAG"; echo "sha=$sha"; echo "version=$version"; echo "prerelease=$prerelease"; } >> "$GITHUB_OUTPUT"
-          echo "$TAG = $sha, version $version, prerelease $prerelease"
+          # release.yml (2.6.1 on) put both images and build-info-docker.json in the draft
+          have="$(jq -r '.assets[].name' <<<"$json")"
+          prebuilt=true
+          for f in "orgtree-mailhub-$version-docker-amd64.tar.gz" "orgtree-mailhub-$version-docker-arm64.tar.gz" build-info-docker.json; do
+            grep -qxF "$f" <<<"$have" || prebuilt=false
+          done
+          { echo "tag=$TAG"; echo "sha=$sha"; echo "version=$version"; echo "prerelease=$prerelease"; echo "prebuilt=$prebuilt"; } >> "$GITHUB_OUTPUT"
+          echo "$TAG = $sha, version $version, prerelease $prerelease, images already in the release: $prebuilt"
 
   build:
     needs: resolve
-    if: ${{ !inputs.index_only }}
+    if: ${{ !inputs.index_only && needs.resolve.outputs.prebuilt != 'true' }}
     uses: ./.github/workflows/build-image.yml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
   publish:
     needs: [resolve, build]
-    if: ${{ !inputs.index_only }}
+    # build is skipped when the release already holds the images
+    if: ${{ !cancelled() && !inputs.index_only && needs.resolve.result == 'success' && (needs.build.result == 'success' || needs.resolve.outputs.prebuilt == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -95,6 +107,7 @@ jobs:
       SHA: ${{ needs.resolve.outputs.sha }}
       VERSION: ${{ needs.resolve.outputs.version }}
       PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+      PREBUILT: ${{ needs.resolve.outputs.prebuilt }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -103,12 +116,32 @@ jobs:
           sparse-checkout: .github/ci
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.PREBUILT != 'true'
         with:
           pattern: docker-image-*
           path: dist
           merge-multiple: true
 
+      - name: The images already in the release, checked against SHA256SUMS and build-info-docker.json
+        if: env.PREBUILT == 'true'
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -D dist -p SHA256SUMS -p build-info-docker.json \
+            -p "orgtree-mailhub-$VERSION-docker-amd64.tar.gz" -p "orgtree-mailhub-$VERSION-docker-arm64.tar.gz"
+          cd dist
+          grep -E "  (orgtree-mailhub-.*-docker-(amd64|arm64)[.]tar[.]gz|build-info-docker[.]json)\$" SHA256SUMS > image-sums
+          [ "$(wc -l < image-sums)" = 3 ] || { echo "::error::SHA256SUMS does not list both images and build-info-docker.json"; exit 1; }
+          sha256sum -c image-sums
+          [ "$(jq -r .version build-info-docker.json)" = "$VERSION" ] && [ "$(jq -r .commit build-info-docker.json)" = "$SHA" ] \
+            || { echo "::error::build-info-docker.json does not name $VERSION at $SHA"; exit 1; }
+          # publish.sh push reads image-<arch>.json, as build-image.yml writes it
+          for a in amd64 arm64; do
+            jq --arg a "$a" '.platforms[$a] + {arch: $a}' build-info-docker.json > "image-$a.json"
+            [ "$(jq -r .sha256 "image-$a.json")" = "$(sha256sum "$(jq -r .file "image-$a.json")" | cut -d' ' -f1)" ] \
+              || { echo "::error::the $a archive is not the one build-info-docker.json records"; exit 1; }
+          done
+
       - name: build-info-docker.json
+        if: env.PREBUILT != 'true'
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/orgtree-mailhub"
           for a in amd64 arm64; do
@@ -124,6 +157,7 @@ jobs:
           cat dist/build-info-docker.json
 
       - name: Attach to the release, and their lines to SHA256SUMS
+        if: env.PREBUILT != 'true'
         run: |
           files=("orgtree-mailhub-$VERSION-docker-amd64.tar.gz" "orgtree-mailhub-$VERSION-docker-arm64.tar.gz" build-info-docker.json)
           mkdir -p sums

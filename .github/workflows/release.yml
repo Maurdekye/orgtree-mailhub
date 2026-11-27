@@ -1,0 +1,268 @@
+# Mail hub release: one pushed tag in, one complete, checked DRAFT GitHub release out. Never publishes.
+#
+#   resolve  the tag is hub/Cargo.toml's version and docs/release-notes-<v>.md exists
+#   hubtool  tools/hubtool-assets.py: hubtool.py and both one-line installers as committed at the
+#            tag, and their SHA256SUMS lines (the installers must name that hubtool.py)
+#   build    build-image.yml: the Docker image for linux/amd64 and linux/arm64, each smoked
+#   stage    build-info-docker.json, the whole asset set, and SHA256SUMS over all of it
+#   draft    `gh release create --draft` with every asset, then the draft itself is re-read
+#            and checked (every asset against SHA256SUMS, nothing missing or extra, the build
+#            info naming the tag's commit). Green = "draft ready".
+#
+# Publishing is one manual command for every app's ready draft together (Orgtree's
+# tools/publish-release.mjs); a red draft job leaves the draft, never public. Publishing
+# starts release-image.yml, which pushes the images already in the release to GHCR (no
+# rebuild) and verifies them. The README's one-line installers read the LATEST release,
+# which a draft never is.
+#
+# Modes. A pushed tag v2.6.1 (or v2.6.1-beta.1) is a real release. A manual run is a test:
+# the same jobs, no release; the staged assets are the run's artifact. With draft=true it
+# also rehearses the draft: a tagless draft named ci-test-draft-<run id>, checked the same
+# way and deleted at the end (keep_draft=true leaves it). It never pushes a tag.
+# How to cut, check and publish a release: docs/OPERATIONS.md, "Releases".
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Tag or commit to build as a test (no release)
+        type: string
+        required: true
+      draft:
+        description: Also rehearse the draft (a tagless, hidden draft, checked like a real one)
+        type: boolean
+        default: false
+      keep_draft:
+        description: With draft, leave the rehearsal draft instead of deleting it
+        type: boolean
+        default: false
+
+permissions: {contents: read}
+
+concurrency:
+  group: release-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Check the tag, version and notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.r.outputs.mode }}
+      tag: ${{ steps.r.outputs.tag }}
+      version: ${{ steps.r.outputs.version }}
+      sha: ${{ steps.r.outputs.sha }}
+      prerelease: ${{ steps.r.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - id: r
+        # Only a pushed tag is a release; a manual run is a test even when started from a tag.
+        env:
+          MODE: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'release' || 'test' }}
+          TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          version="$(tr -d '\r' < hub/Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n1)"
+          tag="${TAG:-v$version}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta)\.[0-9]+)?$ ]] \
+            || { echo "::error::a mail hub release tag looks like v2.6.1 or v2.6.1-beta.1, got '$tag'"; exit 1; }
+          [ "$tag" = "v$version" ] || { echo "::error::$tag is not hub/Cargo.toml's version ($version)"; exit 1; }
+          notes="docs/release-notes-$version.md"
+          if [ -s "$notes" ]; then echo "ok   $notes"
+          elif [ "$MODE" = release ]; then echo "::error::$notes is missing or empty: the draft's body comes from it"; exit 1
+          else echo "::warning::$notes is missing (fine for a test run)"; fi
+          prerelease=false; [[ "$version" == *-* ]] && prerelease=true
+          sha="$(git rev-parse HEAD)"
+          { echo "mode=$MODE"; echo "tag=$tag"; echo "version=$version"; echo "sha=$sha"; echo "prerelease=$prerelease"; } >> "$GITHUB_OUTPUT"
+          echo "$MODE $tag = $sha (prerelease $prerelease)"
+
+  hubtool:
+    name: The one-line installer's assets
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: hubtool.py, install-hubtool.ps1, install-hubtool.sh and their SHA256SUMS lines
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: python3 tools/hubtool-assets.py dist "$SHA" && ls -la dist && cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hubtool-assets
+          path: dist/*
+          if-no-files-found: error
+
+  build:
+    needs: resolve
+    uses: ./.github/workflows/build-image.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  stage:
+    needs: [resolve, hubtool, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-image-*
+          path: images
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hubtool-assets
+          path: dist
+      - name: build-info-docker.json, the asset set and SHA256SUMS
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/orgtree-mailhub"
+          for a in amd64 arm64; do
+            f="images/$(jq -r .file "images/image-$a.json")"
+            [ "$f" = "images/orgtree-mailhub-$VERSION-docker-$a.tar.gz" ] || { echo "::error::unexpected $a file $f"; exit 1; }
+            [ "$(jq -r .sha256 "images/image-$a.json")" = "$(sha256sum "$f" | cut -d' ' -f1)" ] \
+              || { echo "::error::the $a image file is not the one built"; exit 1; }
+            mv "$f" dist/
+          done
+          # the same build-info-docker.json release-image.yml has always attached
+          jq -n --arg v "$VERSION" --arg c "$SHA" --arg i "$image" \
+            --slurpfile a images/image-amd64.json --slurpfile b images/image-arm64.json \
+            '{version: $v, commit: $c, image: $i, platforms: {amd64: ($a[0] | del(.arch)), arm64: ($b[0] | del(.arch))}}' \
+            > dist/build-info-docker.json
+          cd dist
+          # hubtool-assets.py wrote the hubtool lines; they stay byte for byte, the image lines follow
+          sha256sum "orgtree-mailhub-$VERSION-docker-amd64.tar.gz" "orgtree-mailhub-$VERSION-docker-arm64.tar.gz" build-info-docker.json >> SHA256SUMS
+          have="$(ls | sort | tr '\n' ' ')"
+          want="$(printf '%s\n' SHA256SUMS hubtool.py install-hubtool.ps1 install-hubtool.sh build-info-docker.json \
+            "orgtree-mailhub-$VERSION-docker-amd64.tar.gz" "orgtree-mailhub-$VERSION-docker-arm64.tar.gz" | sort | tr '\n' ' ')"
+          [ "$have" = "$want" ] || { echo "::error::staged [$have], expected [$want]"; exit 1; }
+          sha256sum -c SHA256SUMS
+          [ "$(wc -l < SHA256SUMS)" = 6 ] || { echo "::error::SHA256SUMS should list 6 files"; exit 1; }
+          {
+            echo "### Mail hub $VERSION"
+            echo
+            echo '| file | bytes | sha256 |'
+            echo '|---|---:|---|'
+            for f in *; do echo "| $f | $(stat -c %s "$f") | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ needs.resolve.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+
+  # The only job with write access. It uploads exactly what `stage` checked, as a draft,
+  # and checks the draft. Publishing is a separate manual command (docs/OPERATIONS.md).
+  draft:
+    if: needs.resolve.outputs.mode == 'release' || inputs.draft
+    needs: [resolve, stage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ needs.resolve.outputs.mode }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      # a rehearsal's draft gets a name no version tag can have, and creates no tag
+      DRAFT_TAG: ${{ needs.resolve.outputs.mode == 'release' && needs.resolve.outputs.tag || format('ci-test-draft-{0}', github.run_id) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          sparse-checkout: docs
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ needs.resolve.outputs.tag }}
+          path: dist
+      - name: Create the draft release
+        id: create
+        run: |
+          ls -la dist
+          drafts() {
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq "[.[] | select(.draft and .tag_name == \"$DRAFT_TAG\") | .id] | .[]"
+          }
+          # A re-run after a red check finds the draft it left: never a second one.
+          if [ -n "$(drafts)" ]; then
+            echo "::error::a draft $DRAFT_TAG already exists (left by an earlier run): check it, or delete it (gh release delete $DRAFT_TAG --repo $GITHUB_REPOSITORY --yes keeps the tag), then re-run"
+            exit 1
+          fi
+          if [ "$MODE" = release ]; then
+            target=(--verify-tag)
+            notes="docs/release-notes-$VERSION.md"
+            title="Mail hub $VERSION"
+          else
+            target=(--target "$SHA")
+            notes="$RUNNER_TEMP/notes.md"
+            title="TEST Mail hub $VERSION"
+            echo "Rehearsal draft of Mail hub $VERSION at $SHA (run $GITHUB_RUN_ID). Never published." > "$notes"
+          fi
+          gh release create "$DRAFT_TAG" --repo "$GITHUB_REPOSITORY" --draft "${target[@]}" \
+            --prerelease="$PRERELEASE" --title "$title" --notes-file "$notes" dist/*
+          # the API finds no draft by its tag, so it is looked up in the list
+          id="$(drafts)"
+          if [ -z "$id" ] || [ "$(echo "$id" | wc -l)" != 1 ]; then echo "::error::expected one draft $DRAFT_TAG, found [$id]"; exit 1; fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Check the draft (every asset re-read from GitHub)
+        env:
+          DRAFT_ID: ${{ steps.create.outputs.id }}
+        run: |
+          mkdir check && cd check
+          gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" > release.json
+          [ "$(jq -r .draft release.json)" = true ] || { echo "::error::the release is no longer a draft"; exit 1; }
+          [ "$(jq -r .prerelease release.json)" = "$PRERELEASE" ] || { echo "::error::prerelease flag is not $PRERELEASE"; exit 1; }
+          jq -r '.assets[] | "\(.id) \(.name) \(.size)"' release.json | while read -r aid name size; do
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$aid" > "$name"
+            [ "$(stat -c %s "$name")" = "$size" ] || { echo "::error::$name: $(stat -c %s "$name") bytes, the release says $size"; exit 1; }
+            echo "ok   $name ($size bytes)"
+          done
+          have="$(ls | grep -vx release.json | sort | tr '\n' ' ')"
+          want="$(ls ../dist | sort | tr '\n' ' ')"
+          [ "$have" = "$want" ] || { echo "::error::the draft holds [$have], staged [$want]"; exit 1; }
+          sha256sum -c SHA256SUMS
+          cmp SHA256SUMS ../dist/SHA256SUMS
+          [ "$(jq -r .version build-info-docker.json)" = "$VERSION" ] && [ "$(jq -r .commit build-info-docker.json)" = "$SHA" ] \
+            || { echo "::error::build-info-docker.json does not name $VERSION at $SHA"; exit 1; }
+          echo "the draft of $TAG is complete and correct"
+      - name: Draft ready
+        if: env.MODE == 'release'
+        run: |
+          {
+            echo "### Mail hub $VERSION: draft ready"
+            echo
+            echo "Every asset matches SHA256SUMS, and both images are in it. Nothing is public yet."
+            echo "Publish it together with the other apps' ready drafts: \`node tools/publish-release.mjs mailhub=$VERSION ...\` in the Orgtree repository (docs/OPERATIONS.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: NOT published, draft left
+        if: failure() && env.MODE == 'release'
+        run: |
+          {
+            echo "### Mail hub $VERSION: NOT published, draft left"
+            echo
+            echo "A step of the draft job failed, so the release is NOT ready. It stays a draft that only the repository's members can see."
+            echo "Fix the cause, delete the draft (\`gh release delete $TAG --repo $GITHUB_REPOSITORY --yes\` keeps the tag), then re-run the failed jobs."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Delete the rehearsal draft
+        if: always() && env.MODE == 'test' && steps.create.outputs.id != '' && !inputs.keep_draft
+        env:
+          DRAFT_ID: ${{ steps.create.outputs.id }}
+        run: |
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID"
+          echo "### Rehearsal draft $DRAFT_TAG checked and deleted (no tag was created)" >> "$GITHUB_STEP_SUMMARY"
