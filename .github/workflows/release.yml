@@ -18,13 +18,15 @@
 # Modes. A pushed tag v2.6.1 (or v2.6.1-beta.1) is a real release. A manual run is a test:
 # the same jobs, no release; the staged assets are the run's artifact. With draft=true it
 # also rehearses the draft: a tagless draft named ci-test-draft-<run id>, checked the same
-# way and deleted at the end (keep_draft=true leaves it). It never pushes a tag.
+# way and deleted at the end (keep_draft=true leaves it); a push to ci-test/mailhub-release-draft does the same.
+# It never pushes a tag.
 # How to cut, check and publish a release: docs/OPERATIONS.md, "Releases".
 name: release
 
 on:
   push:
     tags: ['v*']
+    branches: ['ci-test/mailhub-release-draft']   # a test that also rehearses the draft (as draft=true)
   workflow_dispatch:
     inputs:
       ref:
@@ -166,7 +168,7 @@ jobs:
   # The only job with write access. It uploads exactly what `stage` checked, as a draft,
   # and checks the draft. Publishing is a separate manual command (docs/OPERATIONS.md).
   draft:
-    if: needs.resolve.outputs.mode == 'release' || inputs.draft
+    if: needs.resolve.outputs.mode == 'release' || inputs.draft || github.ref == 'refs/heads/ci-test/mailhub-release-draft'
     needs: [resolve, stage]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
