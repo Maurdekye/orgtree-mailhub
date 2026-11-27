@@ -279,27 +279,41 @@ tests/requirements.txt`).
 ## Releases
 
 Every release, from 2.5.0 on, carries the one-line installer's assets and the
-official container image. The recipe, once the release commit is tagged
-`v<version>` and `hub/Cargo.toml` says `<version>`:
+official container image. From 2.6.1 on, GitHub Actions builds all of it into a
+DRAFT before anything is public (USER 2026-11-27 m83564ad801f0, mabde2ca29ca3):
 
-```sh
-python tools/hubtool-assets.py dist v<version>          # hubtool.py, both installers, SHA256SUMS
-gh release create v<version> --draft --title "Mail hub <version>" --notes-file <notes> dist/*
-# review the draft, then publish it (with the user's OK):
-gh release edit v<version> --draft=false [--prerelease]
-```
+1. Bump `hub/Cargo.toml` (and `Cargo.lock`) to `<version>`, add
+   `docs/release-notes-<version>.md` (the release's text), commit, push to `main`.
+2. Tag the commit `v<version>` (or `v<version>-beta.N`) and push the tag. The user's go
+   to publish comes before this; Orgtree's and Hubchat's tags can be pushed at the same
+   time, since no app waits for another's CI.
+3. `.github/workflows/release.yml` runs: it checks the tag against `hub/Cargo.toml` and
+   the notes file; writes the hubtool assets as committed at the tag
+   (`tools/hubtool-assets.py`); builds and smokes the image for linux/amd64 and
+   linux/arm64, each on its own native runner (`build-image.yml`,
+   `.github/ci/image/smoke.sh`: a fresh PostgreSQL 18 and volume, healthy, `/healthz`
+   ok with the version, `docker stop` exits 0); writes `build-info-docker.json` and one
+   `SHA256SUMS` over all seven files; creates the draft with every one of them; and
+   re-reads the draft from GitHub to check each file against `SHA256SUMS`. Green means
+   **draft ready**. If any step fails, the summary says **NOT published, draft left**:
+   delete the draft (`gh release delete v<version> -R Maurdekye/orgtree-mailhub --yes`
+   keeps the tag), fix the cause and re-run.
+4. Publish every app's ready draft with one command, from the Orgtree repository:
+   `node tools/publish-release.mjs mailhub=<version> ...` (Orgtree's
+   docs/ci-release.md, "Publishing"). It checks every named draft first and publishes
+   nothing unless all are ready. A stable version becomes "latest" (the README's
+   one-line installers read it); a prerelease never does.
 
 Publishing starts `.github/workflows/release-image.yml` (nothing runs for a
-draft). It checks that the tag is `hub/Cargo.toml`'s version, builds the tag's
-commit with the `Dockerfile` for linux/amd64 and linux/arm64, each on its own
-native GitHub runner (`build-image.yml`), and smokes each image
-(`.github/ci/image/smoke.sh`: a fresh PostgreSQL 18 and volume, healthy,
-`/healthz` ok with the version, `docker stop` exits 0). Then it:
+draft; the publish command dispatches it if the publish event did not start it).
+It checks that the tag is `hub/Cargo.toml`'s version. When the release already holds
+both image archives and `build-info-docker.json` (2.6.1 on), it rebuilds nothing:
+it checks those files against `SHA256SUMS` and `build-info-docker.json` and pushes
+exactly them. A release without them (2.6.0 and older, or a backfill) is built and
+smoked as above, and the run attaches `orgtree-mailhub-<v>-docker-amd64.tar.gz`,
+`-arm64.tar.gz` and `build-info-docker.json` and appends their lines to `SHA256SUMS`
+(the hubtool lines stay as they are; a re-run replaces only its own lines). Then it:
 
-- attaches `orgtree-mailhub-<v>-docker-amd64.tar.gz`, `-arm64.tar.gz` and
-  `build-info-docker.json` to the release and appends their lines to
-  `SHA256SUMS` (the hubtool lines stay as they are; a re-run replaces only its own
-  lines);
 - pushes `ghcr.io/maurdekye/orgtree-mailhub:<v>-amd64` and `:<v>-arm64`, the
   two-platform `:<v>`, and `:latest` for a stable release only (never for a
   prerelease), with the run's own `GITHUB_TOKEN` (`packages: write`; no other
@@ -345,7 +359,8 @@ python tools/hubtool-assets.py dist <tag>     # the assets as committed at <tag>
 gh release upload <tag> dist/*                # hubtool.py, both installers, SHA256SUMS
 ```
 
-Upload them before publishing (the recipe above does it at `gh release create`):
+`release.yml` puts them in every draft. For a hand-made release, upload them before
+publishing:
 `release-image.yml` appends its lines to the `SHA256SUMS` it finds, and a later
 upload of the hubtool `SHA256SUMS` would drop them (`gh release upload` refuses to
 overwrite unless `--clobber`; if you had to, re-run `release-image.yml`).
