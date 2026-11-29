@@ -260,6 +260,7 @@ enum Route {
     Receipts,
     Upload,
     Download,
+    AttachmentCopy,
     Roster,
     Profile,
     Picture,
@@ -364,6 +365,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/send" => (Send, Method::POST),
         "/api/receipts" => (Receipts, Method::POST),
         "/api/attachments" => (Upload, Method::POST),
+        "/api/attachments/copy" => (AttachmentCopy, Method::POST),
         "/api/roster" => (Roster, Method::GET),
         "/api/profile" => (Profile, Method::POST),
         "/api/sync" => (Sync, Method::POST),
@@ -585,6 +587,7 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         }
         Route::Upload => files::upload(hub, req).await,
         Route::Download => files::download(hub, req).await,
+        Route::AttachmentCopy => files::copy(hub, req).await,
         Route::Health => ops::healthz(hub, req.on_door).await,
         Route::Index => Ok(ops::index()),
         Route::UiData => ops::ui_data(hub).await,

@@ -1,5 +1,17 @@
 # Mail hub development invariants
 
+- 2026-11-29: Copying a stored file (feature `attachment-copy`, 2.6.1, no
+  schema change; docs/v2-additions.md "Copying a stored file").
+  `POST /api/attachments/copy` gives whoever may DOWNLOAD an attachment a new
+  unbound one of their own (a hard link to the same bytes). Who may read an
+  attachment is decided in ONE place, `files::readable`, for download and
+  copy alike: a rule added to one must reach the other. The copy is an
+  ordinary attachment afterwards, so send, delete and the sweep are untouched.
+  A blob is never rewritten in place: links share its bytes. [decided: user
+  2026-11-29 17:44Z via Orgtree docket
+  forward-a-message-to-another-chat-orgtree-chats-p, coordinator m25358fcfd0d0;
+  verified: hub/src/api/files.rs, api/mod.rs, api/ops.rs;
+  tests/attachment_copy.rs]
 - 2026-11-29: Profile times (feature `profile_at`, 2.6.1, schema 18;
   docs/v2-additions.md "Profile times"). EVERY write of a profile field goes
   through `profile_times::decide` (register) or `decide_edit` (profile

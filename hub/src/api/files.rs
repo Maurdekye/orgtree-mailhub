@@ -1,6 +1,6 @@
 //! Attachments: a streamed upload owned by its uploader, bound to one
 //! message by a send, downloadable by the uploader and by that message's
-//! recipient. The bytes never sit in memory whole: an upload goes to disk
+//! recipient, who may each also take a copy of their own to send on. The bytes never sit in memory whole: an upload goes to disk
 //! chunk by chunk, a download streams from the file.
 
 use std::sync::Arc;
@@ -82,29 +82,85 @@ pub async fn download(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let c = hub.db.get().await?;
+    let file = readable(&c, &slugs, &aid).await?;
+    drop(c);
+    let Some(path) = blobs::blob_path(&hub.cfg.blob_dir(), &aid) else { return refuse(StatusCode::GONE, "blob expired") };
+    serve_file(RangeAsk::of(req), &path, Some(&file.name), "application/octet-stream").await
+}
+
+/// An attachment the caller may read, and as which of its addresses.
+struct Readable {
+    name: String,
+    reader: String,
+}
+
+/// Who may read an attachment: its owner, or the recipient of the message it
+/// is bound to. The ONE rule, for a download and for a copy alike
+/// (`attachment-copy`): 404 for an unknown id, 403 for anyone else.
+async fn readable(c: &impl deadpool_postgres::GenericClient, slugs: &[String], aid: &str) -> ApiResult<Readable> {
     let row = if aid.contains('\0') {
         None
     } else {
-        db::query_opt(&c, "SELECT owner_slug, name, message_id FROM attachments WHERE id = $1", &[&aid]).await?
+        db::query_opt(c, "SELECT owner_slug, name, message_id FROM attachments WHERE id = $1", &[&aid]).await?
     };
     let Some(row) = row else { return refuse(StatusCode::NOT_FOUND, "no such attachment") };
     let owner: String = row.get(0);
     let name: String = row.get(1);
     let message: Option<String> = row.get(2);
-    let mut allowed = slugs.contains(&owner);
-    if !allowed {
-        if let Some(mid) = message.filter(|m| !m.is_empty()) {
-            if let Some(m) = db::query_opt(&c, "SELECT to_slug FROM messages WHERE id = $1", &[&mid]).await? {
-                allowed = slugs.contains(&m.get::<_, String>(0));
+    if slugs.contains(&owner) {
+        return Ok(Readable { name, reader: owner });
+    }
+    if let Some(mid) = message.filter(|m| !m.is_empty()) {
+        if let Some(m) = db::query_opt(c, "SELECT to_slug FROM messages WHERE id = $1", &[&mid]).await? {
+            let to: String = m.get(0);
+            if slugs.contains(&to) {
+                return Ok(Readable { name, reader: to });
             }
         }
     }
-    drop(c);
-    if !allowed {
-        return refuse(StatusCode::FORBIDDEN, "not yours");
+    refuse(StatusCode::FORBIDDEN, "not yours")
+}
+
+/// `POST /api/attachments/copy` (feature `attachment-copy`, v2.6.1): whoever
+/// may download `from` gets a new attachment of their own with the same name
+/// and bytes, bound to no message, to send on like an upload. Forwarding a
+/// file then needs no bytes on the forwarder's device. The new file is a hard
+/// link to the stored one (a blob is never rewritten), or a copy where the
+/// file system refuses a link.
+#[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
+pub async fn copy(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let body = req.json_object_strict_max(4096).await?;
+    let slugs = authed(hub, req).await?;
+    if slugs.is_empty() {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
-    let Some(path) = blobs::blob_path(&hub.cfg.blob_dir(), &aid) else { return refuse(StatusCode::GONE, "blob expired") };
-    serve_file(RangeAsk::of(req), &path, Some(&name), "application/octet-stream").await
+    let Some(from) = body.get("from").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "from: an attachment id");
+    };
+    let c = hub.db.get().await?;
+    let file = readable(&c, &slugs, from).await?;
+    let dir = hub.cfg.blob_dir();
+    let Some(source) = blobs::blob_path(&dir, from) else { return refuse(StatusCode::GONE, "blob expired") };
+    let aid = uuid::Uuid::new_v4().simple().to_string();
+    // the guard removes what this call wrote unless the row came to exist
+    let mut files = UploadFiles { partial: dir.join(format!("{aid}.part")), final_path: dir.join(&aid), committed: false };
+    if tokio::fs::hard_link(&source, &files.final_path).await.is_err() {
+        match tokio::fs::copy(&source, &files.partial).await {
+            Ok(_) => tokio::fs::rename(&files.partial, &files.final_path).await?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return refuse(StatusCode::GONE, "blob expired"),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let size = tokio::fs::metadata(&files.final_path).await?.len();
+    db::execute(
+        &c,
+        "INSERT INTO attachments (id, owner_slug, name, bytes, created_at) VALUES ($1, $2, $3, $4, $5)",
+        &[&aid, &file.reader, &file.name, &(size as i64), &clock::now()],
+    )
+    .await?;
+    files.committed = true;
+    mark_seen(hub, &c, std::slice::from_ref(&file.reader)).await?;
+    ok(json!({ "id": aid, "bytes": size, "name": file.name }))
 }
 
 /// The request's Range and If-Range, read before the response is built (the

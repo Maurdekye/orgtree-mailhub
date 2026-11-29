@@ -1060,6 +1060,35 @@ name shows as the ID). Now each field keeps its newest value.
 - `/healthz` lists `profile_at`. Schema 18 is one-way: a hub without it refuses
   the database (docs/OPERATIONS.md).
 
+## Copying a stored file (feature `attachment-copy`, v2.6.1)
+
+Forwarding a file should not need its bytes on the forwarder's device. An
+attachment is bound to one message and only its owner may send it, so a
+client that forwards asks the hub for a copy of its own first, and sends that
+like any upload.
+
+- `POST /api/attachments/copy` with `{"from": "<attachment id>"}`. Allowed to
+  exactly whoever may download `from`: its owner, or the recipient of the
+  message it is bound to (one function decides both, `files::readable`).
+- The hub makes a NEW attachment owned by the caller: a new id, the same name
+  and bytes, bound to no message. On disk it is a hard link to the same bytes
+  (a copy where the file system refuses a link); a stored file is never
+  written again, so the two cannot change each other. Answer:
+  `{"id", "bytes", "name"}`.
+- From there nothing is new: the caller lists the id in a send's
+  `attachments`; the send's checks and the message limit apply; the new
+  recipient downloads it under the usual rule. The copy opens nothing else:
+  the new recipient cannot fetch the original, and the original's sender
+  cannot fetch the copy.
+- Each attachment lives and dies on its own: deleting the original message
+  leaves the forwarded file, and a copy never sent goes after a week like any
+  upload never bound.
+- Refusals, as a download gives them: 401 unsigned, 403 `not yours`, 404
+  `no such attachment`, 410 `blob expired` (the bytes are gone); and 422
+  `from: an attachment id` when the body names none.
+- `/healthz` lists `attachment-copy`. A client that does not find it uploads
+  the bytes again, as before. No schema change.
+
 ## Telling what a hub supports
 
 `/healthz` also reports `"version"` (`"2.2.0-alpha.0"` in the local alpha), `"features"` and `"now"`
@@ -1067,7 +1096,7 @@ name shows as the ID). Now each field keeps its newest value.
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), and `profile_at` (2.6.1). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), and `profile_at` and `attachment-copy` (2.6.1). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 
