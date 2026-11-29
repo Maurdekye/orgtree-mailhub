@@ -29,6 +29,7 @@ pub mod db;
 pub mod import;
 pub mod log;
 pub mod presence;
+pub mod profile_times;
 pub mod push;
 pub mod server;
 pub mod sweep;

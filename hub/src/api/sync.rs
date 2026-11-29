@@ -466,13 +466,13 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor) -> ApiResult<Batch> {
     let rows = db::query(
         &c,
         &format!(
-            "SELECT seq, gone, slug, org_name, username, blurb, last_seen, kind, picture, fingerprint, language, active_at FROM (
+            "SELECT seq, gone, slug, org_name, username, blurb, last_seen, kind, picture, fingerprint, language, active_at, name_at, about_at FROM (
                 SELECT roster_seq AS seq, false AS gone, slug, org_name, username, blurb, {SHOWN_SEEN} AS last_seen, kind,
                     (SELECT v - 'data' FROM hub_meta WHERE k='profile_picture:' || identities.slug || ':' || identities.fingerprint AND identities.kind IN ('person','org')) AS picture, fingerprint, language,
-                    {SHOWN_ACTIVE} AS active_at
+                    {SHOWN_ACTIVE} AS active_at, name_at, about_at
                   FROM identities WHERE roster_seq > $1
                 UNION ALL
-                SELECT seq, true, slug, '', '', '', NULL::timestamptz, '', NULL::jsonb, '', NULL::text, NULL::timestamptz FROM roster_gone WHERE seq > $1
+                SELECT seq, true, slug, '', '', '', NULL::timestamptz, '', NULL::jsonb, '', NULL::text, NULL::timestamptz, NULL::bigint, NULL::bigint FROM roster_gone WHERE seq > $1
              ) x ORDER BY seq LIMIT {}",
             ROSTER_BATCH + 1
         ),
@@ -489,7 +489,7 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor) -> ApiResult<Batch> {
         let entry = if r.get::<_, bool>(1) {
             None
         } else {
-            Some(roster_json(hub, &slug, r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9), r.get(10), r.get(11)))
+            Some(super::mail::with_times(roster_json(hub, &slug, r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9), r.get(10), r.get(11)), r.get(12), r.get(13)))
         };
         if last.insert(slug.clone(), entry).is_none() {
             order.push(slug);
@@ -517,8 +517,8 @@ async fn sync_answer(hub: &Hub, slug: &str, device: &str, cur: Cursor, b: Batch,
     // the mail in this answer sees who is in use as of this answer
     let active = active_others(&c, slug, device).await?;
     // v2.4.0: the language this person reads in, told only to them
-    let language: Option<String> =
-        db::query_opt(&c, "SELECT language FROM identities WHERE slug = $1", &[&slug]).await?.and_then(|r| r.get(0));
+    let (language, language_at): (Option<String>, Option<i64>) =
+        db::query_opt(&c, "SELECT language, language_at FROM identities WHERE slug = $1", &[&slug]).await?.map(|r| (r.get(0), r.get(1))).unwrap_or_default();
     let mut b = b;
     hub.lockdown.mask_all(&mut b.roster, std::slice::from_ref(&slug.to_string()));
     let mut out = json!({
@@ -536,6 +536,8 @@ async fn sync_answer(hub: &Hub, slug: &str, device: &str, cur: Cursor, b: Batch,
         "status": status.as_str(),
         // v2.4.0: the language they read in (`POST /api/profile`), or null
         "language": language,
+        // v2.6.1: when it was set (unix milliseconds, or null for not known)
+        "language_at": language_at,
         // the hub's clock in unix milliseconds, as in /healthz
         "now": clock::now().timestamp_millis(),
     });

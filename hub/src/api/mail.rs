@@ -166,11 +166,20 @@ pub const SHOWN_ACTIVE: &str = shown_active!();
 
 const ROSTER_COLS: &str = concat!("slug, org_name, username, blurb, ", shown_seen!(), ", kind,
     (SELECT v - 'data' FROM hub_meta WHERE k = 'profile_picture:' || identities.slug || ':' || identities.fingerprint AND identities.kind IN ('person','org')), fingerprint, language, ",
-    shown_active!());
+    shown_active!(), ", name_at, about_at");
 
 /// One roster row as v1 sent it (presence from this process).
 pub fn roster_entry(hub: &Hub, r: &tokio_postgres::Row) -> Value {
-    roster_json(hub, &r.get::<_, String>(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9))
+    let v = roster_json(hub, &r.get::<_, String>(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9));
+    with_times(v, r.get(10), r.get(11))
+}
+
+/// v2.6.1: when the name and the about line were set (unix milliseconds, or
+/// null for not known), so each device keeps the newest (crate::profile_times).
+pub fn with_times(mut v: Value, name_at: Option<i64>, about_at: Option<i64>) -> Value {
+    v["name_at"] = json!(name_at);
+    v["about_at"] = json!(about_at);
+    v
 }
 
 pub fn roster_json(
@@ -331,6 +340,9 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let org_name = pg_text(str_field(&body, "org_name"));
     let username = pg_text(str_field(&body, "username"));
     let blurb = pg_text(str_field(&body, "blurb"));
+    // v2.6.1: when the name and the about line were set (crate::profile_times)
+    let time = |key: &str| crate::profile_times::parse(body.get(key)).or_else(|why| refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("{key}: {why}")));
+    let (name_at, about_at) = (time("name_at")?, time("about_at")?);
     // v2.6.0: a lockdown to apply with the registration (review I4: a new
     // address is never reachable before its lockdown)
     let lock_change = match body.get("lockdown") {
@@ -344,7 +356,7 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     for _ in 0..3 {
         let row = db::query_opt(
             &c,
-            "SELECT fingerprint, org_name, username, blurb, kind, shared_key_enabled FROM identities WHERE slug = $1",
+            "SELECT fingerprint, org_name, username, blurb, kind, shared_key_enabled, name_at, about_at FROM identities WHERE slug = $1",
             &[&slug],
         )
         .await?;
@@ -353,11 +365,13 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             let tx = c.transaction().await?;
             sync::roster_lock(&tx).await?;
             let now = clock::now();
+            let ms = now.timestamp_millis();
+            let (n_at, a_at) = (name_at.map(|t| t.min(ms)), about_at.map(|t| t.min(ms)));
             let inserted = db::execute(
                 &tx,
-                "INSERT INTO identities (slug, fingerprint, org_name, username, blurb, registered_at, last_seen, kind)
-                 VALUES ($1, $2, $3, $4, $5, $6, $6, $7) ON CONFLICT (slug) DO NOTHING",
-                &[&slug, &fp, &org_name, &username, &blurb, &now, &kind],
+                "INSERT INTO identities (slug, fingerprint, org_name, username, blurb, registered_at, last_seen, kind, name_at, about_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9) ON CONFLICT (slug) DO NOTHING",
+                &[&slug, &fp, &org_name, &username, &blurb, &now, &kind, &n_at, &a_at],
             )
             .await?;
             if let (1, Some(ch)) = (inserted, &lock_change) {
@@ -385,18 +399,38 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         // order alone
         let stored_kind: String = row.get(4);
         let kind_now = kept_kind(&stored_kind, kind);
-        if (row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3)) == (org_name.clone(), username.clone(), blurb.clone())
+        // v2.6.1: the name and the about line change only by the newest set
+        // time (crate::profile_times); a stale device's register keeps them
+        let org = stored_kind.is_empty() || stored_kind == "org";
+        let now_ms = crate::profile_times::now_ms();
+        let field = |stored: String, stored_at: Option<i64>, sent: &str, sent_at: Option<i64>| {
+            match crate::profile_times::decide(&stored, stored_at, Some(sent), sent_at, org, now_ms) {
+                crate::profile_times::Outcome::Set(at) => (sent.to_string(), at),
+                _ => (stored, stored_at),
+            }
+        };
+        let (name_now, name_at_now) = field(row.get(1), row.get(6), &org_name, name_at);
+        let (blurb_now, about_at_now) = field(row.get(3), row.get(7), &blurb, about_at);
+        if (row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3)) == (name_now.clone(), username.clone(), blurb_now.clone())
+            && (row.get::<_, Option<i64>>(6), row.get::<_, Option<i64>>(7)) == (name_at_now, about_at_now)
             && kind_now == stored_kind
         {
             break;
         }
         let tx = c.transaction().await?;
         sync::roster_lock(&tx).await?;
+        // decided again on the row as locked: another device's profile change
+        // may have landed since the read above
+        let Some(locked) = db::query_opt(&tx, "SELECT org_name, blurb, name_at, about_at FROM identities WHERE slug = $1 AND fingerprint = $2 FOR UPDATE", &[&slug, &fp]).await? else {
+            continue; // removed in between: claim it again
+        };
+        let (name_now, name_at_now) = field(locked.get(0), locked.get(2), &org_name, name_at);
+        let (blurb_now, about_at_now) = field(locked.get(1), locked.get(3), &blurb, about_at);
         let updated = db::execute(
             &tx,
-            "UPDATE identities SET org_name = $2, username = $3, blurb = $4, kind = $6, roster_seq = nextval('roster_seq')
+            "UPDATE identities SET org_name = $2, username = $3, blurb = $4, kind = $6, name_at = $7, about_at = $8, roster_seq = nextval('roster_seq')
               WHERE slug = $1 AND fingerprint = $5",
-            &[&slug, &org_name, &username, &blurb, &fp, &kind_now],
+            &[&slug, &name_now, &username, &blurb_now, &fp, &kind_now, &name_at_now, &about_at_now],
         )
         .await?;
         tx.commit().await?;
@@ -1164,6 +1198,10 @@ pub async fn profile(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     };
     let name = field(["name", "org_name"], PROFILE_NAME_MAX, "name")?;
     let about = field(["about", "blurb"], PROFILE_ABOUT_MAX, "about")?;
+    // v2.6.1: each field's set time; `at` stands for any field without its own
+    let time = |key: &str| crate::profile_times::parse(body.get(key)).or_else(|why| refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("{key}: {why}")));
+    let at = time("at")?;
+    let (name_at, about_at, language_at) = (time("name_at")?.or(at), time("about_at")?.or(at), time("language_at")?.or(at));
     // v2.4.0: the language a person reads in (a BCP 47 tag; "" for none).
     // Their own: never in the roster, the directory or anyone else's sync.
     let language = match body.get("language") {
@@ -1177,37 +1215,60 @@ pub async fn profile(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     }
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
-    let kind: Option<String> = db::query_opt(&tx, "SELECT kind FROM identities WHERE slug = $1 FOR UPDATE", &[&slug]).await?.map(|r| r.get(0));
-    let Some(kind) = kind else {
+    let row = db::query_opt(&tx, "SELECT kind, org_name, blurb, language, name_at, about_at, language_at FROM identities WHERE slug = $1 FOR UPDATE", &[&slug]).await?;
+    let Some(row) = row else {
         // unregistered between the credential check and the update
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
-    if let Some(language) = &language {
-        if kind != "person" {
-            return refuse(StatusCode::FORBIDDEN, "only a person reads in a language");
-        }
-        db::execute(&tx, "UPDATE identities SET language = $2 WHERE slug = $1", &[&slug, language]).await?;
+    let kind: String = row.get(0);
+    if language.is_some() && kind != "person" {
+        return refuse(StatusCode::FORBIDDEN, "only a person reads in a language");
     }
+    // v2.6.1: each field takes the sent value only when it is the newest
+    // (crate::profile_times); a field that lost makes the answer `stale`
+    use crate::profile_times::{decide_edit, Outcome};
+    let now_ms = crate::profile_times::now_ms();
+    let mut stale = false;
+    let mut field_at = |stored: String, stored_at: Option<i64>, sent: Option<&str>, sent_at: Option<i64>| match decide_edit(&stored, stored_at, sent, sent_at, now_ms) {
+        Outcome::Set(t) => (sent.unwrap_or_default().to_string(), t),
+        Outcome::Kept { stale: s } => {
+            stale |= s;
+            (stored, stored_at)
+        }
+        Outcome::Absent => (stored, stored_at),
+    };
+    let (name_now, name_at_now) = field_at(row.get(1), row.get(4), name.as_deref(), name_at);
+    let (about_now, about_at_now) = field_at(row.get(2), row.get(5), about.as_deref(), about_at);
+    let stored_language: Option<String> = row.get(3);
+    let language_sent: Option<String> = language.clone().map(|l| l.unwrap_or_default());
+    let (language_now, language_at_now) = field_at(stored_language.clone().unwrap_or_default(), row.get(6), language_sent.as_deref(), language_at);
+    let language_now = Some(language_now).filter(|l| !l.is_empty());
     // a language is on the roster too, so a change reaches everyone's next sync
-    let roster = name.is_some() || about.is_some() || language.is_some();
+    let roster = (name_now.as_str(), about_now.as_str(), &language_now) != (row.get::<_, String>(1).as_str(), row.get::<_, String>(2).as_str(), &stored_language)
+        || (name_at_now, about_at_now, language_at_now) != (row.get::<_, Option<i64>>(4), row.get::<_, Option<i64>>(5), row.get::<_, Option<i64>>(6));
     if roster {
         sync::roster_lock(&tx).await?;
         db::execute(
             &tx,
-            "UPDATE identities SET org_name = COALESCE($2, org_name), blurb = COALESCE($3, blurb), roster_seq = nextval('roster_seq')
+            "UPDATE identities SET org_name = $2, blurb = $3, language = $4, name_at = $5, about_at = $6, language_at = $7, roster_seq = nextval('roster_seq')
               WHERE slug = $1",
-            &[&slug, &name, &about],
+            &[&slug, &name_now, &about_now, &language_now, &name_at_now, &about_at_now, &language_at_now],
         )
         .await?;
     }
-    let language: Option<String> = db::query_one(&tx, "SELECT language FROM identities WHERE slug = $1", &[&slug]).await?.get(0);
+    let language = language_now;
     tx.commit().await?;
     if roster {
         hub.presence.roster_changed();
     }
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     let me = roster_one(hub, &c, &slug).await?.unwrap_or(Value::Null);
-    ok(json!({ "ok": true, "profile": me, "language": language }))
+    let mut answer = json!({ "ok": true, "profile": me, "language": language, "language_at": language_at_now });
+    if stale {
+        // v2.6.1: a sent value lost to a newer one; `profile` and `language` are the winners
+        answer["stale"] = json!(true);
+    }
+    ok(answer)
 }
 
 #[cfg(test)]
