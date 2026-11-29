@@ -141,6 +141,11 @@ async fn an_old_client_without_a_time_never_blanks_or_overwrites_a_persons_name(
     assert_eq!(register(&hub, &ann, "person", "", None).await.code(), 200);
     let e = own_entry(&hub, &ann, "device-old").await;
     assert_eq!(e["org_name"], json!("Ann Smith"), "an old client's empty name blanked the stored one: {e}");
+    // a device with no name set registers with a NEWER time: still not a clearing
+    // (integ-sol-c's bounce m846468a4dc88)
+    assert_eq!(register(&hub, &ann, "person", "", Some(now_ms() - 1_000)).await.code(), 200);
+    let e = own_entry(&hub, &ann, "device-new").await;
+    assert_eq!((e["org_name"].clone(), e["name_at"].clone()), (json!("Ann Smith"), json!(t1)), "a stamped empty register blanked the name: {e}");
     assert_eq!(register(&hub, &ann, "person", "Ann", None).await.code(), 200);
     let e = own_entry(&hub, &ann, "device-old").await;
     assert_eq!((e["org_name"].clone(), e["name_at"].clone()), (json!("Ann Smith"), json!(t1)), "{e}");
