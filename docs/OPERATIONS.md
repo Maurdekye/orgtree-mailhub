@@ -394,6 +394,14 @@ Mail hub 2.6.0 also adds schema 16 (blocks) and schema 17 (lockdown) in the
 same first start: who blocks whom, and which addresses are in lockdown with
 their lists, empty at first. Going back is the same restore.
 
+⚠ **Mail hub 2.6.1 adds schema 18 (profile times), another one-way step.**
+Its first start adds `identities.name_at`, `about_at` and `language_at`, empty
+(not known) at first. From then on a hub without schema 18 (2.6.0 and older)
+refuses the database ("the database schema is version 18, newer than this hub
+understands"): going back means restoring a backup taken before the upgrade,
+losing what arrived since. Take the two-volume backup above before its first
+start. No setting changes.
+
 ## Web Push for browsers
 
 From 2.5.1, for Hubchat Web. A browser that turns notifications on

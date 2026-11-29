@@ -1,5 +1,12 @@
 # Mail hub development invariants
 
+- 2026-11-29: Profile times (feature `profile_at`, 2.6.1, schema 18;
+  docs/v2-additions.md "Profile times"). EVERY write of a profile field goes
+  through `profile_times::decide` (register) or `decide_edit` (profile
+  change), per field, with the stored time read under the row's lock: a
+  device's reconnect re-registers its old profile, so a write that skips the
+  rule brings the "name resets to the ID" bug back. A new roster query must
+  carry `name_at`/`about_at` (`mail::with_times`).
 - 2026-11-25: Lockdown (feature `lockdown`, 2.6.0, schema 17;
   docs/v2-additions.md "Lockdown"). Built like blocking: the DATABASE decides
   sends (`lockdown::refusal` in `send`, after `blocks::refusal`, under the

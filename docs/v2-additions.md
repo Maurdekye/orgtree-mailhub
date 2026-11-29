@@ -1015,6 +1015,48 @@ GET  /api/lockdown?slug=
   something changed, not what). A closed viewer the address writes to (Q4)
   sees that mail and its receipts.
 
+## Profile times (feature `profile_at`, v2.6.1, schema 18)
+
+Orgtree docket hubchat-contacts-display-names-keep-resetting-to (user
+2026-11-29 16:08Z: "the most recently set name for a given identity
+propogates to all other devices hosting it over the mailhub"; 16:10Z: "same
+for all profile changes, incl. picture, bio, and language"). Every device of a
+person registers again whenever it reconnects, carrying the profile it last
+knew; before 2.6.1 that replaced the stored name and about line, so a device
+with an old or empty name undid a newer change made on another one (an empty
+name shows as the ID). Now each field keeps its newest value.
+
+- Each field of a profile has a SET TIME: the name (`name_at`), the about line
+  (`about_at`) and a person's language (`language_at`), in unix milliseconds
+  by the clock of the device that set it, or null for not known (set before
+  2.6.1, or without a time).
+- `POST /api/register` takes `name_at` and `about_at`; `POST /api/profile`
+  takes `name_at`, `about_at` and `language_at`, and `at` for any field sent
+  without its own time.
+- THE RULE, field by field (`profile_times.rs`):
+  - A value with a time wins when the stored one has no time or an older one.
+    A time later than the hub's clock counts as the hub's clock, so a device
+    whose clock runs ahead cannot lock its value in. An equal time keeps the
+    stored value. A field not sent is left alone.
+  - Without a time, in a REGISTER, a person's or a chat's value only fills an
+    empty field: it never blanks or replaces a stored one. An org keeps the
+    old rule (its value stands, the time becomes not known): one engine speaks
+    for an org, and Orgtree renames it by registering again.
+  - Without a time, in a PROFILE CHANGE, the value is an edit made when the hub
+    receives it (the G2 contract older clients rename by).
+- Every roster entry (register answer, `GET /api/roster`, the directory,
+  sync and the stream) carries `name_at` and `about_at`; a person's own sync
+  answer carries `language_at` beside `language`. A device keeps the newest it
+  hears as its own profile, so every device of the identity converges.
+- A profile answer says `stale: true` when a sent value lost; its `profile`
+  and `language` are the winners, for the device to take.
+- Pictures need nothing new here: a picture already carries a revision and
+  the hub keeps the greater one (`/api/profile-picture`); a client makes its
+  revisions grow with time so the newest picture wins.
+- Refusal: 422 `<field>: a time is a positive whole number of milliseconds`.
+- `/healthz` lists `profile_at`. Schema 18 is one-way: a hub without it refuses
+  the database (docs/OPERATIONS.md).
+
 ## Telling what a hub supports
 
 `/healthz` also reports `"version"` (`"2.2.0-alpha.0"` in the local alpha), `"features"` and `"now"`
@@ -1022,7 +1064,7 @@ GET  /api/lockdown?slug=
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), and `last_active`, `blocking` and `lockdown` (2.6.0). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), and `profile_at` (2.6.1). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 

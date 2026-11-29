@@ -281,7 +281,7 @@ Auth rides one header, never URLs or bodies:
 
 | endpoint | purpose |
 |---|---|
-| `POST /api/register` | `{slug, org_name, username, blurb?, kind?}` (kind `org`, `chat` or `person`, fixed at the first registration, except that a `chat` registering again as `person` becomes one) — upsert if the fingerprint matches; first write wins the slug. Returns hub name, retention, roster |
+| `POST /api/register` | `{slug, org_name, username, blurb?, kind?, name_at?, about_at?}` (kind `org`, `chat` or `person`, fixed at the first registration, except that a `chat` registering again as `person` becomes one) — upsert if the fingerprint matches; first write wins the slug. (2.6.1, schema 18) the name and the about line change only by their newest set time (`name_at`/`about_at`, unix ms); without one a person's or chat's register only fills an empty field ([docs/v2-additions.md](docs/v2-additions.md), "Profile times"). Returns hub name, retention, roster |
 | `POST /api/poll?wait=25` | THE multiplexed long poll: queued messages for every authed org + sender receipts owed + roster with presence. 55 s ceiling |
 | `POST /api/ack` | `{ids}` — custody transfer AFTER the client persisted the mail (at-least-once; duplicates are the client's to collapse) |
 | `POST /api/send` | `{id, to, body, kind?, thread_id?, sent_at, attachments?, reply_to?, body_part?}` (body kept whole; body + files ≤ the limit) — idempotent on the client-minted id; the 200 IS the "received" receipt |
@@ -289,7 +289,7 @@ Auth rides one header, never URLs or bodies:
 | `POST /api/attachments?name=` | streamed raw body ≤ advertised limit (default 1 GiB) → `{id, bytes}`; bind ids in a send (≤ 10) |
 | `GET /api/attachments/{id}` | streamed download (uploader or recipient only) |
 | `GET /api/roster` · `GET /healthz` | roster with presence (online, busy, dnd) · liveness |
-| `POST /api/profile` | `{name?, about?, language?, slug?}` — change your display name (≤ 48) and about line (≤ 200); (2.4.0) a person's `language` (a BCP 47 tag, `""` for none): mail from other people in another language is translated for them when the hub translates (schema 13); others see it on the person's roster entry |
+| `POST /api/profile` | `{name?, about?, language?, slug?, name_at?, about_at?, language_at?, at?}` — change your display name (≤ 48) and about line (≤ 200); (2.4.0) a person's `language` (a BCP 47 tag, `""` for none): mail from other people in another language is translated for them when the hub translates (schema 13); others see it on the person's roster entry. (2.6.1) each field takes the value only when its set time (unix ms; `at` for any field without its own; none = now) is the newest; `stale: true` when one lost, and the answer carries the winners |
 | `POST /api/sync` | `{device_id, device_name?, cursor?, wait?}` — every device of an address gets every change since its own cursor: mail in and out with receipts, roster changes, who is online and which of them are busy or on Do not disturb, and the address's own chosen status |
 | `GET /api/devices` | the devices an address syncs from |
 | `GET /api/conversations` · `GET /api/history?with=` | who you have mail with (last message, unread) · one conversation, newest first, paged |
