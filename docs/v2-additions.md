@@ -1038,6 +1038,9 @@ name shows as the ID). Now each field keeps its newest value.
     A time later than the hub's clock counts as the hub's clock, so a device
     whose clock runs ahead cannot lock its value in. An equal time keeps the
     stored value. A field not sent is left alone.
+  - A REGISTER never blanks a person's or a chat's stored field, whatever its
+    time: an empty value there means none set on that device, not a clearing.
+    Clearing a field is a profile change.
   - Without a time, in a REGISTER, a person's or a chat's value only fills an
     empty field: it never blanks or replaces a stored one. An org keeps the
     old rule (its value stands, the time becomes not known): one engine speaks

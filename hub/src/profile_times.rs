@@ -22,6 +22,10 @@
 //!     just made: it counts as made when the hub receives it (the G2
 //!     contract older clients rename by).
 //! - A field not sent is left alone.
+//! - A REGISTER never blanks a person's or a chat's stored field, whatever
+//!   its time: a device registering with an empty name has none set, it did
+//!   not clear one (integ-sol-c's bounce m846468a4dc88). Clearing a field is
+//!   a profile change.
 
 use serde_json::Value;
 
@@ -54,17 +58,26 @@ pub enum Outcome {
     Set(Option<i64>),
 }
 
+/// The time rule alone: a sent value with a time (clamped to `now`) wins
+/// over no stored time or an older one.
+fn by_time(stored: &str, stored_at: Option<i64>, sent: &str, t: i64, now: i64) -> Outcome {
+    let t = t.min(now);
+    if stored_at.is_none_or(|s| t > s) {
+        Outcome::Set(Some(t))
+    } else {
+        Outcome::Kept { stale: sent != stored }
+    }
+}
+
 /// Decide one field of a register. `org`: the identity is an org (its old rule).
 pub fn decide(stored: &str, stored_at: Option<i64>, sent: Option<&str>, sent_at: Option<i64>, org: bool, now: i64) -> Outcome {
     let Some(sent) = sent else { return Outcome::Absent };
-    match sent_at.map(|t| t.min(now)) {
-        Some(t) => {
-            if stored_at.is_none_or(|s| t > s) {
-                Outcome::Set(Some(t))
-            } else {
-                Outcome::Kept { stale: sent != stored }
-            }
-        }
+    if !org && sent.is_empty() && !stored.is_empty() {
+        // a register never blanks a person's or a chat's field
+        return Outcome::Kept { stale: true };
+    }
+    match sent_at {
+        Some(t) => by_time(stored, stored_at, sent, t, now),
         None if org => {
             if sent == stored { Outcome::Kept { stale: false } } else { Outcome::Set(None) }
         }
@@ -81,7 +94,10 @@ pub fn decide(stored: &str, stored_at: Option<i64>, sent: Option<&str>, sent_at:
 /// Decide one field of a profile change: a value without a time is an edit
 /// made now.
 pub fn decide_edit(stored: &str, stored_at: Option<i64>, sent: Option<&str>, sent_at: Option<i64>, now: i64) -> Outcome {
-    decide(stored, stored_at, sent, Some(sent_at.unwrap_or(now)), false, now)
+    match sent {
+        None => Outcome::Absent,
+        Some(sent) => by_time(stored, stored_at, sent, sent_at.unwrap_or(now), now),
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +115,9 @@ mod tests {
         assert_eq!(decide("a", Some(5), Some("b"), Some(99_999), false, now), Outcome::Set(Some(now)), "clamped");
         assert_eq!(decide("a", Some(now), Some("b"), Some(99_999), false, now), Outcome::Kept { stale: true });
         assert_eq!(decide("a", Some(5), Some(""), None, false, now), Outcome::Kept { stale: true }, "never blanks");
+        assert_eq!(decide("Ann Smith", Some(6000), Some(""), Some(7000), false, now), Outcome::Kept { stale: true }, "never blanks, even with a newer time");
+        assert_eq!(decide("a", Some(5), Some(""), Some(7000), true, now), Outcome::Set(Some(7000)), "an org's word stands");
+        assert_eq!(decide_edit("a", Some(5), Some(""), Some(7000), now), Outcome::Set(Some(7000)), "a profile change may clear a field");
         assert_eq!(decide("a", None, Some("b"), None, false, now), Outcome::Kept { stale: true }, "never replaces");
         assert_eq!(decide("", Some(5), Some("b"), None, false, now), Outcome::Set(None), "fills");
         assert_eq!(decide("a", Some(5), Some("a"), None, false, now), Outcome::Kept { stale: false });
