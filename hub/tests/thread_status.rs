@@ -50,6 +50,18 @@ fn park_poll(hub: &Arc<Hub>, who: &Id) -> JoinHandle<Resp> {
     tokio::spawn(async move { Call::new("POST", "/api/poll?wait=55").auth(pair(&w.0, &w.1)).send(&h).await })
 }
 
+/// Wait until the hub shows each address online. Called once the clock has
+/// moved past the presence window, when only a parked poll keeps an address
+/// online: so it returns when the hub has parked them, however long a new
+/// database connection took (a fixed pause was too short on a loaded machine).
+async fn wait_parked(hub: &Arc<Hub>, who: &[&str]) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !who.iter().all(|s| hub.presence.online(s)) {
+        assert!(Instant::now() < until, "POSITIVE CONTROL: the long polls did not park: {who:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn create(hub: &Arc<Hub>, who: &Id, with: &str, thread: &str) {
     let r = post(hub, who, "/api/threads", json!({ "with": with, "thread": thread })).await;
     assert_eq!(r.code(), 200, "create {thread}: {}", r.text());
@@ -200,8 +212,8 @@ async fn a_report_lapses_and_offline_is_inactive() {
     // nine minutes with the org's poll parked: still fresh
     let parked = park_poll(&hub, &org);
     let parked_old = park_poll(&hub, &old);
-    tokio::time::sleep(Duration::from_millis(200)).await;
     hub.presence.advance(Duration::from_secs(9 * 60));
+    wait_parked(&hub, &[org.0.as_str(), old.0.as_str()]).await;
     assert_eq!(status(&hub, &ann, &org.0, "help").await, st(true, true), "one missed refresh is not a lapse");
     // a refresh starts the count again
     assert_eq!(report(&hub, &org, json!({ "default": { "listening": true } })).await.code(), 200);
@@ -219,6 +231,9 @@ async fn a_report_lapses_and_offline_is_inactive() {
     assert_eq!(status(&hub, &ann, &old.0, "legacy").await, Value::Null);
     parked.abort();
     parked_old.abort();
+    // both calls are gone before the clock moves on (an abort lands at the
+    // task's next turn)
+    let _ = (parked.await, parked_old.await);
 
     // offline: Inactive, with or without a report
     assert_eq!(report(&hub, &org, json!({ "default": { "listening": true, "active_now": true } })).await.code(), 200);

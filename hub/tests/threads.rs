@@ -293,7 +293,8 @@ async fn a_thread_is_created_listed_and_searched() {
 
     // search by name, closed ones too
     assert_eq!(set_state(&hub, &org, &ann.0, "zeta", "closed").await.code(), 200);
-    assert_eq!(names(&list(&hub, &ann, "?q=ET").await), vec!["release-notes", "retry-me", "zeta"], "any case, closed too");
+    assert_eq!(names(&list(&hub, &ann, "?q=ET").await), vec!["retry-me", "zeta"], "any case, closed too");
+    assert_eq!(names(&list(&hub, &ann, "?q=e-").await), vec!["release-notes"], "any part of the name");
     assert_eq!(names(&list(&hub, &ann, &format!("?with={}&q=zet", org.0)).await), vec!["zeta"]);
     assert_eq!(names(&list(&hub, &ann, "?q=%25").await), Vec::<String>::new(), "q is matched literally");
     assert_eq!(names(&list(&hub, &ann, &format!("?with={}&state=open", org.0)).await), vec!["alpha", "mid", "release-notes", "retry-me"]);
@@ -621,18 +622,24 @@ async fn thread_news_reaches_the_callers_that_ask_and_only_them() {
     assert_eq!(far["threads"]["reset"], json!(true), "{far}");
     assert_eq!(news(&far).len(), 1, "starts over: {far}");
 
-    // polls: a map by address, in a JSON body
+    // polls: a map by address, in a JSON body. A sync marks the mail it
+    // carries fetched, so the poll's queue holds what came since: one message
+    // in the thread and one in the main conversation
+    assert_eq!(send_in(&hub, &ann, &org.0, "p-3", "plans").await.code(), 200);
+    assert_eq!(send_plain(&hub, &ann, &org.0, "p-4", None).await.code(), 200);
     let polled = Call::new("POST", "/api/poll?wait=0").auth(pair(&org.0, &org.1)).json(json!({ "threads": { org.0.clone(): "" } })).send(&hub).await;
     assert_eq!(polled.code(), 200, "{}", polled.text());
     let pj = polled.json();
     let mine = &pj["threads"][&org.0];
     assert_eq!(mine["changes"].as_array().unwrap().len(), 1, "{pj}");
     assert_eq!(mine["changes"][0]["thread"], json!("plans"));
-    let filed: Vec<&Value> = pj["messages"].as_array().unwrap().iter().filter(|m| m.get("thread").is_some()).collect();
-    assert_eq!(filed.len(), 2, "queued thread mail carries `thread` for a poll that asked: {pj}");
-    // a poll without a body is today's poll
+    let queued = pj["messages"].as_array().unwrap();
+    assert_eq!(queued.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), vec![json!("p-3"), json!("p-4")], "POSITIVE CONTROL: both are queued: {pj}");
+    assert_eq!((queued[0].get("thread"), queued[1].get("thread")), (Some(&json!("plans")), None), "queued thread mail carries `thread` for a poll that asked, main mail has none: {pj}");
+    // a poll without a body is today's poll: the same queue, no thread news, no `thread`
     let plain = Call::new("POST", "/api/poll?wait=0").auth(pair(&org.0, &org.1)).send(&hub).await.json();
     assert_eq!(plain.get("threads"), None, "{plain}");
+    assert_eq!(plain["messages"].as_array().unwrap().len(), 2, "POSITIVE CONTROL: unacked mail comes again: {plain}");
     assert!(plain["messages"].as_array().unwrap().iter().all(|m| m.get("thread").is_none()), "{plain}");
     // a parked poll that asked answers for a thread change alone
     let (h, o, cur) = (hub.clone(), org.clone(), mine["cursor"].clone());
