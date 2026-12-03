@@ -89,6 +89,12 @@ session can also get mail as it arrives by running
 `python ~/.orgtree/hubtool/hubtool.py listen <its name>` with its Monitor
 tool.
 
+On a hub with threads (mail hub 2.7.0 or later), mail in a thread arrives
+marked with the thread's name, and the session answers in the same thread
+(`hub_send` with `thread`); `hub_history` can recall one thread alone. With
+`hub_threads` a session lists its threads and creates, closes and reopens
+them.
+
 The installer also pre-approves the mailhub tools, so sessions use them
 without asking each time, non-interactive runs (`claude -p`, `codex exec`)
 included. It allows those tools and no others:

@@ -1599,7 +1599,7 @@ def sec_history() -> None:
         assert cur.startswith("h1:") and f"cursor={cur}" in newest["note"], newest
         edge = at_ms(held[hub][1]["received_at"])
         assert f.calls[-1][2] == \
-            f"/api/history?with={peer}&limit=3&before={edge + 1}-0", f.calls
+            f"/api/history?with={peer}&threads=1&limit=3&before={edge + 1}-0", f.calls
         assert ids(older) == ["m1"] and older["has_more"] is False, older
         bad = json.loads(hubtool.dispatch("hub_history",
                                           {"peer": peer, "limit": "lots"}))
@@ -1621,7 +1621,7 @@ def sec_history() -> None:
             rest = hubtool.history(d, peer, out["next_cursor"], 40)
         assert ids(out) == [f"m{i}" for i in range(9, 41)], ids(out)  # 32 x 500 = 16,000
         assert [c[2] for c in first_calls] == \
-            [f"/api/history?with={peer}&limit=41"], \
+            [f"/api/history?with={peer}&threads=1&limit=41"], \
             f"one request: the cursor comes from the last message shown: {first_calls}"
         assert out["has_more"] and \
             "stopped there to stay within 16000" in out["note"], out["note"]

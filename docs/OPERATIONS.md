@@ -279,6 +279,10 @@ tests/requirements.txt`).
 
 - `python tests/test_hubtool.py` / `tests/test_hubtool_migration.py` — the
   session-client tool and its identity-store migration.
+- `python tests/test_hubtool_threads.py` — hubtool's threads (2.7.0)
+  against an in-memory hub written from the contract: the thread list,
+  create, close and reopen, sends through `/api/threads/send` only, history
+  by thread and by main conversation, thread news in polls, older hubs.
 - `python tests/test_install_hubtool.py` — the one-line installers without
   running them (the checksum they name, both scripts parse, the README's
   URLs). `python tests/install_hubtool_e2e.py --hub <scratch hub>
