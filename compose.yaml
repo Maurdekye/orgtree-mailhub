@@ -42,6 +42,8 @@ services:
       # comma-separated; empty: none)
       HUB_WEB_ORIGINS: ${HUB_WEB_ORIGINS:-}
       HUB_MAX_FILE_BYTES: ${HUB_MAX_FILE_BYTES:-1073741824}
+      # threads two addresses keep between them (empty: 500; raise only)
+      HUB_THREADS_PER_PAIR: ${HUB_THREADS_PER_PAIR:-}
       # set to 1 to serve the API-only public listener on 7371 (FR-10)
       HUB_PUBLIC: ${HUB_PUBLIC:-}
       # where clients reach that listener from outside (this host's address

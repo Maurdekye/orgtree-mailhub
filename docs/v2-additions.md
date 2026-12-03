@@ -1522,11 +1522,15 @@ credentials or a device's signature):
   and simply stops when it stops.
 - `to`: 1-10 addresses. The sender itself is skipped. Nothing is looked up:
   an address that isn't registered here has no syncs to wake.
-- The body carries `slug` and `to` and nothing else, so no content can ride
-  along.
+- The body carries `slug`, `to` and (v2.7.0) `thread` and nothing else, so
+  no content can ride along. `thread` is a thread's name (see "Threads"):
+  the heartbeat is for that thread with each of `to`, and a sync that asked
+  for thread news is told so (`{"from", "thread"}`); a sync that did not is
+  told the sender once, as before.
 - A sender's heartbeats to one address closer together than 300 ms count
-  once; the rest are absorbed. The answer says how many addresses this one
-  counted for: `{"ok": true, "counted": <n>}`.
+  once per conversation (the main one, or one thread); the rest are
+  absorbed. The answer says how many addresses this one counted for:
+  `{"ok": true, "counted": <n>}`.
 - Refusals: 401 without valid credentials; 422 for a bad `to` or any other
   field; 413 for a body over 4096 bytes; 429 when the sender is already
   beating to 32 addresses within the last two seconds.

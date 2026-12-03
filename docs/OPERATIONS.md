@@ -59,6 +59,7 @@ All configuration is environment variables (compose reads `.env`; see
 | `HUB_PUBLIC_HOST_PORT` | `7378` | compose only: the host PORT mapped to the public listener's internal 7371. A bare port — the interface comes from `HUB_PUBLIC_BIND` |
 | `HUB_PUBLIC_ADVERTISE` | unset | where clients reach the public listener from outside, when that is not where it listens: under compose this host's address and `HUB_PUBLIC_HOST_PORT` (e.g. `100.64.1.2:7378`), or a tunnel's URL. `/healthz` on the main port shows it as `door.advertise`, so Hubchat can put it in a phone's setup code (v2.0.2) |
 | `HUB_STREAM_MAX` | `1000` | WebSocket streams (`GET /api/stream`, v2.5.0) that may be open at once. `0` turns the stream off: `/healthz` stops listing `stream` and clients long-poll as before. Environment only: a change needs a restart. See [The WebSocket stream](#the-websocket-stream) |
+| `HUB_THREADS_PER_PAIR` | `500` | threads (v2.7.0) two addresses keep between them, open and closed together. A whole number from 500 up: the limit can be raised, never lowered. At the limit a new thread is refused; the threads that exist still take mail and reopen. `/healthz` says it as `max_threads_per_pair`. Environment only: a change needs a restart. See [Threads](#threads) |
 | `HUB_WEB_ORIGINS` | unset | web apps allowed to reach the hub from a browser: comma-separated exact origins (`https://chat.example.com`), or `*`; the runtime file's `web_origins` list wins. A WebSocket handshake that carries an `Origin` header is allowed only for a listed origin (the literal `null` never); native clients send none |
 | `HUB_CONTAINER_NAME` | `orgtree-mailhub` | compose only: the container's name. Container names are host-global (volumes are compose-project-prefixed, names are not), so a second instance on one host must override it |
 
@@ -240,6 +241,17 @@ database schema is version 13, newer than this hub understands"): going back
 means restoring a backup taken before the upgrade, losing what arrived since.
 Take the two-volume backup above before its first start.
 
+⚠ **Mail hub 2.7.0 adds schema 19 (threads), another one-way step.** Its
+first start on an older database adds the tables `threads` and
+`thread_log`, the columns `messages.thread_n`, `mailbox_heads.thread_seq`
+and `device_push.threads`, and four indexes on `messages` (one pass over
+the table each: a large database takes a moment). No existing mail is
+rewritten. From then on a hub without schema 19 (2.6.x and older) refuses
+the database ("the database schema is version 19, newer than this hub
+understands"): going back means restoring a backup taken before the
+upgrade, losing what arrived since. Take the two-volume backup above
+before its first start.
+
 v1: the store schema is created with `CREATE TABLE IF NOT EXISTS` plus additive,
 idempotent column migrations at connect time — upgrading the image and
 restarting is the whole procedure. Downgrading is not supported once a newer
@@ -401,6 +413,36 @@ refuses the database ("the database schema is version 18, newer than this hub
 understands"): going back means restoring a backup taken before the upgrade,
 losing what arrived since. Take the two-volume backup above before its first
 start. No setting changes.
+
+## Threads
+
+Since 2.7.0 two addresses can keep several named conversations beside
+their main one (docs/v2-additions.md, "Threads"). Nothing needs setting
+up: clients that know threads use them, and older clients see thread
+mail in the pair's one conversation.
+
+- **Limits.** 500 threads per pair of addresses, open and closed
+  together (`HUB_THREADS_PER_PAIR` raises it), and 30 new threads per
+  address per minute. Reopening a thread never counts.
+- **A closed thread is removed only when it is empty and has stayed
+  closed.** The hourly sweep removes a thread's record once it is closed,
+  neither side holds any mail in it, and it has been closed for
+  `HUB_RETENTION_DAYS`, or for 30 days in a row when no retention period
+  is set. Until then it stays searchable and can be reopened. Users see
+  this: a closed, empty thread is gone after that time, and its name is
+  free again. The sweep's log line counts them (`threads_removed`).
+- **An address taken by a new owner** (it was removed or pruned, and
+  someone else registered it) loses the threads of the old owner at that
+  registration; the other side of each is told, and the mail stays as
+  ordinary mail.
+- **Who is listening.** An org or an agent session tells the hub whether
+  an agent is listening on its threads; the hub keeps that in memory only
+  and drops it when the address goes offline or has not said it again
+  for about ten minutes. After a hub restart the status is simply
+  unknown until each client reports again (within five minutes). Users
+  see this too: a thread's Active or Inactive mark can disappear for a
+  while instead of showing a stale one.
+- The operator page shows a message's thread beside its two addresses.
 
 ## Web Push for browsers
 

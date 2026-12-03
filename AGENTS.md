@@ -1,5 +1,60 @@
 # Mail hub development invariants
 
+- 2026-12-03: Threads (feature `threads`, 2.7.0, schema 19;
+  docs/v2-additions.md "Threads", the contract Hubchat 1.6 and Orgtree 4.9
+  build against). A thread is `(the two addresses with their owner
+  fingerprints, a name)`; mail in none is the main conversation.
+  - MEMBERSHIP IS `messages.thread_n`, never the envelope's `thread_id`
+    text. Only `POST /api/threads/send` sets it (a thin entry to
+    `mail::send_core`; never copy send logic into another route). The plain
+    send keeps 2.6's opaque `thread_id` and stays in the main conversation
+    even when the text equals a thread's name. Never read `reply_to` or
+    `meta` to place a message. Old rows are never rewritten.
+  - NOT ASKING IS 2.6's ANSWER. Thread news, `thread_status`, `thread` in an
+    envelope or a typing row, and a named Web Push go only to a caller that
+    asked (`threads` in sync/poll, a filter or `threads=1` in history,
+    `threads: true` at push registration). `mail::put_thread` adds `thread`
+    only to rows selected with `mail::thread_name`. The differential run and
+    tests/hub_suite.rs's pinned envelope are the proof for old clients.
+  - LOCK ORDER: identities rows (address order; a send takes its
+    recipient's only), then the `threads` row (`threads::find(.., true)`),
+    then message rows in `n` order, then the logs' head rows LAST and in
+    address order (`threads::log_changes` before `sync::log_changes`: both
+    draw their numbers under `mailbox_heads`). The sweep takes thread rows
+    `SKIP LOCKED`.
+  - Create/close/reopen ask `blocks::refusal` and `lockdown::refusal` as a
+    send does, under both identity rows. A name that exists is a 409 with
+    the thread (a repeat of the same `op` by its creator answers as the
+    first did); nothing is taken over silently.
+  - OWNERS: registering an address under a new fingerprint removes the old
+    owner's threads in that transaction (`threads::owner_changed`: `gone`
+    to the other side, mail back to the main conversation, the address's
+    own thread log emptied). Reads also check the caller's side
+    fingerprint.
+  - REMOVAL: only closed, with no message row left, and closed since before
+    the retention cutoff (30 days without one): `threads::sweep`. Every
+    removal writes `gone` tombstones to both logs.
+  - `hub.threads` mirrors the OPEN threads per address for what must not
+    touch the database (the status a viewer is told, its sync print);
+    change it only after the commit of this process's own write.
+  - `thread_status` lives in `presence::Slot`, memory only, on the presence
+    clock: dropped when the address is seen offline (`now_sets`), lapsed
+    after `THREAD_STATUS_LAPSE` (`lapse_thread_status` in the presence
+    loop). A viewer is told only `{listening, active_now}` of its own open
+    threads; a lockdown hides it (`threads::status_of`), a block does not.
+    Never pass a reason, an agent's name or another contact's threads.
+    Every registered address has a presence slot from start
+    (`seed_presence`), so "offline org" (Inactive) differs from "nobody
+    holds it" (none).
+  - A test that fakes an older schema must drop `thread_log`, `threads`,
+    `messages.thread_n`, `mailbox_heads.thread_seq` and
+    `device_push.threads` too.
+  [decided: user 2026-12-03 19:41Z m3bdf028e3871 via Orgtree docket
+  implement-threads-mail-hub-2-7-0-hubchat-1-6-0-o (approved committee
+  plan v6); verified: hub/src/threads.rs, api/threads.rs, api/mail.rs,
+  api/sync.rs, api/history.rs, presence.rs, sweep.rs,
+  migrations/0019_threads.sql; tests/threads.rs, tests/thread_status.rs]
+
 - 2026-11-29: Copying a stored file (feature `attachment-copy`, 2.6.1, no
   schema change; docs/v2-additions.md "Copying a stored file").
   `POST /api/attachments/copy` gives whoever may DOWNLOAD an attachment a new
