@@ -20,11 +20,12 @@ use deadpool_postgres::GenericClient;
 use http::StatusCode;
 use serde_json::{json, Value};
 
-use super::mail::{authed, authed_callers, envelope_v2, mark_seen, one_address, roster_json, ENVELOPE_COLS, POLL_CEILING, SHOWN_ACTIVE, SHOWN_SEEN};
+use super::mail::{authed, authed_callers, envelope_v2, mark_seen, one_address, put_thread, roster_json, thread_name, ENVELOPE_COLS, POLL_CEILING, SHOWN_ACTIVE, SHOWN_SEEN};
 use super::{ok, refuse, ApiResult, Hub, Req};
 use crate::clock;
 use crate::db;
-use crate::presence::{Sets, Status, Woke, PRESENCE_WINDOW};
+use crate::presence::{Sets, Status, ThreadStatus, Woke, PRESENCE_WINDOW, THREAD_STATUS_MAX};
+use crate::threads::StatusView;
 use crate::wire::{pg_text, py_strip};
 
 /// Message changes one sync answer carries at most; `more` says to sync
@@ -193,7 +194,10 @@ impl Cursor {
 /// the sets busy and Do not disturb (v2.3.0), so a change in any is news;
 /// and the status its own address chose (v2.3.0), so a choice made on one
 /// of its devices is news to the others. v2.6.0: and the set active now.
-fn presence_print(sets: &Sets, status: Status, me: &str, blocks: &crate::blocks::Blocks, lockdown: &crate::lockdown::Lockdowns) -> u64 {
+/// v2.7.0: and, for a caller that asked for thread news, what the other
+/// side of each of its open threads says of it (`threads`; None for a
+/// caller that did not ask, whose print is as before).
+fn presence_print(sets: &Sets, status: Status, me: &str, blocks: &crate::blocks::Blocks, lockdown: &crate::lockdown::Lockdowns, threads: Option<&StatusView>) -> u64 {
     // v2.6.0: the sets as this address may see them (an address in lockdown
     // that does not list it shows it none of its presence)
     let sets = &seen_sets(sets, me, lockdown);
@@ -217,7 +221,17 @@ fn presence_print(sets: &Sets, status: Status, me: &str, blocks: &crate::blocks:
     if !others.is_empty() {
         others.hash(&mut h);
     }
+    // left out while no thread has a status
+    if let Some(view) = threads.filter(|v| !v.is_empty()) {
+        ("thread_status", view).hash(&mut h);
+    }
     h.finish()
+}
+
+/// What `me` is told of its open threads' other sides (v2.7.0), when its
+/// call asked for thread news.
+fn status_view(hub: &Hub, me: &str, asked: bool) -> Option<StatusView> {
+    asked.then(|| crate::threads::status_view(hub, me))
 }
 
 /// The sets without the addresses in lockdown that do not list `me`
@@ -242,8 +256,12 @@ fn others_active<'a>(sets: &'a Sets, me: &str) -> Vec<&'a String> {
 
 /// The sets an answer carries beside each other: `online`, `busy`, `dnd`
 /// and (v2.6.0) `active_now` (not `active`: that is the asker's own
-/// devices in use), never the asker itself.
-fn put_sets(out: &mut Value, sets: Sets, me: &str, blocks: &crate::blocks::Blocks, lockdown: &crate::lockdown::Lockdowns) {
+/// devices in use), never the asker itself. v2.7.0: and `thread_status`,
+/// the whole map, for a caller that asked for thread news.
+fn put_sets(out: &mut Value, sets: Sets, me: &str, blocks: &crate::blocks::Blocks, lockdown: &crate::lockdown::Lockdowns, threads: Option<&StatusView>) {
+    if let Some(view) = threads {
+        out["thread_status"] = crate::threads::view_json(view);
+    }
     let sets = seen_sets(&sets, me, lockdown);
     // v2.6.0: every address in lockdown, "open" when it lists this one,
     // else "closed"; its own lockdown, when it has one
@@ -388,17 +406,26 @@ struct Batch {
     /// the address's identity key version (G5): a change means fetch the
     /// new key (`GET /api/identity`)
     key_version: i32,
+    /// the thread news after the caller's thread cursor (v2.7.0), for a
+    /// caller that asked
+    threads: Option<crate::threads::News>,
 }
 
 impl Batch {
     fn news(&self) -> bool {
-        !self.changes.is_empty() || !self.roster.is_empty() || !self.removed.is_empty() || self.reset || self.more
+        !self.changes.is_empty()
+            || !self.roster.is_empty()
+            || !self.removed.is_empty()
+            || self.reset
+            || self.more
+            || self.threads.as_ref().is_some_and(|t| t.any())
     }
 }
 
-/// Everything after `cur` (a bounded batch of it).
+/// Everything after `cur` (a bounded batch of it), and for a caller that
+/// asked (`threads_after`: its thread cursor) the thread news after that.
 #[tracing::instrument(level = "debug", skip(hub))]
-async fn sync_check(hub: &Hub, slug: &str, cur: Cursor) -> ApiResult<Batch> {
+async fn sync_check(hub: &Hub, slug: &str, cur: Cursor, threads_after: Option<i64>) -> ApiResult<Batch> {
     let c = hub.db.get().await?;
     let heads = db::query_one(
         &c,
@@ -419,10 +446,12 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor) -> ApiResult<Batch> {
         (true, None) => Cursor::default(),
     };
 
+    // v2.7.0: `thread` in the envelope, for a caller that asked
+    let thread_col = if threads_after.is_some() { format!(", {}", thread_name("m")) } else { String::new() };
     let rows = db::query(
         &c,
         &format!(
-            "SELECT l.seq AS log_seq, l.deleted_id, m.sender_deleted_at, m.recipient_deleted_at, {ENVELOPE_COLS}, {}
+            "SELECT l.seq AS log_seq, l.deleted_id, m.sender_deleted_at, m.recipient_deleted_at, {ENVELOPE_COLS}, {}{thread_col}
                FROM mailbox_log l LEFT JOIN messages m ON m.n = l.message_n
               WHERE l.slug = $1 AND l.seq > $2 ORDER BY l.seq LIMIT {}",
             crate::translate::columns("m"),
@@ -452,6 +481,7 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor) -> ApiResult<Batch> {
             continue;
         }
         let mut m = envelope_v2(r);
+        put_thread(&mut m, r);
         m.insert("delivered_at".into(), json!(r.get::<_, Option<String>>("delivered_at")));
         m.insert("read_at".into(), json!(r.get::<_, Option<String>>("read_at")));
         // v2.4.0: its translation, for its reader only
@@ -503,7 +533,13 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor) -> ApiResult<Batch> {
             None => removed.push(slug),
         }
     }
-    Ok(Batch { changes, roster, removed, to, more: more_mail || more_roster, reset, key_version })
+    // v2.7.0: the mail is read first and the thread news after it, so the
+    // news of a message's thread is in this answer or was in an earlier one
+    let threads = match threads_after {
+        Some(after) => Some(crate::threads::news(&c, slug, after).await?),
+        None => None,
+    };
+    Ok(Batch { changes, roster, removed, to, more: more_mail || more_roster, reset, key_version, threads })
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -512,7 +548,10 @@ async fn sync_answer(hub: &Hub, slug: &str, device: &str, cur: Cursor, b: Batch,
     mark_seen(hub, &c, std::slice::from_ref(&slug.to_string())).await?;
     let sets = hub.presence.now_sets();
     let status = hub.presence.status(slug);
-    let print = presence_print(&sets, status, slug, &hub.blocks, &hub.lockdown);
+    // v2.7.0: a caller that asked for thread news is told its threads' status
+    let asked = b.threads.is_some();
+    let view = status_view(hub, slug, asked);
+    let print = presence_print(&sets, status, slug, &hub.blocks, &hub.lockdown, view.as_ref());
     // in every answer, read now: a device deciding whether to notify about
     // the mail in this answer sees who is in use as of this answer
     let active = active_others(&c, slug, device).await?;
@@ -542,7 +581,7 @@ async fn sync_answer(hub: &Hub, slug: &str, device: &str, cur: Cursor, b: Batch,
         "now": clock::now().timestamp_millis(),
     });
     if b.reset || cur.online != Some(print) {
-        put_sets(&mut out, sets, slug, &hub.blocks, &hub.lockdown);
+        put_sets(&mut out, sets, slug, &hub.blocks, &hub.lockdown, view.as_ref());
     }
     if b.reset {
         out["reset"] = json!(true);
@@ -550,17 +589,37 @@ async fn sync_answer(hub: &Hub, slug: &str, device: &str, cur: Cursor, b: Batch,
     if start_now {
         out["start"] = json!("now");
     }
+    // v2.7.0: the thread news it asked for
+    if let Some(news) = &b.threads {
+        out["threads"] = news.json();
+    }
     if let Some(seen) = typing {
-        typing_rows(hub, slug, seen, &mut out);
+        typing_rows(hub, slug, seen, &mut out, asked);
     }
     ok(out)
 }
 
 /// The heartbeats an answer relays (typing): the senders of the fresh ones
 /// the sync was not told yet, and the mark it sends back as `typing`.
-fn typing_rows(hub: &Hub, slug: &str, seen: u64, out: &mut Value) {
-    let (from, mark) = hub.typing.relay(slug, seen, Instant::now());
-    out["typing"] = json!(from.iter().map(|f| json!({ "from": f })).collect::<Vec<_>>());
+/// v2.7.0: a caller that asked for thread news (`threads`) is told the
+/// thread each heartbeat is for; anyone else gets one row per sender, as
+/// before.
+fn typing_rows(hub: &Hub, slug: &str, seen: u64, out: &mut Value, threads: bool) {
+    let (from, mark) = hub.typing.relay_threads(slug, seen, Instant::now());
+    let rows: Vec<Value> = if threads {
+        from.iter()
+            .map(|(f, t)| match t {
+                Some(t) => json!({ "from": f, "thread": t }),
+                None => json!({ "from": f }),
+            })
+            .collect()
+    } else {
+        // sorted by sender, so one sender's rows are neighbours
+        let mut senders: Vec<&String> = from.iter().map(|(f, _)| f).collect();
+        senders.dedup();
+        senders.into_iter().map(|f| json!({ "from": f })).collect()
+    };
+    out["typing"] = json!(rows);
     out["typing_seq"] = json!(mark);
 }
 
@@ -568,14 +627,16 @@ fn typing_rows(hub: &Hub, slug: &str, seen: u64, out: &mut Value) {
 /// it is a heartbeat (typing), built from memory without the database:
 /// nothing else moved, so the cursor is the one it sent and there are no
 /// changes. `typing_only` says so; `active` is left out (no message here
-/// needs it).
-fn typing_answer(hub: &Hub, slug: &str, cur: Cursor, key_version: i32, seen: u64) -> ApiResult {
+/// needs it). v2.7.0: for a caller that asked for thread news
+/// (`threads_after`: the cursor it sent), `threads` says nothing changed.
+fn typing_answer(hub: &Hub, slug: &str, cur: Cursor, key_version: i32, seen: u64, threads_after: Option<i64>) -> ApiResult {
     let sets = hub.presence.now_sets();
     let status = hub.presence.status(slug);
+    let view = status_view(hub, slug, threads_after.is_some());
     let mut out = json!({
         "name": hub.cfg.hub_name,
         "version": crate::VERSION,
-        "cursor": cur.render(cur.online.unwrap_or_else(|| presence_print(&sets, status, slug, &hub.blocks, &hub.lockdown))),
+        "cursor": cur.render(cur.online.unwrap_or_else(|| presence_print(&sets, status, slug, &hub.blocks, &hub.lockdown, view.as_ref()))),
         "changes": [],
         "roster": [],
         "roster_removed": [],
@@ -586,9 +647,12 @@ fn typing_answer(hub: &Hub, slug: &str, cur: Cursor, key_version: i32, seen: u64
         "typing_only": true,
     });
     if cur.online.is_none() {
-        put_sets(&mut out, sets, slug, &hub.blocks, &hub.lockdown);
+        put_sets(&mut out, sets, slug, &hub.blocks, &hub.lockdown, view.as_ref());
     }
-    typing_rows(hub, slug, seen, &mut out);
+    if let Some(after) = threads_after {
+        out["threads"] = json!({ "cursor": after.to_string(), "changes": [], "more": false });
+    }
+    typing_rows(hub, slug, seen, &mut out, threads_after.is_some());
     ok(out)
 }
 
@@ -619,7 +683,9 @@ fn parse_start(v: Option<&Value>, cur: Cursor) -> ApiResult<bool> {
     }
 }
 
-/// `POST /api/sync {device_id, device_name?, cursor?, start?, wait?, slug?}`.
+/// `POST /api/sync {device_id, device_name?, cursor?, start?, wait?, slug?,
+/// threads?}` (`threads`, v2.7.0: the caller's thread cursor, `""` for
+/// none yet; a caller that sends it gets thread news).
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn sync(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let wait_query = req.query_float("wait", 25.0)?;
@@ -647,6 +713,11 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
     let mut cur = Cursor::parse(body.get("cursor"))?;
     let start_now = parse_start(body.get("start"), cur)?;
     let typing = parse_typing(hub, body.get("typing"))?;
+    // v2.7.0: thread news, for a caller that asks (its thread cursor)
+    let threads_after = match body.get("threads") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(crate::threads::parse_cursor(v)?),
+    };
     let wait = match body.get("wait") {
         None | Some(Value::Null) => wait_query,
         Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
@@ -678,7 +749,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
             let mut listener = hub.presence.sync_listener(&slot);
             // v2.6.0: soft roster changes so far (read before the check)
             let soft = hub.presence.soft_roster();
-            let batch = sync_check(hub, &slug, cur).await?;
+            let batch = sync_check(hub, &slug, cur, threads_after).await?;
             let in_use = {
                 let c = hub.db.get().await?;
                 // signed out while parked: refused from now on
@@ -698,7 +769,10 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
                 in_use
                     && (hub.presence.soft_roster() != soft
                         || cur.online.is_some_and(|p| {
-                            p != presence_print(&hub.presence.now_sets(), hub.presence.status(&slug), &slug, &hub.blocks, &hub.lockdown)
+                            // v2.7.0: or, for a caller that asked, what its
+                            // threads' other sides say of them
+                            let view = status_view(hub, &slug, threads_after.is_some());
+                            p != presence_print(&hub.presence.now_sets(), hub.presence.status(&slug), &slug, &hub.blocks, &hub.lockdown, view.as_ref())
                         }))
             };
             // a heartbeat for a device in use that asked for them (typing,
@@ -709,7 +783,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
             }
             // nothing but a heartbeat: answered from memory
             if let (true, Some(seen)) = (typing_news(), typing) {
-                return typing_answer(hub, &slug, cur, batch.key_version, seen);
+                return typing_answer(hub, &slug, cur, batch.key_version, seen, threads_after);
             }
             loop {
                 let woke = tokio::select! {
@@ -727,7 +801,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
                     break;
                 }
                 if let (true, Some(seen)) = (typing_news(), typing) {
-                    return typing_answer(hub, &slug, cur, batch.key_version, seen);
+                    return typing_answer(hub, &slug, cur, batch.key_version, seen, threads_after);
                 }
             }
         }
@@ -761,6 +835,7 @@ async fn device_in_use(c: &impl GenericClient, slug: &str, device: &str) -> ApiR
 /// own `active_at` (`presence`).
 pub async fn presence_loop(hub: Arc<Hub>) {
     let mut last = hub.presence.now_sets();
+    let mut last_thread_status = hub.presence.thread_status_seq();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -768,6 +843,16 @@ pub async fn presence_loop(hub: Arc<Hub>) {
             _ = hub.shutdown.cancelled() => return,
         }
         hub.typing.sweep(Instant::now());
+        // v2.7.0: a report of who is listening that lapsed is dropped, and a
+        // change in any report (said, withdrawn, lapsed, gone with its
+        // address) wakes the parked syncs: a device in use answers if what
+        // IT is told changed (it is in its print), within this second
+        hub.presence.lapse_thread_status();
+        let thread_status = hub.presence.thread_status_seq();
+        if thread_status != last_thread_status {
+            last_thread_status = thread_status;
+            hub.presence.online_changed();
+        }
         let now = hub.presence.now_sets();
         // an org seen offline while it said it was active, even between two
         // looks (`now_sets` notes it whoever called it)
@@ -939,6 +1024,14 @@ pub async fn active(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 /// older than the stored one, or null, changes nothing), each echoed, as the
 /// hub read it, only when sent.
 /// The credentials and `slug` of a poll; no device.
+///
+/// v2.7.0: `thread_status?` (docs/v2-additions.md, "Who is listening"): what
+/// the address says of its threads, `{default: {listening, active_now?},
+/// threads?: {<with>: {<thread>: {listening, active_now?}}}}`. One report
+/// replaces the one before; left out, the last one stands; `null` withdraws
+/// it. In memory, as busy is, and it lapses (`presence::THREAD_STATUS_LAPSE`).
+/// Only an org's or an agent session's is taken; echoed, as the hub read
+/// it, only when taken.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let body = req.json_object_strict().await?;
@@ -990,6 +1083,12 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         },
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "active_at must be a time (RFC 3339) or null"),
     };
+    // v2.7.0: not said (the last report stands), withdrawn, or a new report
+    let thread_status = match body.get("thread_status") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(Some(parse_thread_status(v)?)),
+    };
     let mut c = hub.db.get().await?;
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     // only an org says these two (a person's come from their devices, an
@@ -1022,6 +1121,15 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     hub.presence.declare_dnd(&slug, dnd);
     hub.presence.declare_active(&slug, active);
     let mut out = json!({ "slug": slug, "busy": busy, "dnd": dnd });
+    // v2.7.0: a person's threads show no status (their presence stands on
+    // their contact): only an org's or an agent session's report is taken
+    if let (true, Some(report)) = (kind != "person", thread_status) {
+        out["thread_status"] = match &report {
+            Some(t) => json!({ "default": crate::threads::status_json(t.default), "threads": t.threads.len() }),
+            None => Value::Null,
+        };
+        hub.presence.set_thread_status(&slug, report);
+    }
     // the v2.6.0 fields are answered only to a caller that sent them
     if org && body.contains_key("active") {
         out["active"] = json!(active);
@@ -1030,6 +1138,51 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         out["active_at"] = json!(at.map(clock::iso));
     }
     ok(out)
+}
+
+/// `thread_status` of a presence report (v2.7.0): `{default: {listening,
+/// active_now?}, threads?: {<with>: {<thread>: {listening, active_now?}}}}`.
+fn parse_thread_status(v: &Value) -> ApiResult<ThreadStatus> {
+    fn pair(v: Option<&Value>, what: &str) -> ApiResult<(bool, bool)> {
+        let bad = || refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("thread_status: {what} must be {{listening: true|false, active_now?: true|false}}"));
+        let Some(Value::Object(o)) = v else { return bad() };
+        let Some(Value::Bool(listening)) = o.get("listening") else { return bad() };
+        let active_now = match o.get("active_now") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return bad(),
+        };
+        Ok((*listening, active_now))
+    }
+    let Value::Object(o) = v else {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_status must be an object: {default, threads?}, or null to withdraw it");
+    };
+    let default = pair(o.get("default"), "default")?;
+    let mut threads = std::collections::HashMap::new();
+    match o.get("threads") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(by_peer)) => {
+            for (with, of_peer) in by_peer {
+                let Value::Object(of_peer) = of_peer else {
+                    return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_status: threads must be {<with>: {<thread>: {listening, active_now?}}}");
+                };
+                if !super::mail::valid_slug(with) {
+                    return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_status: threads is keyed by the other address of each thread");
+                }
+                for (name, s) in of_peer {
+                    if !crate::threads::valid_name(name) {
+                        return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("thread_status: {}", crate::threads::NAME_RULE));
+                    }
+                    threads.insert((with.clone(), name.clone()), pair(Some(s), "a thread's entry")?);
+                    if threads.len() > THREAD_STATUS_MAX {
+                        return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("thread_status holds more than {THREAD_STATUS_MAX} threads"));
+                    }
+                }
+            }
+        }
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_status: threads must be {<with>: {<thread>: {listening, active_now?}}}"),
+    }
+    Ok(ThreadStatus { default, threads })
 }
 
 /// How far apart an org's clock (`POST /api/presence {now}`) and the hub's
@@ -1096,12 +1249,18 @@ pub async fn status(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 /// At start (v2.3.0): which addresses are people, the status each chose
 /// (kept until they choose again), and until when each of their devices was
 /// last in use (`devices.active_until`, which keeps when a device stopped),
-/// so a person's busy holds across a restart.
+/// so a person's busy holds across a restart. v2.7.0: every registered
+/// address is seen (people or not), so the hub can tell an org that is
+/// offline (its threads show Inactive) from an address nobody holds.
 pub async fn seed_presence(hub: &Hub) -> anyhow::Result<()> {
     let c = hub.db.get().await?;
-    for r in db::query(&c, "SELECT slug, status FROM identities WHERE kind = 'person'", &[]).await? {
+    for r in db::query(&c, "SELECT slug, status, kind FROM identities", &[]).await? {
         let slug: String = r.get(0);
-        hub.presence.set_person(&slug, true);
+        let person = r.get::<_, &str>(2) == "person";
+        hub.presence.set_person(&slug, person);
+        if !person {
+            continue;
+        }
         if let Some(status) = Status::parse(r.get::<_, &str>(1)) {
             hub.presence.set_status(&slug, status);
         }

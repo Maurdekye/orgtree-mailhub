@@ -33,6 +33,7 @@ pub mod profile_times;
 pub mod push;
 pub mod server;
 pub mod sweep;
+pub mod threads;
 pub mod translate;
 pub mod typing;
 pub mod web;

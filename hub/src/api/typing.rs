@@ -5,8 +5,10 @@
 //! seconds. Beyond the credentials nothing is read from the database: an
 //! address that is not registered here has no syncs to wake.
 //!
-//! Body: `{"slug"?, "to": [address, ...]}` and nothing else, so no content
-//! can ever ride along.
+//! Body: `{"slug"?, "to": [address, ...], "thread"?: "<name>"}` and nothing
+//! else, so no content can ever ride along. `thread` (v2.7.0) says the
+//! heartbeat is for that thread with each of `to`; only its grammar is
+//! checked (a thread's name is 1 to 64 of `a-z`, `0-9` and `-`).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,9 +27,14 @@ pub async fn typing(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if callers.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
-    if let Some(k) = body.keys().find(|k| *k != "slug" && *k != "to") {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("a heartbeat carries only slug and to, not {k}"));
+    if let Some(k) = body.keys().find(|k| *k != "slug" && *k != "to" && *k != "thread") {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("a heartbeat carries only slug, to and thread, not {k}"));
     }
+    let thread = match body.get("thread") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if crate::threads::valid_name(t) => Some(t.as_str()),
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, crate::threads::NAME_RULE),
+    };
     let slugs: Vec<String> = callers.iter().map(|c| c.slug.clone()).collect();
     let from = one_address(&slugs, body.get("slug"))?;
     let to = recipients(body.get("to"))?;
@@ -42,7 +49,7 @@ pub async fn typing(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if to.is_empty() {
         return ok(json!({ "ok": true, "counted": 0 }));
     }
-    let counted = match hub.typing.beat(&from, &to, Instant::now()) {
+    let counted = match hub.typing.beat_in(&from, &to, thread, Instant::now()) {
         Ok(c) => c,
         Err(TooMany) => return refuse(StatusCode::TOO_MANY_REQUESTS, "this address is typing to too many addresses at once"),
     };

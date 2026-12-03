@@ -48,6 +48,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (16, "blocks", include_str!("../migrations/0016_blocks.sql")),
     (17, "lockdown", include_str!("../migrations/0017_lockdown.sql")),
     (18, "profile times", include_str!("../migrations/0018_profile_times.sql")),
+    (19, "threads", include_str!("../migrations/0019_threads.sql")),
 ];
 
 /// Gives messages that have no change-log entry one (schema 3 does it for

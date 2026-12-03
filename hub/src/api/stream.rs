@@ -272,8 +272,11 @@ fn start(hub: &Arc<Hub>, creds: &HeaderValue, f: RequestFrame) -> Pending {
                 v => v.to_string(),
             }),
         };
+        // v2.7.0: a poll that asks for thread news carries its cursors in
+        // the frame's body, beside `wait`
+        let threads = f.body.get("threads").cloned();
         ("/api/poll", match wait {
-            Ok(w) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w).await }),
+            Ok(w) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w, threads).await }),
             Err(input) => Box::pin(async move { Err(ApiError::Body(StatusCode::UNPROCESSABLE_ENTITY, wire::query_error("wait", true, &input))) }),
         })
     };

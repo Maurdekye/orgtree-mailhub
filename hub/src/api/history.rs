@@ -6,6 +6,11 @@
 //! caller's copies only — the other side keeps theirs. A message's row (and
 //! its files) goes when neither side has a copy any more. Deletions reach the
 //! caller's other devices through sync.
+//!
+//! v2.7.0 (threads; docs/v2-additions.md, "History, conversations, delete"):
+//! each of these is the whole pair by default, as older apps expect; a
+//! filter narrows it to one thread (`thread=<name>`) or to the main
+//! conversation, the mail in no thread (`main=1`).
 
 use std::sync::Arc;
 
@@ -14,7 +19,7 @@ use deadpool_postgres::GenericClient;
 use http::StatusCode;
 use serde_json::{json, Map, Value};
 
-use super::mail::{caller, envelope_v2, mark_seen, ENVELOPE_COLS};
+use super::mail::{caller, envelope_v2, mark_seen, put_thread, thread_name, ENVELOPE_COLS};
 use super::{ok, refuse, sync, ApiResult, Hub, Req};
 use crate::blobs::blob_path;
 use crate::clock;
@@ -27,9 +32,62 @@ pub const CONVERSATIONS_MAX: i64 = 1000;
 /// short transaction).
 const DELETE_BATCH: i64 = 1000;
 
+/// Which conversation of a pair a request means (v2.7.0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scope {
+    /// all the mail of the two addresses, as before 2.7.0
+    Pair,
+    /// one thread (`threads.n`)
+    Thread(i64),
+    /// the main conversation: mail in no thread
+    Main,
+}
+
+impl Scope {
+    /// What narrows a query over `messages` to it (the thread's number is the
+    /// hub's own, never the caller's text).
+    fn sql(self) -> String {
+        match self {
+            Scope::Pair => String::new(),
+            Scope::Thread(n) => format!(" AND thread_n = {n}"),
+            Scope::Main => " AND thread_n IS NULL".to_string(),
+        }
+    }
+}
+
+/// `main`: absent, or `1`/`true` for the main conversation only.
+fn parse_main(v: Option<&str>) -> ApiResult<bool> {
+    match v {
+        None | Some("") | Some("0") | Some("false") => Ok(false),
+        Some("1") | Some("true") => Ok(true),
+        Some(_) => refuse(StatusCode::UNPROCESSABLE_ENTITY, "main must be 1 (the main conversation only)"),
+    }
+}
+
+/// The conversation `thread=<name>` or `main=1` narrows a request to; both
+/// together are refused, and so is a thread that does not exist.
+async fn scope(c: &impl GenericClient, me: &str, with: &str, thread: Option<&str>, main: Option<&str>) -> ApiResult<Scope> {
+    let main = parse_main(main)?;
+    match thread.filter(|t| !t.is_empty()) {
+        None if main => Ok(Scope::Main),
+        None => Ok(Scope::Pair),
+        Some(_) if main => refuse(StatusCode::UNPROCESSABLE_ENTITY, "give thread or main, not both"),
+        Some(name) if !crate::threads::valid_name(name) => refuse(StatusCode::UNPROCESSABLE_ENTITY, crate::threads::NAME_RULE),
+        Some(name) => match crate::threads::find(c, me, with, name, false).await? {
+            Some(t) => Ok(Scope::Thread(t.n)),
+            None => crate::threads::unknown(name, with),
+        },
+    }
+}
+
+/// `threads=1`: the caller knows threads, so envelopes carry `thread`.
+fn asks_threads(v: Option<&str>) -> bool {
+    matches!(v, Some("1") | Some("true"))
+}
+
 /// A message as history shows it: poll's envelope plus its receipt ladder
 /// (`received_at` is in the envelope).
-fn with_ladder(r: &tokio_postgres::Row) -> Map<String, Value> {
+pub(super) fn with_ladder(r: &tokio_postgres::Row) -> Map<String, Value> {
     let mut m = envelope_v2(r);
     m.insert("fetched_at".into(), json!(r.get::<_, Option<DateTime<Utc>>>("fetched_at").map(clock::iso)));
     m.insert("delivered_at".into(), json!(r.get::<_, Option<String>>("delivered_at")));
@@ -37,13 +95,35 @@ fn with_ladder(r: &tokio_postgres::Row) -> Map<String, Value> {
     m
 }
 
-/// `GET /api/conversations[?slug=]`: one row per address the caller has
-/// mail with (newest first): the last message and how many are unread.
+/// `GET /api/conversations[?slug=][&main=1][&threads=1]`: one row per
+/// address the caller has mail with (newest first): the last message and
+/// how many are unread. v2.7.0: with `main=1`, each row's `unread` and
+/// `last` are the main conversation's alone (`last` null when all the mail
+/// with that address is in threads; the rows and their order stay the
+/// pair's); `threads=1` adds `thread` to `last`.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let main = parse_main(req.query("main"))?;
+    let marked = main || asks_threads(req.query("threads"));
     let me = caller(hub, req).await?;
     let c = hub.db.get().await?;
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+    let narrowed = if main { Scope::Main.sql() } else { String::new() };
+    // the newest message of the conversation shown: the pair's own newest,
+    // or with `main=1` the newest outside every thread
+    let shown = if main {
+        "(SELECT b.n FROM (
+            (SELECT n, received_at FROM messages
+              WHERE from_slug = $1 AND to_slug = latest.p AND sender_deleted_at IS NULL AND thread_n IS NULL
+              ORDER BY received_at DESC, n DESC LIMIT 1)
+            UNION ALL
+            (SELECT n, received_at FROM messages
+              WHERE from_slug = latest.p AND to_slug = $1 AND recipient_deleted_at IS NULL AND thread_n IS NULL
+              ORDER BY received_at DESC, n DESC LIMIT 1)
+          ) b ORDER BY b.received_at DESC, b.n DESC LIMIT 1)"
+    } else {
+        "latest.last_n"
+    };
     // who the caller has mail with: a loose index scan per direction, so
     // the cost follows the number of correspondents, not of messages
     let rows = db::query(
@@ -75,19 +155,39 @@ pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                    FROM peers)
              SELECT latest.p AS peer,
                     (SELECT count(*) FROM messages u
-                      WHERE u.to_slug = $1 AND u.from_slug = latest.p AND u.read_at IS NULL AND u.recipient_deleted_at IS NULL) AS unread,
-                    {cols}
+                      WHERE u.to_slug = $1 AND u.from_slug = latest.p AND u.read_at IS NULL AND u.recipient_deleted_at IS NULL{narrowed}) AS unread,
+                    {shown} AS shown_n
                FROM latest JOIN messages m ON m.n = latest.last_n
               ORDER BY m.received_at DESC, m.n DESC
-              LIMIT $2",
-            cols = ENVELOPE_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ")
+              LIMIT $2"
         ),
         &[&me, &CONVERSATIONS_MAX],
     )
     .await?;
+    // each row's last message, in one read
+    let shown_ns: Vec<i64> = rows.iter().filter_map(|r| r.get::<_, Option<i64>>("shown_n")).collect();
+    let thread_col = if marked { format!(", {}", thread_name("messages")) } else { String::new() };
+    let found = db::query(&c, &format!("SELECT {ENVELOPE_COLS}{thread_col} FROM messages WHERE n = ANY($1)"), &[&shown_ns]).await?;
+    let mut last: std::collections::HashMap<i64, Value> = found
+        .iter()
+        .map(|r| {
+            let mut m = with_ladder(r);
+            put_thread(&mut m, r);
+            (r.get::<_, i64>("n"), Value::Object(m))
+        })
+        .collect();
     let list: Vec<Value> = rows
         .iter()
-        .map(|r| json!({ "with": r.get::<_, String>("peer"), "unread": r.get::<_, i64>("unread"), "last": with_ladder(r) }))
+        .filter_map(|r| {
+            let shown: Option<i64> = r.get("shown_n");
+            let message = shown.and_then(|n| last.remove(&n));
+            // a message deleted between the two reads: the row comes with the
+            // next call (only the main conversation may have none at all)
+            if message.is_none() && !(main && shown.is_none()) {
+                return None;
+            }
+            Some(json!({ "with": r.get::<_, String>("peer"), "unread": r.get::<_, i64>("unread"), "last": message.unwrap_or(Value::Null) }))
+        })
         .collect();
     ok(json!({ "slug": me, "conversations": list }))
 }
@@ -112,6 +212,10 @@ fn parse_before(v: Option<&str>) -> ApiResult<Option<(DateTime<Utc>, i64)>> {
 /// page; `before` in the answer fetches the next older page (null at the
 /// start of the conversation). A bare time starts the paging there: what
 /// the hub received before that millisecond.
+///
+/// v2.7.0: `&thread=<name>` pages one thread, `&main=1` the main
+/// conversation only; neither is the whole pair, as before. With either, or
+/// with `&threads=1`, envelopes carry `thread`.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let me = caller(hub, req).await?;
@@ -129,18 +233,25 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let before = parse_before(req.query("before"))?;
     // the start: later than any message the hub can hold
     let (at, n) = before.unwrap_or((Utc.with_ymd_and_hms(9999, 12, 31, 0, 0, 0).single().unwrap_or_else(Utc::now), i64::MAX));
+    let thread = req.query("thread").map(str::to_string);
+    let main = req.query("main").map(str::to_string);
+    let asked = asks_threads(req.query("threads"));
     let c = hub.db.get().await?;
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+    let scope = scope(&c, &me, &with, thread.as_deref(), main.as_deref()).await?;
+    let narrowed = scope.sql();
+    // `thread` in the envelope, for a caller that knows threads
+    let thread_col = if asked || scope != Scope::Pair { format!(", {}", thread_name("messages")) } else { String::new() };
     let rows = db::query(
         &c,
         &format!(
-            "SELECT {ENVELOPE_COLS}, {translation} FROM messages WHERE n IN (
+            "SELECT {ENVELOPE_COLS}, {translation}{thread_col} FROM messages WHERE n IN (
                 (SELECT n FROM messages
-                  WHERE from_slug = $1 AND to_slug = $2 AND sender_deleted_at IS NULL AND (received_at, n) < ($3, $4)
+                  WHERE from_slug = $1 AND to_slug = $2 AND sender_deleted_at IS NULL AND (received_at, n) < ($3, $4){narrowed}
                   ORDER BY received_at DESC, n DESC LIMIT $5)
                 UNION
                 (SELECT n FROM messages
-                  WHERE from_slug = $2 AND to_slug = $1 AND recipient_deleted_at IS NULL AND (received_at, n) < ($3, $4)
+                  WHERE from_slug = $2 AND to_slug = $1 AND recipient_deleted_at IS NULL AND (received_at, n) < ($3, $4){narrowed}
                   ORDER BY received_at DESC, n DESC LIMIT $5))
              ORDER BY received_at DESC, n DESC LIMIT $5",
             translation = crate::translate::columns("messages")
@@ -159,6 +270,7 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .iter()
         .map(|r| {
             let mut m = with_ladder(r);
+            put_thread(&mut m, r);
             // v2.4.0: its translation, for its reader only
             if r.get::<_, String>("to_slug") == me {
                 if let Some(t) = crate::translate::envelope_translation(r) {
@@ -266,10 +378,16 @@ pub async fn delete_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
 
 /// `DELETE /api/conversations/{address}[?slug=]`: every copy the caller has
 /// of its conversation with that address, in short steps. `{"deleted": N}`.
+/// v2.7.0: `?thread=<name>` deletes the caller's copies in that thread
+/// only, `?main=1` in the main conversation only. The thread's record is
+/// never changed by a delete.
 #[tracing::instrument(level = "debug", skip(hub, req), ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn delete_conversation(hub: &Arc<Hub>, req: &mut Req, with: &str) -> ApiResult {
+    let thread = req.query("thread").map(str::to_string);
+    let main = req.query("main").map(str::to_string);
     let me = caller(hub, req).await?;
     let mut c = hub.db.get().await?;
+    let narrowed = scope(&c, &me, with, thread.as_deref(), main.as_deref()).await?.sql();
     // the conversation as it stands now: mail arriving meanwhile stays
     let upto: i64 = db::query_one(&c, "SELECT COALESCE(max(n), 0) FROM messages", &[]).await?.get(0);
     let mut deleted = 0usize;
@@ -281,13 +399,15 @@ pub async fn delete_conversation(hub: &Arc<Hub>, req: &mut Req, with: &str) -> A
         let tx = c.transaction().await?;
         let rows = db::query(
             &tx,
-            "SELECT n FROM messages WHERE n IN (
-                (SELECT n FROM messages WHERE from_slug = $1 AND to_slug = $2 AND sender_deleted_at IS NULL AND n <= $4
-                  ORDER BY n LIMIT $3)
-                UNION
-                (SELECT n FROM messages WHERE from_slug = $2 AND to_slug = $1 AND recipient_deleted_at IS NULL AND n <= $4
-                  ORDER BY n LIMIT $3))
-             ORDER BY n LIMIT $3 FOR UPDATE SKIP LOCKED",
+            &format!(
+                "SELECT n FROM messages WHERE n IN (
+                    (SELECT n FROM messages WHERE from_slug = $1 AND to_slug = $2 AND sender_deleted_at IS NULL AND n <= $4{narrowed}
+                      ORDER BY n LIMIT $3)
+                    UNION
+                    (SELECT n FROM messages WHERE from_slug = $2 AND to_slug = $1 AND recipient_deleted_at IS NULL AND n <= $4{narrowed}
+                      ORDER BY n LIMIT $3))
+                 ORDER BY n LIMIT $3 FOR UPDATE SKIP LOCKED"
+            ),
             &[&me, &with, &DELETE_BATCH, &upto],
         )
         .await?;
@@ -296,8 +416,10 @@ pub async fn delete_conversation(hub: &Arc<Hub>, req: &mut Req, with: &str) -> A
             tx.commit().await?;
             let left = db::query_opt(
                 &c,
-                "SELECT 1 FROM messages WHERE n <= $3 AND ((from_slug = $1 AND to_slug = $2 AND sender_deleted_at IS NULL)
-                    OR (from_slug = $2 AND to_slug = $1 AND recipient_deleted_at IS NULL)) LIMIT 1",
+                &format!(
+                    "SELECT 1 FROM messages WHERE n <= $3 AND ((from_slug = $1 AND to_slug = $2 AND sender_deleted_at IS NULL)
+                        OR (from_slug = $2 AND to_slug = $1 AND recipient_deleted_at IS NULL)){narrowed} LIMIT 1"
+                ),
                 &[&me, &with, &upto],
             )
             .await?;

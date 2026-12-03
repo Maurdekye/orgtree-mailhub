@@ -190,6 +190,7 @@ function renderMail () {
       + '" onclick="selmsg(\'' + esc(x.id) + '\')">'
       + '<div class="l1"><b>' + esc(x.from) + '</b>'
       + '<span class="arrow">→</span><b>' + esc(x.to) + '</b>'
+      + threadChip(x)
       + '<span class="state ' + st + '">' + st + '</span>'
       + '<span class="when">' + ago(x.received_at) + '</span></div>'
       + '<div class="snip">' + esc(snip) + '</div>'
@@ -199,6 +200,7 @@ function renderMail () {
   el('mread').innerHTML = cur
     ? '<div class="mhead"><b>' + esc(cur.from) + '</b>'
       + '<span class="arrow">→</span><b>' + esc(cur.to) + '</b>'
+      + threadChip(cur)
       + '<span>' + esc((cur.received_at ?? '').slice(0, 16).replace('T', ' '))
       + '</span>'
       + '<span class="state ' + stateOf(cur) + '">' + stateOf(cur) + '</span>'
@@ -209,6 +211,14 @@ function renderMail () {
             (a) => esc(a.name) + ' (' + Math.round(a.bytes / 1024) + ' KB)')
             .join(' · ') + '</div>' : '')
     : '<div class="empty">select a mail to read it</div>'
+}
+
+// v2.7.0: the thread a message is filed in (`thread`; mail in no thread is
+// the pair's main conversation and shows none)
+function threadChip (x) {
+  return x.thread
+    ? '<span class="chip" title="thread">' + esc(x.thread) + '</span>'
+    : ''
 }
 
 async function refresh () {

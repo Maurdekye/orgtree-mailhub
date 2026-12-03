@@ -34,6 +34,23 @@ pub const POLL_BATCH: i64 = 500;
 pub const ENVELOPE_COLS: &str = "n, id, from_slug, to_slug, body, kind, thread_id, sent_at, received_at, state, fetched_at, delivered_at, \
                                  read_at, attachments, reply_to, body_bytes, body_part, meta";
 
+/// The name of the thread a message is filed in (v2.7.0), as the column
+/// `thread_name` that `put_thread` reads. Selected only for a caller that
+/// asked for thread news, so everyone else's envelopes stay as 2.6 sent
+/// them (docs/v2-additions.md, "How a reader tells").
+pub fn thread_name(alias: &str) -> String {
+    format!("(SELECT th.thread FROM threads th WHERE th.n = {alias}.thread_n) AS thread_name")
+}
+
+/// `thread` in an envelope: the name of the thread the hub filed the
+/// message in, when its row was selected with `thread_name` and it is in
+/// one. `thread_id` beside it stays what the sender wrote.
+pub fn put_thread(m: &mut serde_json::Map<String, Value>, r: &tokio_postgres::Row) {
+    if let Some(name) = r.try_get::<_, Option<String>>("thread_name").ok().flatten() {
+        m.insert("thread".into(), json!(name));
+    }
+}
+
 /// What a v1 route says after the first 20,000 characters of a longer body
 /// (ruling 8 October: never a silent cut).
 pub fn continues_line(total_bytes: i64) -> String {
@@ -378,7 +395,12 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                 super::lockdown::apply(&tx, &slug, &fp, ch).await?;
                 lock_applied = true;
             }
+            // v2.7.0: threads belong to their owners. A previous owner's go
+            // with this claim, in the same transaction, and the other side of
+            // each is told; this owner's (made before it left) are still here
+            let removed = if inserted == 1 { crate::threads::owner_changed(&tx, &slug, &fp).await? } else { Default::default() };
             tx.commit().await?;
+            removed.done(hub);
             if inserted == 1 {
                 changed = true;
                 break;
@@ -523,16 +545,56 @@ pub async fn unregister(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 pub async fn poll(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // query parameters are validated before the handler body, as in FastAPI
     let wait = req.query_float("wait", 25.0)?;
-    poll_core(hub, auth::pairs(req.auth_header()), wait).await
+    // v2.7.0: a poll that asks for thread news says so in a JSON body
+    // (`{"threads": {...}}`). A poll never read its body before: no body, or
+    // one that is not a JSON object, is the poll it always was
+    let threads = {
+        let body = std::mem::take(&mut req.body);
+        match super::read_limited(body, POLL_BODY_MAX).await {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(Value::Object(mut o)) => o.remove("threads"),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    };
+    poll_core(hub, auth::pairs(req.auth_header()), wait, threads).await
 }
 
-/// `POST /api/poll` without its HTTP shell: the credentials and the wait,
-/// answered as the route answers (the stream calls this too, v2.5.0).
-pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64) -> ApiResult {
+/// The largest body a poll reads (its thread cursors; anything larger is
+/// ignored, as every poll body was before 2.7.0).
+const POLL_BODY_MAX: usize = 256 * 1024;
+
+/// The thread cursors a poll sent (`threads`: `{"<slug>": "<cursor>"}` for
+/// polling addresses of its own), or None for a poll that did not ask.
+fn poll_threads(slugs: &[String], threads: Option<Value>) -> ApiResult<Option<Vec<(String, i64)>>> {
+    let bad = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "threads must be an object of this poll's own addresses and their thread cursors");
+    match threads {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(o)) => {
+            let mut asked = Vec::with_capacity(o.len());
+            for (slug, cursor) in &o {
+                if !slugs.contains(slug) || !cursor.is_string() {
+                    return bad();
+                }
+                asked.push((slug.clone(), crate::threads::parse_cursor(cursor)?));
+            }
+            asked.sort();
+            Ok(Some(asked))
+        }
+        Some(_) => bad(),
+    }
+}
+
+/// `POST /api/poll` without its HTTP shell: the credentials, the wait and
+/// (v2.7.0) the thread cursors, answered as the route answers (the stream
+/// calls this too, v2.5.0).
+pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64, threads: Option<Value>) -> ApiResult {
     let slugs = authed_pairs(hub, pairs).await?;
     if slugs.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
     }
+    let asked = poll_threads(&slugs, threads)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
     let parked = hub.presence.park(&slugs);
@@ -541,14 +603,16 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64)
         loop {
             let slots = hub.presence.slots_for(&slugs);
             let listener = Listener::new(&slots);
-            let (messages, receipts) = poll_check(hub, &slugs).await?;
-            if !messages.is_empty() || !receipts.is_empty() || Instant::now() >= deadline {
-                return poll_answer(hub, &slugs, messages, receipts).await;
+            let (messages, receipts, news) = poll_check(hub, &slugs, asked.as_deref()).await?;
+            let news = asked.is_some().then_some(news);
+            let thread_news = news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
+            if !messages.is_empty() || !receipts.is_empty() || thread_news || Instant::now() >= deadline {
+                return poll_answer(hub, &slugs, messages, receipts, news).await;
             }
             tokio::select! {
                 _ = listener.wait() => {}
-                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, Vec::new(), Vec::new()).await,
-                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, Vec::new(), Vec::new()).await,
+                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, Vec::new(), Vec::new(), news).await,
+                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, Vec::new(), Vec::new(), news).await,
             }
         }
     }
@@ -557,13 +621,18 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64)
     answer
 }
 
+/// What is waiting for these addresses: their queued mail, the receipts
+/// their senders are owed, and (v2.7.0) for a poll that asked, each asking
+/// address's thread news after its cursor.
 #[tracing::instrument(level = "debug", skip(hub))]
-async fn poll_check(hub: &Hub, slugs: &[String]) -> ApiResult<(Vec<Value>, Vec<Value>)> {
+async fn poll_check(hub: &Hub, slugs: &[String], asked: Option<&[(String, i64)]>) -> ApiResult<(Vec<Value>, Vec<Value>, Vec<(String, crate::threads::News)>)> {
     let c = hub.db.get().await?;
+    // v2.7.0: `thread` in the envelope, for a poll that asked
+    let thread_col = if asked.is_some() { format!(", {}", thread_name("messages")) } else { String::new() };
     let msgs = db::query(
         &c,
         &format!(
-            "SELECT {ENVELOPE_COLS} FROM messages WHERE state = 'queued' AND to_slug = ANY($1)
+            "SELECT {ENVELOPE_COLS}{thread_col} FROM messages WHERE state = 'queued' AND to_slug = ANY($1)
              ORDER BY received_at, n LIMIT {POLL_BATCH}"
         ),
         &[&slugs],
@@ -582,7 +651,20 @@ async fn poll_check(hub: &Hub, slugs: &[String]) -> ApiResult<(Vec<Value>, Vec<V
         &[&slugs],
     )
     .await?;
-    let messages = msgs.iter().map(|r| Value::Object(envelope(r))).collect();
+    let messages = msgs
+        .iter()
+        .map(|r| {
+            let mut m = envelope(r);
+            put_thread(&mut m, r);
+            Value::Object(m)
+        })
+        .collect();
+    // the mail is read first and the thread news after it, so the news of a
+    // message's thread is in this answer or was in an earlier one
+    let mut news = Vec::new();
+    for (slug, after) in asked.unwrap_or_default() {
+        news.push((slug.clone(), crate::threads::news(&c, slug, *after).await?));
+    }
     let receipts = owed
         .iter()
         .map(|r| {
@@ -607,11 +689,11 @@ async fn poll_check(hub: &Hub, slugs: &[String]) -> ApiResult<(Vec<Value>, Vec<V
             })
         })
         .collect();
-    Ok((messages, receipts))
+    Ok((messages, receipts, news))
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn poll_answer(hub: &Hub, slugs: &[String], messages: Vec<Value>, receipts: Vec<Value>) -> ApiResult {
+async fn poll_answer(hub: &Hub, slugs: &[String], messages: Vec<Value>, receipts: Vec<Value>, news: Option<Vec<(String, crate::threads::News)>>) -> ApiResult {
     let c = hub.db.get().await?;
     mark_seen(hub, &c, slugs).await?;
     let mut roster = roster(hub, &c).await?;
@@ -655,6 +737,25 @@ async fn poll_answer(hub: &Hub, slugs: &[String], messages: Vec<Value>, receipts
     if !blocking.is_empty() {
         out["blocking"] = Value::Object(blocking);
     }
+    // v2.7.0: for a poll that asked, each asking address's thread news, and
+    // what the other side of its open threads says of them (left out when no
+    // thread has a status). A change of status is not a wake: the next
+    // answer carries it.
+    if let Some(news) = news {
+        let mut status = serde_json::Map::new();
+        let mut threads = serde_json::Map::new();
+        for (slug, n) in &news {
+            threads.insert(slug.clone(), n.json());
+            let view = crate::threads::status_view(hub, slug);
+            if !view.is_empty() {
+                status.insert(slug.clone(), crate::threads::view_json(&view));
+            }
+        }
+        out["threads"] = Value::Object(threads);
+        if !status.is_empty() {
+            out["thread_status"] = Value::Object(status);
+        }
+    }
     ok(out)
 }
 
@@ -695,8 +796,28 @@ pub async fn ack(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 /// Idempotent on the client-minted id: a retry answers `duplicate: true`
 /// with the ORIGINAL `received_at`, and the first payload wins. The 200 IS
 /// the "received" receipt.
-#[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
+///
+/// `POST /api/send`: the message is in the main conversation. Its
+/// `thread_id` is opaque text kept in the envelope, as it was in 2.6, even
+/// when it equals a thread's name (docs/v2-additions.md, "Sending into a
+/// thread").
 pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    send_core(hub, req, false).await
+}
+
+/// `POST /api/threads/send` (v2.7.0): the same send, into the thread its
+/// `thread_id` names. A thin entry: everything a send is happens in
+/// `send_core`. An older hub has no such route, so a message meant for a
+/// thread is never accepted there as a plain one.
+pub async fn send_named(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    send_core(hub, req, true).await
+}
+
+/// The one send every message goes through. `named`: the message goes into
+/// the thread `thread_id` names, which must exist (never made by a send); a
+/// new message reopens it when it is closed.
+#[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
+async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     let body = req.json_object().await?;
     let to = py_strip(&str_field(&body, "to")).to_string();
     // the recipient this send names, for the request log line if the hub
@@ -707,6 +828,22 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if !slugs.contains(&frm) {
         return refuse(StatusCode::UNAUTHORIZED, "sender credentials required");
     }
+    // v2.7.0: the thread a named send goes into, checked before anything is
+    // written
+    let into_thread = if named {
+        match body.get("thread_id") {
+            Some(Value::String(t)) if crate::threads::valid_name(t) => Some(t.clone()),
+            None | Some(Value::Null) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_id is required: the thread's name"),
+            Some(_) => {
+                return refuse(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "thread_id must be a thread's name: 1 to 64 characters, lowercase letters and digits in groups joined by single hyphens",
+                )
+            }
+        }
+    } else {
+        None
+    };
     // v2.6.0: a sender an address in lockdown does not list is refused
     // before its body touches the disk (review M4); the decision is made
     // again inside the transaction below. A retry of mail accepted before
@@ -753,6 +890,13 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if !known {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("no org registered as {}", py_repr_str(&to)));
     }
+    // v2.7.0: the thread's row, held until commit: a close, a removal and
+    // this send are each ordered before or after one another
+    let thread = match &into_thread {
+        Some(name) => crate::threads::find(&tx, &frm, &to, name, true).await?,
+        None => None,
+    };
+    let thread_n = thread.as_ref().map(|t| t.n);
     let mid = get_or(&body, "id").map(py_str).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     if mid.contains('\0') {
         // v1 stored it; PostgreSQL cannot, and stripping could collide
@@ -835,8 +979,15 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // v2.6.0 (lockdown review 10): a retry is the same sender writing to the
     // same recipient; an id another message holds is no retry, and is told
     // so after the block and lockdown checks (so it reveals nothing more)
-    let prior = db::query_opt(&tx, "SELECT from_slug, to_slug FROM messages WHERE id = $1", &[&mid]).await?;
-    let known = prior.as_ref().is_some_and(|r| r.get::<_, String>(0) == frm && r.get::<_, String>(1) == to);
+    // v2.7.0: and in the same conversation. A message id is one message in
+    // one place: the same thread again, or the main conversation again
+    let prior = db::query_opt(&tx, "SELECT from_slug, to_slug, thread_n FROM messages WHERE id = $1", &[&mid]).await?;
+    let known = prior.as_ref().is_some_and(|r| {
+        r.get::<_, String>(0) == frm
+            && r.get::<_, String>(1) == to
+            && r.get::<_, Option<i64>>(2) == thread_n
+            && (into_thread.is_none() || thread_n.is_some())
+    });
     let taken = prior.is_some() && !known;
     if !known {
         // v2.6.0: blocking. Asked under the recipient's row lock, which a
@@ -849,6 +1000,11 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         // row lock); a block is told first
         if let Some(body) = crate::lockdown::refusal(&tx, &frm, &to).await? {
             return Err(ApiError::Body(StatusCode::FORBIDDEN, body));
+        }
+        // v2.7.0: a thread that does not exist is refused, so a typing
+        // mistake never starts a conversation
+        if let (Some(name), None) = (&into_thread, &thread) {
+            return crate::threads::unknown(name, &to);
         }
         if taken {
             return refuse(StatusCode::CONFLICT, "this message id is already used by another message");
@@ -875,13 +1031,14 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         db::query_opt(
             &tx,
             "INSERT INTO messages (id, from_slug, to_slug, body, kind, thread_id, sent_at, received_at, attachments, reply_to,
-                                   body_bytes, body_part, meta)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (id) DO NOTHING RETURNING n",
-            &[&mid, &frm, &to, &text, &kind, &thread_id, &sent_at, &received, &Value::Array(metas), &reply_to, &body_bytes, &body_part, &meta],
+                                   body_bytes, body_part, meta, thread_n)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (id) DO NOTHING RETURNING n",
+            &[&mid, &frm, &to, &text, &kind, &thread_id, &sent_at, &received, &Value::Array(metas), &reply_to, &body_bytes, &body_part, &meta, &thread_n],
         )
         .await?
     };
     let fresh = inserted.is_some();
+    let mut reopened = false;
     let mut translating = false;
     let received = if let Some(row) = inserted {
         db::execute(&tx, "UPDATE attachments SET message_id = $1 WHERE id = ANY($2)", &[&mid, &lookup]).await?;
@@ -898,6 +1055,14 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         } else {
             crate::push::queue(&tx, &to).await?;
         }
+        // v2.7.0: a new message reopens a closed thread (a repeat of one the
+        // hub already accepted never gets here); its news goes to both sides.
+        // Written with the mail's own change log: both hold the logs' heads.
+        if let Some(t) = thread.as_ref().filter(|t| !t.open) {
+            db::execute(&tx, "UPDATE threads SET state = 'open', rev = rev + 1, state_by = $2, state_at = $3 WHERE n = $1", &[&t.n, &frm, &received]).await?;
+            crate::threads::log_changes(&tx, vec![(t.lo.clone(), t.n), (t.hi.clone(), t.n)]).await?;
+            reopened = true;
+        }
         // G1: both sides' devices see it (last: this holds the logs' heads)
         sync::log_changes(&tx, vec![(frm.clone(), row.get(0)), (to.clone(), row.get(0))]).await?;
         received
@@ -909,6 +1074,11 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         l.keep();
     }
     mark_seen(hub, &c, std::slice::from_ref(&frm)).await?;
+    if let (true, Some(t)) = (reopened, &thread) {
+        // open again: the mirror, and both sides' parked calls for the news
+        hub.threads.set(&t.lo, &t.hi, &t.thread, true);
+        hub.presence.wake([frm.as_str(), to.as_str()]);
+    }
     if fresh {
         hub.presence.wake([to.as_str()]);
         hub.presence.wake_sync([frm.as_str()]);

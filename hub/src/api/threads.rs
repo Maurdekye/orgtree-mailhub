@@ -1,0 +1,347 @@
+//! `POST /api/threads`, `POST /api/threads/state` and `GET /api/threads`
+//! (feature `threads`, v2.7.0; `crate::threads`; docs/v2-additions.md,
+//! "Threads"): create a thread with another address, close or reopen it,
+//! and list or search the caller's threads. Sending into one is
+//! `POST /api/threads/send`, a thin entry to `mail::send_core`.
+//!
+//! Create, close and reopen are refused where a send from the caller to the
+//! other address would be: the same block and lockdown questions, asked
+//! under the same row locks (both addresses' rows, taken in address order).
+
+use std::sync::Arc;
+
+use deadpool_postgres::GenericClient;
+use http::StatusCode;
+use serde_json::{json, Map, Value};
+
+use super::mail::{authed, mark_seen, one_address, valid_slug, ENVELOPE_COLS};
+use super::{ok, refuse, ApiError, ApiResult, Hub, Req};
+use crate::clock;
+use crate::db;
+use crate::threads::{self, Row, COLS, LIST_DEFAULT, LIST_MAX, NAME_RULE, NEW_PER_MINUTE, OP_MAX};
+use crate::wire::py_repr_str;
+
+/// `with`: the other address of the thread.
+fn with_of(body: &Map<String, Value>) -> ApiResult<String> {
+    match body.get("with") {
+        Some(Value::String(a)) if valid_slug(a) => Ok(a.clone()),
+        _ => refuse(StatusCode::UNPROCESSABLE_ENTITY, "with must be an address on this hub"),
+    }
+}
+
+/// `thread`: the thread's name.
+fn name_of(body: &Map<String, Value>) -> ApiResult<String> {
+    match body.get("thread") {
+        Some(Value::String(t)) if threads::valid_name(t) => Ok(t.clone()),
+        _ => refuse(StatusCode::UNPROCESSABLE_ENTITY, NAME_RULE),
+    }
+}
+
+/// Both addresses' identity rows, locked in address order as a send locks
+/// its recipient's (a block's and a lockdown's writes take them too, so
+/// each is ordered before or after this): the caller's fingerprint and the
+/// other's, or the refusal.
+async fn lock_pair(tx: &impl GenericClient, me: &str, with: &str) -> ApiResult<()> {
+    let both: Vec<&str> = if me == with { vec![me] } else { vec![me, with] };
+    let rows = db::query(tx, "SELECT slug FROM identities WHERE slug = ANY($1) ORDER BY slug FOR UPDATE", &[&both]).await?;
+    let has = |s: &str| rows.iter().any(|r| r.get::<_, String>(0) == s);
+    if !has(me) {
+        // unregistered between the credential check and here
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
+    if !has(with) {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("no org registered as {}", py_repr_str(with)));
+    }
+    Ok(())
+}
+
+/// What stops a send from `me` to `with` stops these too: a block first,
+/// then a lockdown, each with its own 403 body.
+async fn refused_as_a_send(tx: &impl GenericClient, me: &str, with: &str) -> ApiResult<()> {
+    if let Some(b) = crate::blocks::refusal(tx, me, with).await? {
+        return Err(ApiError::Body(StatusCode::FORBIDDEN, b));
+    }
+    if let Some(b) = crate::lockdown::refusal(tx, me, with).await? {
+        return Err(ApiError::Body(StatusCode::FORBIDDEN, b));
+    }
+    Ok(())
+}
+
+/// `POST /api/threads {"with", "thread", "op"?, "slug"?}`.
+#[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
+pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let body = req.json_object_strict_max(4096).await?;
+    let slugs = authed(hub, req).await?;
+    if slugs.is_empty() {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
+    let me = one_address(&slugs, body.get("slug"))?;
+    let with = with_of(&body)?;
+    req.refusal_to = Some(with.clone());
+    let name = name_of(&body)?;
+    let op = match body.get("op") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(o)) if (1..=OP_MAX).contains(&o.len()) && o.bytes().all(|b| (0x21..=0x7e).contains(&b)) => Some(o.clone()),
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("op must be 1 to {OP_MAX} printable ASCII characters without spaces")),
+    };
+    let (lo, hi) = threads::pair(&me, &with);
+    let mut c = hub.db.get().await?;
+    let tx = c.transaction().await?;
+    lock_pair(&tx, &me, &with).await?;
+    if let Some(existing) = threads::find(&tx, &me, &with, &name, true).await? {
+        // the same create again (a lost answer): answered as the first was
+        if op.is_some() && existing.op == op && existing.created_by == me {
+            tx.commit().await?;
+            mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+            return ok(json!({ "thread": existing.json(&me), "created": true, "duplicate": true }));
+        }
+        refused_as_a_send(&tx, &me, &with).await?;
+        // nothing is taken over silently: the caller decides what to do
+        // with the thread that is there
+        return Err(ApiError::Body(
+            StatusCode::CONFLICT,
+            json!({ "detail": format!("a thread named '{name}' already exists with {with}"), "thread": existing.json(&me) }),
+        ));
+    }
+    refused_as_a_send(&tx, &me, &with).await?;
+    // a name another owner pair left behind cannot be here: registering
+    // removes a previous owner's threads (`threads::owner_changed`)
+    let kept: i64 = db::query_one(&tx, "SELECT count(*) FROM threads WHERE lo = $1 AND hi = $2", &[&lo, &hi]).await?.get(0);
+    let limit = hub.cfg.threads_per_pair;
+    if kept >= limit {
+        return Err(ApiError::Body(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "detail": format!("there are already {kept} threads with {with}, the most this hub keeps for two addresses ({limit}): a closed thread without mail is removed in time"),
+                "max_threads_per_pair": limit,
+            }),
+        ));
+    }
+    // the creator's own row is held, so its creates are counted one at a time
+    let now = clock::now();
+    let window = chrono::Duration::seconds(60);
+    let recent = db::query_one(&tx, "SELECT count(*), min(created_at) FROM threads WHERE created_by = $1 AND created_at > $2", &[&me, &(now - window)]).await?;
+    if recent.get::<_, i64>(0) >= NEW_PER_MINUTE {
+        let oldest: Option<chrono::DateTime<chrono::Utc>> = recent.get(1);
+        let left = oldest.map(|o| (o + window - now).num_milliseconds()).unwrap_or(60_000);
+        let after = ((left + 999) / 1000).clamp(1, 60);
+        return Err(ApiError::Retry(
+            json!({ "detail": format!("too many new threads: an address makes at most {NEW_PER_MINUTE} a minute"), "retry_after": after }),
+            after,
+        ));
+    }
+    let row = db::query_one(
+        &tx,
+        &format!(
+            "WITH made AS (
+                INSERT INTO threads (lo, hi, lo_fp, hi_fp, thread, created_by, created_at, state_by, state_at, op)
+                SELECT $1::text, $2::text, (SELECT fingerprint FROM identities WHERE slug = $1), (SELECT fingerprint FROM identities WHERE slug = $2),
+                       $3::text, $4::text, $5::timestamptz, $4, $5, $6::text
+                RETURNING *)
+             SELECT {COLS} FROM made t"
+        ),
+        &[&lo, &hi, &name, &me, &now, &op],
+    )
+    .await?;
+    let made = Row::read(&row, 0);
+    // last: this holds the two logs' heads
+    threads::log_changes(&tx, vec![(lo.to_string(), made.n), (hi.to_string(), made.n)]).await?;
+    tx.commit().await?;
+    hub.threads.set(lo, hi, &name, true);
+    mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+    // both sides' parked calls: the other side sees it at once
+    hub.presence.wake([me.as_str(), with.as_str()]);
+    ok(json!({ "thread": made.json(&me), "created": true }))
+}
+
+/// `POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?, "slug"?}`.
+#[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
+pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let body = req.json_object_strict_max(4096).await?;
+    let slugs = authed(hub, req).await?;
+    if slugs.is_empty() {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
+    let me = one_address(&slugs, body.get("slug"))?;
+    let with = with_of(&body)?;
+    req.refusal_to = Some(with.clone());
+    let name = name_of(&body)?;
+    let open = match body.get("state") {
+        Some(Value::String(s)) if s == "open" => true,
+        Some(Value::String(s)) if s == "closed" => false,
+        _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "state must be open or closed"),
+    };
+    let if_rev = match body.get("if_rev") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) if n.as_i64().is_some_and(|r| r >= 0) => n.as_i64(),
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "if_rev must be the thread's revision (a whole number)"),
+    };
+    let mut c = hub.db.get().await?;
+    let tx = c.transaction().await?;
+    lock_pair(&tx, &me, &with).await?;
+    refused_as_a_send(&tx, &me, &with).await?;
+    let Some(t) = threads::find(&tx, &me, &with, &name, true).await? else {
+        return threads::unknown(&name, &with);
+    };
+    // already in the state asked for: nothing changes, whatever revision
+    // the caller last saw
+    if t.open == open {
+        tx.commit().await?;
+        mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+        return ok(json!({ "thread": t.json(&me) }));
+    }
+    if if_rev.is_some_and(|r| r != t.rev) {
+        return Err(ApiError::Body(
+            StatusCode::CONFLICT,
+            json!({ "detail": format!("the thread changed since revision {}", if_rev.unwrap_or_default()), "thread": t.json(&me) }),
+        ));
+    }
+    let row = db::query_one(
+        &tx,
+        &format!(
+            "WITH moved AS (
+                UPDATE threads SET state = $2, rev = rev + 1, state_by = $3, state_at = $4 WHERE n = $1 RETURNING *)
+             SELECT {COLS} FROM moved t"
+        ),
+        &[&t.n, &(if open { "open" } else { "closed" }), &me, &clock::now()],
+    )
+    .await?;
+    let moved = Row::read(&row, 0);
+    threads::log_changes(&tx, vec![(moved.lo.clone(), moved.n), (moved.hi.clone(), moved.n)]).await?;
+    tx.commit().await?;
+    hub.threads.set(&moved.lo, &moved.hi, &moved.thread, open);
+    mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+    hub.presence.wake([me.as_str(), with.as_str()]);
+    ok(json!({ "thread": moved.json(&me) }))
+}
+
+/// A list position: the other address and the name of the last thread a
+/// page returned, as `<address> <name>` (neither can hold a space).
+fn parse_after(v: Option<&str>) -> ApiResult<(String, String)> {
+    let Some(v) = v.filter(|v| !v.is_empty()) else { return Ok((String::new(), String::new())) };
+    match v.split_once(' ') {
+        Some((peer, name)) if valid_slug(peer) && threads::valid_name(name) => Ok((peer.to_string(), name.to_string())),
+        _ => refuse(StatusCode::UNPROCESSABLE_ENTITY, "after is not a thread list cursor from this hub"),
+    }
+}
+
+/// `GET /api/threads[?with=][&state=open|closed|all][&q=][&after=][&limit=][&slug=]`:
+/// the caller's threads with one address or with everyone, by the other
+/// address and then the name, each with its unread count, its last message
+/// and the other side's status.
+#[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
+pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let slugs = authed(hub, req).await?;
+    if slugs.is_empty() {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
+    let asked = req.query("slug").map(|s| Value::String(s.to_string()));
+    let me = one_address(&slugs, asked.as_ref())?;
+    let with = match req.query("with") {
+        None | Some("") => None,
+        Some(w) if valid_slug(w) => Some(w.to_string()),
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "with must be an address on this hub"),
+    };
+    let state = match req.query("state") {
+        None | Some("") | Some("all") => None,
+        Some("open") => Some("open"),
+        Some("closed") => Some("closed"),
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "state must be open, closed or all"),
+    };
+    let limit = match req.query("limit") {
+        None | Some("") => LIST_DEFAULT,
+        Some(l) => match l.trim().parse::<i64>() {
+            Ok(l) => l.clamp(1, LIST_MAX),
+            Err(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "limit must be a whole number"),
+        },
+    };
+    let (after_peer, after_name) = parse_after(req.query("after"))?;
+    // q matches literally, any case: names are lowercase, and LIKE's own
+    // characters are escaped
+    let q = req.query("q").map(str::trim).unwrap_or("").to_lowercase();
+    let pattern = format!("%{}%", crate::wire::pg_text(q).replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let c = hub.db.get().await?;
+    mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+    // one index scan per side of the pair; only threads the caller holds as
+    // the owner it is now
+    let rows = db::query(
+        &c,
+        &format!(
+            "SELECT x.peer,
+                    (SELECT count(*) FROM messages u
+                      WHERE u.to_slug = $1 AND u.from_slug = x.peer AND u.thread_n = t.n
+                        AND u.read_at IS NULL AND u.recipient_deleted_at IS NULL) AS unread,
+                    (SELECT b.n FROM (
+                        (SELECT n, received_at FROM messages
+                          WHERE from_slug = $1 AND to_slug = x.peer AND thread_n = t.n AND sender_deleted_at IS NULL
+                          ORDER BY received_at DESC, n DESC LIMIT 1)
+                        UNION ALL
+                        (SELECT n, received_at FROM messages
+                          WHERE from_slug = x.peer AND to_slug = $1 AND thread_n = t.n AND recipient_deleted_at IS NULL
+                          ORDER BY received_at DESC, n DESC LIMIT 1)
+                      ) b ORDER BY b.received_at DESC, b.n DESC LIMIT 1) AS last_n,
+                    {COLS}
+               FROM (
+                 (SELECT n, hi AS peer, thread FROM threads
+                   WHERE lo = $1 AND lo_fp = (SELECT fingerprint FROM identities WHERE slug = $1)
+                     AND ($2::text IS NULL OR hi = $2) AND ($3::text IS NULL OR state = $3) AND thread LIKE $4
+                     AND (hi, thread) > ($5, $6)
+                   ORDER BY hi, thread LIMIT $7)
+                 UNION ALL
+                 (SELECT n, lo AS peer, thread FROM threads
+                   WHERE hi = $1 AND lo <> $1 AND hi_fp = (SELECT fingerprint FROM identities WHERE slug = $1)
+                     AND ($2::text IS NULL OR lo = $2) AND ($3::text IS NULL OR state = $3) AND thread LIKE $4
+                     AND (lo, thread) > ($5, $6)
+                   ORDER BY lo, thread LIMIT $7)
+               ) x JOIN threads t ON t.n = x.n
+              ORDER BY x.peer, x.thread LIMIT $7"
+        ),
+        &[&me, &with, &state, &pattern, &after_peer, &after_name, &(limit + 1)],
+    )
+    .await?;
+    let more = rows.len() as i64 > limit;
+    let page: Vec<&tokio_postgres::Row> = rows.iter().take(limit as usize).collect();
+    // each thread's newest message the caller still holds, in one read
+    let last_ns: Vec<i64> = page.iter().filter_map(|r| r.get::<_, Option<i64>>("last_n")).collect();
+    let mut last: std::collections::HashMap<i64, Value> = std::collections::HashMap::new();
+    if !last_ns.is_empty() {
+        let found = db::query(
+            &c,
+            &format!(
+                "SELECT {ENVELOPE_COLS}, {}, {} FROM messages WHERE n = ANY($1)",
+                crate::translate::columns("messages"),
+                super::mail::thread_name("messages")
+            ),
+            &[&last_ns],
+        )
+        .await?;
+        for r in &found {
+            let mut m = super::history::with_ladder(r);
+            super::mail::put_thread(&mut m, r);
+            // its translation, for its reader only (v2.4.0)
+            if r.get::<_, String>("to_slug") == me {
+                if let Some(t) = crate::translate::envelope_translation(r) {
+                    m.insert("translation".into(), t);
+                }
+            }
+            last.insert(r.get("n"), Value::Object(m));
+        }
+    }
+    let mut list = Vec::with_capacity(page.len());
+    let mut next = None;
+    for r in &page {
+        let t = Row::read(r, 3);
+        let peer: String = r.get("peer");
+        let mut v = t.json(&me);
+        v["unread"] = json!(r.get::<_, i64>("unread"));
+        v["last"] = r.get::<_, Option<i64>>("last_n").and_then(|n| last.remove(&n)).unwrap_or(Value::Null);
+        // what the other side says of it; a closed thread has none
+        v["status"] = match t.open.then(|| threads::status_of(hub, &me, &peer, &t.thread)).flatten() {
+            Some(s) => threads::status_json(s),
+            None => Value::Null,
+        };
+        next = Some(format!("{peer} {}", t.thread));
+        list.push(v);
+    }
+    ok(json!({ "slug": me, "threads": list, "after": if more { next } else { None } }))
+}

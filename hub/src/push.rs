@@ -104,6 +104,9 @@ struct Web {
     vapid: Vec<u8>,
     navigate: String,
     preview: bool,
+    /// the browser can open a thread (`threads: true`, v2.7.0): only then
+    /// does a notification name one
+    threads: bool,
 }
 
 /// tokio-postgres logs parameters at DEBUG even though our SQL wrapper does
@@ -295,6 +298,11 @@ fn subscription(body: &serde_json::Map<String, Value>) -> Result<Subscription, &
                 Some(Value::Bool(on)) => *on,
                 Some(_) => return Err("preview must be true or false"),
             },
+            threads: match body.get("threads") {
+                None => false,
+                Some(Value::Bool(on)) => *on,
+                Some(_) => return Err("threads must be true or false"),
+            },
         }),
         Some(_) => return Err("kind must be unifiedpush or webpush"),
     };
@@ -307,7 +315,7 @@ fn subscription(body: &serde_json::Map<String, Value>) -> Result<Subscription, &
 }
 
 /// POST /api/push {slug?, device_id, endpoint, p256dh, auth} and for a
-/// browser {kind: "webpush", vapid, navigate, preview?} besides, or
+/// browser {kind: "webpush", vapid, navigate, preview?, threads?} besides, or
 /// DELETE /api/push?slug=...&device_id=... . Shared identity credentials
 /// retain their existing authority; device credentials act only for self.
 /// No body, endpoint, secret or result is instrumented here.
@@ -440,9 +448,9 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
             // from before the registration is not announced. The same
             // subscription registered again keeps what it has announced.
             "INSERT INTO device_push (slug, device_id, registration, endpoint, p256dh, auth, next_attempt, destination,
-                                      kind, vapid, navigate, preview, notified_until)
+                                      kind, vapid, navigate, preview, notified_until, threads)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                     CASE WHEN $9 = 'webpush' THEN (SELECT COALESCE(max(n), 0) FROM messages) END)
+                     CASE WHEN $9 = 'webpush' THEN (SELECT COALESCE(max(n), 0) FROM messages) END, $13)
              ON CONFLICT (slug, device_id) DO UPDATE SET
                registration = CASE WHEN (device_push.endpoint, device_push.p256dh, device_push.auth, device_push.kind, device_push.vapid)
                  IS DISTINCT FROM (EXCLUDED.endpoint, EXCLUDED.p256dh, EXCLUDED.auth, EXCLUDED.kind, EXCLUDED.vapid)
@@ -455,6 +463,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                  THEN device_push.notified_until ELSE EXCLUDED.notified_until END,
                endpoint = EXCLUDED.endpoint, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth,
                kind = EXCLUDED.kind, vapid = EXCLUDED.vapid, navigate = EXCLUDED.navigate, preview = EXCLUDED.preview,
+               threads = EXCLUDED.threads,
                destination = EXCLUDED.destination, attempts = 0",
             &[
                 &slug,
@@ -469,6 +478,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                 &SecretParam(s.web.as_ref().map(|w| &w.vapid)),
                 &s.web.as_ref().map(|w| &w.navigate),
                 &s.web.as_ref().is_none_or(|w| w.preview),
+                &s.web.as_ref().is_some_and(|w| w.threads),
             ],
         )
         .await?;
@@ -541,7 +551,7 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
          UPDATE device_push p SET next_attempt = $1::timestamptz + interval '60 seconds', last_attempt = $1
            FROM due WHERE p.slug = due.slug AND p.device_id = due.device_id
          RETURNING p.slug, p.device_id, p.registration, p.pending, p.attempts, p.endpoint, p.p256dh, p.auth, p.destination,
-                   p.vapid, p.navigate, p.preview, p.notified_until",
+                   p.vapid, p.navigate, p.preview, p.notified_until, p.threads",
         &[&clock::now(), &(slots as i64), &busy],
     )
     .await?;
@@ -559,7 +569,7 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
                 p256dh: r.get(6),
                 auth: r.get(7),
                 web: match (r.get::<_, Option<Vec<u8>>>(9), r.get::<_, Option<String>>(10)) {
-                    (Some(vapid), Some(navigate)) => Some(Web { vapid, navigate, preview: r.get(11) }),
+                    (Some(vapid), Some(navigate)) => Some(Web { vapid, navigate, preview: r.get(11), threads: r.get(13) }),
                     _ => None,
                 },
             },
@@ -581,7 +591,8 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
     }
     let rows = db::query(
         &c,
-        "SELECT m.n, m.from_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), COALESCE(t.body, m.body), m.attachments
+        "SELECT m.n, m.from_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), COALESCE(t.body, m.body), m.attachments,
+                (SELECT th.thread FROM threads th WHERE th.n = m.thread_n)
            FROM messages m
            LEFT JOIN identities i ON i.slug = m.from_slug
            LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
@@ -613,6 +624,8 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
                 .as_array()
                 .map(|files| files.iter().filter_map(|f| f.get("name").and_then(Value::as_str).map(str::to_string)).collect())
                 .unwrap_or_default(),
+            // v2.7.0: the thread, for a browser that can open one
+            thread: r.get::<_, Option<String>>(5).filter(|_| web.threads),
         })
         .collect();
     Ok(Some((webpush::payload(&notes, &web.navigate, web.preview, unread), newest)))

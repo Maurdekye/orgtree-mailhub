@@ -32,6 +32,10 @@ pub struct Note {
     pub text: String,
     /// The names of its files.
     pub files: Vec<String>,
+    /// The thread it is filed in (v2.7.0), told only for a browser that
+    /// registered with `threads: true`; None otherwise and for the main
+    /// conversation.
+    pub thread: Option<String>,
 }
 
 impl Note {
@@ -99,10 +103,21 @@ pub fn payload(notes: &[Note], navigate: &str, preview: bool, unread: i64) -> St
         };
         (format!("{count} new messages"), body)
     };
+    // v2.7.0: all of it from one sender in one thread (and the browser asked
+    // for thread names): the notification names the thread and opens it. One
+    // sender in two conversations opens the contact, as before.
+    let thread = newest.thread.as_deref().filter(|t| preview && one_sender && notes.iter().all(|n| n.thread.as_deref() == Some(*t)));
+    let title = match thread {
+        // the thread's name is never cut off: the sender's name gives way
+        Some(t) => format!("{} · {t}", cut(&title, TITLE_MAX.saturating_sub(t.chars().count() + 3).max(1))),
+        None => title,
+    };
     // one sender whose name may be shown: the notification opens that chat.
     // With the text switched off not even the sender's address goes along.
     let (to, tag) = if !preview {
         (navigate.to_string(), "hc-new".to_string())
+    } else if let Some(t) = thread {
+        (format!("{navigate}#/chat/{}/{t}", newest.from), format!("hc-{}/{t}", newest.from))
     } else if one_sender {
         (format!("{navigate}#/chat/{}", newest.from), format!("hc-{}", newest.from))
     } else {
@@ -207,7 +222,48 @@ mod tests {
     use p256::ecdsa::{signature::Verifier, VerifyingKey};
 
     fn note(from: &str, name: &str, text: &str, files: &[&str]) -> Note {
-        Note { from: from.into(), name: name.into(), text: text.into(), files: files.iter().map(|f| f.to_string()).collect() }
+        Note { from: from.into(), name: name.into(), text: text.into(), files: files.iter().map(|f| f.to_string()).collect(), thread: None }
+    }
+
+    fn in_thread(from: &str, name: &str, text: &str, thread: &str) -> Note {
+        Note { thread: Some(thread.into()), ..note(from, name, text, &[]) }
+    }
+
+    #[test]
+    fn a_thread_is_named_when_all_of_it_is_in_one() {
+        // one message in a thread
+        let p = parsed(&payload(&[in_thread("ann.3f9c2a", "Ann Example", "the draft is up", "release-notes")], APP, true, 1));
+        assert_eq!(
+            p["notification"],
+            json!({"title": "Ann Example · release-notes", "body": "the draft is up",
+                   "navigate": "https://pc.example.ts.net/#/chat/ann.3f9c2a/release-notes", "tag": "hc-ann.3f9c2a/release-notes", "silent": false})
+        );
+        // several in the same thread: still that thread
+        let p = parsed(&payload(&[in_thread("ann.3f9c2a", "Ann", "b", "plans"), in_thread("ann.3f9c2a", "Ann", "a", "plans")], APP, true, 2));
+        assert_eq!(p["notification"]["title"], "Ann · plans");
+        assert_eq!(p["notification"]["body"], "b (+1 more)");
+        // one sender in two conversations: the contact
+        for mixed in [
+            vec![in_thread("ann.3f9c2a", "Ann", "b", "plans"), note("ann.3f9c2a", "Ann", "a", &[])],
+            vec![note("ann.3f9c2a", "Ann", "b", &[]), in_thread("ann.3f9c2a", "Ann", "a", "plans")],
+            vec![in_thread("ann.3f9c2a", "Ann", "b", "plans"), in_thread("ann.3f9c2a", "Ann", "a", "other")],
+        ] {
+            let p = parsed(&payload(&mixed, APP, true, 2));
+            assert_eq!(p["notification"]["title"], "Ann");
+            assert_eq!(p["notification"]["navigate"], "https://pc.example.ts.net/#/chat/ann.3f9c2a");
+            assert_eq!(p["notification"]["tag"], "hc-ann.3f9c2a");
+        }
+        // several senders: as before, whatever their threads
+        let p = parsed(&payload(&[in_thread("k.111111", "Kim", "c", "plans"), in_thread("ann.3f9c2a", "Ann", "b", "plans")], APP, true, 2));
+        assert_eq!((p["notification"]["title"].clone(), p["notification"]["tag"].clone()), (json!("2 new messages"), json!("hc-many")));
+        // with the text switched off nothing of the mail goes along, the thread's name included
+        let quiet = payload(&[in_thread("ann.3f9c2a", "Ann", "x", "secret-plan")], APP, false, 1);
+        assert!(!quiet.contains("secret-plan") && !quiet.contains("ann.3f9c2a"), "{quiet}");
+        // a long name gives way to the thread's name
+        let p = parsed(&payload(&[in_thread("ann.3f9c2a", &"N".repeat(200), "x", &"t".repeat(64))], APP, true, 1));
+        let title = p["notification"]["title"].as_str().unwrap();
+        assert!(title.chars().count() <= TITLE_MAX, "{title}");
+        assert!(title.ends_with(&format!(" · {}", "t".repeat(64))), "{title}");
     }
 
     const APP: &str = "https://pc.example.ts.net/";

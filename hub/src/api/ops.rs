@@ -40,6 +40,8 @@ pub async fn healthz(hub: &Arc<Hub>, on_door: bool) -> ApiResult {
         "max_message_bytes": limit,
         "version": crate::VERSION,
         "features": features(hub),
+        // v2.7.0: how many threads two addresses keep between them
+        "max_threads_per_pair": hub.cfg.threads_per_pair,
         // the hub's clock in unix milliseconds, so a client on several hubs
         // can estimate each one's offset (lazy history orders by hub times)
         "now": clock::now().timestamp_millis(),
@@ -77,7 +79,7 @@ fn features(hub: &Hub) -> Vec<&'static str> {
 /// The protocol additions this hub serves (docs/v2-additions.md), so a
 /// client can tell what a hub supports without probing routes.
 pub const FEATURES: &[&str] =
-    &["person", "profile", "profile_pictures", "reply_to", "sync", "devices", "history", "delete", "long_messages", "message_limit", "directory", "uploads", "link", "device_keys", "active", "lazy_history", "door", "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible", "translate", "webpush", "last_active", "blocking", "lockdown", "profile_at", "attachment-copy"];
+    &["person", "profile", "profile_pictures", "reply_to", "sync", "devices", "history", "delete", "long_messages", "message_limit", "directory", "uploads", "link", "device_keys", "active", "lazy_history", "door", "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible", "translate", "webpush", "last_active", "blocking", "lockdown", "profile_at", "attachment-copy", "threads"];
 
 /// v1 read the page in text mode, so line endings reached the browser as
 /// `\n` whatever the checkout's were; the embedded copy is served the same.
@@ -142,7 +144,8 @@ pub async fn ui_messages(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         }
     };
     let c = hub.db.get().await?;
-    let cols = super::mail::ENVELOPE_COLS;
+    // v2.7.0: with the thread each message is filed in, if any
+    let cols = format!("{}, {}", super::mail::ENVELOPE_COLS, super::mail::thread_name("messages"));
     let page = "AND ($2::timestamptz IS NULL OR received_at < $2 OR (received_at = $2 AND n < $3))
                 ORDER BY received_at DESC, n DESC LIMIT $4";
     let rows = if !org.is_empty() {
@@ -195,6 +198,7 @@ pub async fn ui_messages(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .iter()
         .map(|m| {
             let mut e = envelope(m);
+            super::mail::put_thread(&mut e, m);
             e.insert("state".into(), json!(m.get::<_, String>("state")));
             e.insert("delivered_at".into(), json!(m.get::<_, Option<String>>("delivered_at")));
             e.insert("read_at".into(), json!(m.get::<_, Option<String>>("read_at")));

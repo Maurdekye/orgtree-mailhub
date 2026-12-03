@@ -50,6 +50,17 @@
 //! Shown as online is (never an Invisible person), and an org's say ends
 //! when it is seen offline, as busy does. When it was last active is kept in
 //! the database (`identities.active_at`), not here.
+//!
+//! v2.7.0: who is listening on a thread (feature `threads`,
+//! docs/v2-additions.md "Who is listening"; Orgtree docket
+//! implement-threads-mail-hub-2-7-0-hubchat-1-6-0-o, user 2026-12-03). An
+//! org or an agent session says, with its presence report, whether an agent
+//! is there to take a new message in its threads and whether the agent that
+//! handles each is in a turn now: a default and overrides per thread
+//! (`ThreadStatus`). Kept here, in memory only, on the presence clock: it is
+//! dropped when the address is seen offline and it lapses when the address
+//! has not said it again for two of its five-minute refreshes
+//! (`THREAD_STATUS_LAPSE`), so a viewer is never shown a stale one.
 
 #[cfg(all(feature = "test-clock", not(debug_assertions)))]
 compile_error!("test-clock moves the presence clock and must not be used in a release build");
@@ -75,6 +86,32 @@ pub const HANG_UP_GRACE: Duration = Duration::from_secs(10);
 /// "say an hour"; Orgtree docket
 /// org-presence-busy-orange-when-no-org-inbox-holde). The one place it lives.
 pub const BUSY_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// how often an address that reports its threads' status says it again (and
+/// on every change): the clients' side
+pub const THREAD_STATUS_REFRESH: Duration = Duration::from_secs(5 * 60);
+/// a report this old has lapsed: two missed refreshes and half a minute's
+/// grace for a slow call (user 2026-12-03, approved plan section 2.4). The
+/// one place it lives.
+pub const THREAD_STATUS_LAPSE: Duration = Duration::from_secs(2 * 5 * 60 + 30);
+/// overrides one report may carry
+pub const THREAD_STATUS_MAX: usize = 2000;
+
+/// What an address says of its threads (v2.7.0): for each, whether an agent
+/// is listening and whether the one that handles it is in a turn now. A
+/// default for all of them, and overrides by `(the other address, the
+/// thread's name)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadStatus {
+    pub default: (bool, bool),
+    pub threads: HashMap<(String, String), (bool, bool)>,
+}
+
+struct Reported {
+    status: ThreadStatus,
+    /// when it was said, on the presence clock
+    at: u64,
+}
 
 /// A person's own choice of how they show (`POST /api/status`, v2.3.0):
 /// Automatic (the hub's rules: online, busy an hour after their last device
@@ -174,6 +211,11 @@ pub struct Slot {
     fronts: Mutex<HashMap<String, i64>>,
     /// when this run first saw the address (the presence clock)
     born: u64,
+    /// what it says of its threads (v2.7.0), until it is seen offline or the
+    /// report lapses
+    thread_status: Mutex<Option<Reported>>,
+    /// whether `thread_status` holds one (read without the lock)
+    has_thread_status: AtomicBool,
 }
 
 impl Slot {
@@ -192,6 +234,8 @@ impl Slot {
             status: AtomicU8::new(Status::Auto as u8),
             fronts: Mutex::new(HashMap::new()),
             born,
+            thread_status: Mutex::new(None),
+            has_thread_status: AtomicBool::new(false),
         }
     }
 }
@@ -214,6 +258,10 @@ pub struct Presence {
     /// answers for it (`soft_roster_changed`) and a phone in a pocket is not
     /// woken
     soft_roster: AtomicU64,
+    /// counts the changes in what addresses say of their threads (v2.7.0):
+    /// the presence loop wakes the parked syncs when it moved, and a device
+    /// in use answers if what IT is told changed (it is in its print)
+    thread_status_seq: AtomicU64,
 }
 
 impl Default for Presence {
@@ -226,6 +274,7 @@ impl Default for Presence {
             link: Notify::new(),
             gone_active: Mutex::new(Vec::new()),
             soft_roster: AtomicU64::new(0),
+            thread_status_seq: AtomicU64::new(0),
         }
     }
 }
@@ -331,6 +380,78 @@ impl Presence {
     /// {active}`, v2.6.0).
     pub fn declare_active(&self, slug: &str, active: bool) {
         self.slot(slug).declared_active.store(active, Ordering::Release);
+    }
+
+    /// The address says what its threads' status is (`POST /api/presence
+    /// {thread_status}`, v2.7.0), or withdraws it (`None`). Counted as a
+    /// change only when what anyone could be told differs from what stood.
+    pub fn set_thread_status(&self, slug: &str, status: Option<ThreadStatus>) {
+        let slot = self.slot(slug);
+        let now = self.now_ms();
+        let mut held = slot.thread_status.lock().unwrap_or_else(|e| e.into_inner());
+        let stood = held.as_ref().filter(|r| !lapsed(r.at, now)).map(|r| &r.status);
+        let changed = stood != status.as_ref();
+        *held = status.map(|status| Reported { status, at: now });
+        slot.has_thread_status.store(held.is_some(), Ordering::Release);
+        drop(held);
+        if changed {
+            self.thread_status_seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// What `viewer` is told of `reporter`'s side of their open thread
+    /// `thread` (v2.7.0): none for a person, and for an address nobody
+    /// holds; `(false, false)` for an org or an agent session that is
+    /// offline; what it says (the thread's override, else its default) while
+    /// it is online and its report has not lapsed; none when it is online
+    /// and says nothing (an older Orgtree) or its report lapsed.
+    pub fn thread_status(&self, reporter: &str, viewer: &str, thread: &str) -> Option<(bool, bool)> {
+        let map = self.slots.pin();
+        // every registered address has a slot (`seed_presence` at start,
+        // `register` since): none means nobody holds the address now
+        let slot = map.get(reporter)?;
+        if slot.person.load(Ordering::Acquire) {
+            return None;
+        }
+        let now = self.now_ms();
+        if !slot.shown_at(now) {
+            return Some((false, false));
+        }
+        if !slot.has_thread_status.load(Ordering::Acquire) {
+            return None;
+        }
+        let held = slot.thread_status.lock().unwrap_or_else(|e| e.into_inner());
+        let r = held.as_ref().filter(|r| !lapsed(r.at, now))?;
+        // one lookup key per call: the reports are small
+        Some(r.status.threads.get(&(viewer.to_string(), thread.to_string())).copied().unwrap_or(r.status.default))
+    }
+
+    /// How many times what addresses say of their threads has changed
+    /// (v2.7.0).
+    pub fn thread_status_seq(&self) -> u64 {
+        self.thread_status_seq.load(Ordering::Acquire)
+    }
+
+    /// Drop the reports that lapsed (the presence loop, every second), so a
+    /// viewer's parked sync hears that the status is gone. An address seen
+    /// offline loses its report in `now_sets`.
+    pub fn lapse_thread_status(&self) {
+        let now = self.now_ms();
+        let mut dropped = false;
+        for (_, s) in self.slots.pin().iter() {
+            if !s.has_thread_status.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut held = s.thread_status.lock().unwrap_or_else(|e| e.into_inner());
+            if held.as_ref().is_some_and(|r| lapsed(r.at, now)) {
+                *held = None;
+                s.has_thread_status.store(false, Ordering::Release);
+                dropped = true;
+            }
+        }
+        if dropped {
+            self.thread_status_seq.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Whether the address is a person (`identities.kind`): only a person is
@@ -510,6 +631,11 @@ impl Presence {
                 if s.declared_active.swap(false, Ordering::AcqRel) {
                     self.gone_active.lock().unwrap_or_else(|e| e.into_inner()).push(k.clone());
                 }
+                // v2.7.0: nor does what it said of its threads outlive it
+                if s.has_thread_status.swap(false, Ordering::AcqRel) {
+                    *s.thread_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.thread_status_seq.fetch_add(1, Ordering::AcqRel);
+                }
             }
         }
         on.sort_unstable();
@@ -630,6 +756,11 @@ impl Slot {
         let since = last.unwrap_or(self.born as i64);
         (now_ms as i64).saturating_sub(since) >= BUSY_AFTER.as_millis() as i64
     }
+}
+
+/// Has a thread status said at `at` lapsed by `now` (the presence clock)?
+fn lapsed(at: u64, now: u64) -> bool {
+    now.saturating_sub(at) > THREAD_STATUS_LAPSE.as_millis() as u64
 }
 
 fn enabled(n: &Notify) -> std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> {

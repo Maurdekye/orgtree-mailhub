@@ -602,6 +602,12 @@ async fn the_upgrade_fills_last_active_from_what_the_hub_has() {
     sql.batch_execute(&format!(
         "UPDATE identities SET status_since = now() - interval '1 hour' WHERE slug = '{ivy}';
          UPDATE devices SET active_until = now() - interval '2 minutes' WHERE slug IN ('{ivy}', '{pat}');
+         DROP TABLE thread_log;
+         DROP TABLE threads;
+         ALTER TABLE messages DROP COLUMN thread_n;
+         ALTER TABLE mailbox_heads DROP COLUMN thread_seq;
+         ALTER TABLE device_push DROP COLUMN threads;
+         ALTER TABLE identities DROP COLUMN name_at, DROP COLUMN about_at, DROP COLUMN language_at;
          DROP TABLE lockdown_allow;
          DROP TABLE lockdowns;
          DROP TABLE blocks;

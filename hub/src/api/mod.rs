@@ -16,6 +16,7 @@ pub mod ops;
 pub mod pictures;
 pub mod stream;
 pub mod sync;
+pub mod threads;
 pub mod transfers;
 pub mod typing;
 
@@ -70,6 +71,9 @@ pub struct Hub {
     pub lockdown: crate::lockdown::Lockdowns,
     /// the open WebSocket streams (v2.5.0)
     pub streams: stream::Streams,
+    /// the open threads of each address, as the database says (v2.7.0;
+    /// `crate::threads`)
+    pub threads: crate::threads::Open,
 }
 
 pub type Resp = Response<Body>;
@@ -80,6 +84,9 @@ pub enum ApiError {
     Http(StatusCode, String),
     /// a framework-shaped refusal whose whole body is given
     Body(StatusCode, Value),
+    /// too many requests (429): the body, and after how many seconds to try
+    /// again (the `Retry-After` header)
+    Retry(Value, i64),
     /// anything v1 would have crashed on: 500, plain text
     Internal(anyhow::Error),
 }
@@ -137,6 +144,7 @@ impl ApiError {
                 Some(other) => Some(other.to_string()),
                 None => None,
             },
+            ApiError::Retry(v, _) => v.get("detail").and_then(Value::as_str).map(str::to_string),
             _ => None,
         }
     }
@@ -145,6 +153,13 @@ impl ApiError {
         match self {
             ApiError::Http(s, detail) => json(s, &serde_json::json!({ "detail": detail })),
             ApiError::Body(s, body) => json(s, &body),
+            ApiError::Retry(body, after) => {
+                let mut r = json(StatusCode::TOO_MANY_REQUESTS, &body);
+                if let Ok(v) = HeaderValue::from_str(&after.to_string()) {
+                    r.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+                r
+            }
             ApiError::Internal(e) => {
                 tracing::error!(error = %format!("{e:#}"), "request failed");
                 plain(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
@@ -241,7 +256,7 @@ impl Req {
     }
 }
 
-async fn read_limited(body: Body, limit: usize) -> ApiResult<Bytes> {
+pub(super) async fn read_limited(body: Body, limit: usize) -> ApiResult<Bytes> {
     let limited = http_body_util::Limited::new(body, limit);
     match limited.collect().await {
         Ok(c) => Ok(c.to_bytes()),
@@ -280,6 +295,10 @@ enum Route {
     BlocksSet,
     LockdownGet,
     LockdownSet,
+    ThreadsList,
+    ThreadsCreate,
+    ThreadsState,
+    ThreadsSend,
     Conversations,
     Directory,
     History,
@@ -326,6 +345,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/identity" => return get_or_post(IdentityGet, IdentitySet),
         "/api/blocks" => return get_or_post(BlocksGet, BlocksSet),
         "/api/lockdown" => return get_or_post(LockdownGet, LockdownSet),
+        "/api/threads" => return get_or_post(ThreadsList, ThreadsCreate),
         _ => {}
     }
     // POST here is the active signal; DELETE still signs out a device that
@@ -363,6 +383,8 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/poll" => (Poll, Method::POST),
         "/api/ack" => (Ack, Method::POST),
         "/api/send" => (Send, Method::POST),
+        "/api/threads/state" => (ThreadsState, Method::POST),
+        "/api/threads/send" => (ThreadsSend, Method::POST),
         "/api/receipts" => (Receipts, Method::POST),
         "/api/attachments" => (Upload, Method::POST),
         "/api/attachments/copy" => (AttachmentCopy, Method::POST),
@@ -558,6 +580,10 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         Route::BlocksSet => blocks::set(hub, req).await,
         Route::LockdownGet => lockdown::get(hub, req).await,
         Route::LockdownSet => lockdown::set(hub, req).await,
+        Route::ThreadsList => threads::list(hub, req).await,
+        Route::ThreadsCreate => threads::create(hub, req).await,
+        Route::ThreadsState => threads::state(hub, req).await,
+        Route::ThreadsSend => mail::send_named(hub, req).await,
         Route::Conversations => history::conversations(hub, req).await,
         Route::Directory => mail::directory(hub, req).await,
         Route::History => history::history(hub, req).await,
@@ -612,5 +638,12 @@ mod tests {
         assert_eq!(route(&Method::GET, "/api/attachments/a/b"), None);
         assert_eq!(route(&Method::GET, "/api/../ui/messages"), None);
         assert_eq!(route(&Method::HEAD, "/healthz"), Some(Err("GET")));
+        // v2.7.0
+        assert_eq!(route(&Method::GET, "/api/threads"), Some(Ok(Route::ThreadsList)));
+        assert_eq!(route(&Method::POST, "/api/threads"), Some(Ok(Route::ThreadsCreate)));
+        assert_eq!(route(&Method::POST, "/api/threads/state"), Some(Ok(Route::ThreadsState)));
+        assert_eq!(route(&Method::POST, "/api/threads/send"), Some(Ok(Route::ThreadsSend)));
+        assert_eq!(route(&Method::GET, "/api/threads/send"), Some(Err("POST")));
+        assert_eq!(route(&Method::POST, "/api/threads/other"), None);
     }
 }

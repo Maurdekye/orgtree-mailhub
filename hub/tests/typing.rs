@@ -244,8 +244,8 @@ async fn typing_is_bounded_and_never_stored() {
         (json!({ "to": [5] }), "to must be"),
         (json!({ "to": eleven }), "to must be"),
         (json!({}), "to must be"),
-        (json!({ "to": [&ann.0], "text": "hello" }), "carries only slug and to, not text"),
-        (json!({ "to": [&ann.0], "id": "x", "state": "typing" }), "carries only slug and to, not id"),
+        (json!({ "to": [&ann.0], "text": "hello" }), "carries only slug, to and thread, not text"),
+        (json!({ "to": [&ann.0], "id": "x", "state": "typing" }), "carries only slug, to and thread, not id"),
     ] {
         let r = typing(&hub, &org, body.clone()).await;
         assert_eq!(r.code(), 422, "{body}: {}", r.text());

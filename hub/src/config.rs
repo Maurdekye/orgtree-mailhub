@@ -67,6 +67,10 @@ pub struct Config {
     pub stream_max: usize,
     /// the stream's timers (`HUB_STREAM_TIMERS_MS` moves them in tests only)
     pub stream_timers: StreamTimers,
+    /// `HUB_THREADS_PER_PAIR`: how many threads two addresses keep between
+    /// them, open and closed together (v2.7.0). 500 unless the operator
+    /// raises it; never less.
+    pub threads_per_pair: i64,
 }
 
 /// The WebSocket stream's timers (spec section 7.1).
@@ -116,6 +120,7 @@ impl std::fmt::Debug for Config {
             .field("translate_key_file", &self.translate_key_file)
             .field("translate_url", &self.translate_url)
             .field("stream_max", &self.stream_max)
+            .field("threads_per_pair", &self.threads_per_pair)
             .finish()
     }
 }
@@ -163,6 +168,18 @@ impl Config {
             anyhow::bail!("HUB_DATABASE_URL is required (a PostgreSQL connection string)");
         }
         let pool_size = int("HUB_DB_POOL", 32)?.clamp(2, 1024) as usize;
+        // v2.7.0: the operator can raise the 500 threads a pair keeps, not
+        // lower it (user 2026-12-03, approved plan section 2.1)
+        let threads_per_pair = match get("HUB_THREADS_PER_PAIR").map(py_strip) {
+            None | Some("") => crate::threads::DEFAULT_PER_PAIR,
+            Some(_) => {
+                let n = int("HUB_THREADS_PER_PAIR", crate::threads::DEFAULT_PER_PAIR as i128)?;
+                if n < crate::threads::DEFAULT_PER_PAIR as i128 || n > 1_000_000 {
+                    anyhow::bail!("HUB_THREADS_PER_PAIR must be a whole number from {} to 1000000, got {n}", crate::threads::DEFAULT_PER_PAIR);
+                }
+                n as i64
+            }
+        };
         let flag = |k: &str, default: bool| match get(k).map(|v| py_strip(v).to_ascii_lowercase()) {
             None => default,
             Some(v) if v.is_empty() => default,
@@ -215,6 +232,7 @@ impl Config {
             },
             stream_max: usize::try_from(int("HUB_STREAM_MAX", 1000)?.clamp(0, 1_000_000)).unwrap_or(1000),
             stream_timers: stream_timers(get("HUB_STREAM_TIMERS_MS")),
+            threads_per_pair,
         })
     }
 
@@ -309,6 +327,17 @@ mod tests {
         assert_eq!(c.max_file_bytes, 1024 * 1024 * 1024);
         assert!(c.runtime_config_file.is_none());
         assert!(!c.hub_name.is_empty());
+        assert_eq!(c.threads_per_pair, 500, "v2.7.0: threads kept per pair");
+    }
+
+    #[test]
+    fn the_thread_limit_is_raised_never_lowered() {
+        assert_eq!(Config::from_vars(&vars(&[("HUB_THREADS_PER_PAIR", " 2000 ")])).unwrap().threads_per_pair, 2000);
+        assert_eq!(Config::from_vars(&vars(&[("HUB_THREADS_PER_PAIR", "500")])).unwrap().threads_per_pair, 500);
+        assert_eq!(Config::from_vars(&vars(&[("HUB_THREADS_PER_PAIR", "  ")])).unwrap().threads_per_pair, 500);
+        for bad in ["499", "0", "-1", "many", "1000001"] {
+            assert!(Config::from_vars(&vars(&[("HUB_THREADS_PER_PAIR", bad)])).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -7,6 +7,11 @@
 //! as v1, roster rows silent longer than that go — except an address still
 //! holding queued mail, so a delivery is never stranded. Work happens in bounded batches, each its own short
 //! transaction.
+//!
+//! v2.7.0: a thread's record goes when it is closed, neither side holds any
+//! mail in it, and it has stayed closed for the retention period, or for 30
+//! days when none is set (`crate::threads::sweep`), after the mail's own
+//! pass, so mail that aged out this hour no longer keeps its thread.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +33,8 @@ pub struct Swept {
     pub messages: u64,
     pub attachments: u64,
     pub pruned: Vec<String>,
+    /// closed, empty threads removed (v2.7.0)
+    pub threads: u64,
 }
 
 fn cutoff(days: i64) -> Result<chrono::DateTime<Utc>> {
@@ -93,8 +100,10 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
             }
         }
     }
+    // v2.7.0: closed threads without mail that stayed closed long enough
+    let threads = crate::threads::sweep(hub, cutoff(hub.cfg.retention_days.unwrap_or(crate::threads::CLOSED_DAYS_WITHOUT_RETENTION))?).await?;
     let Some(org_days) = hub.cfg.org_retention_days else {
-        return Ok(Swept { messages, attachments, pruned: Vec::new() });
+        return Ok(Swept { messages, attachments, pruned: Vec::new(), threads });
     };
     let org_cut = cutoff(org_days)?;
     let mut c = c;
@@ -120,17 +129,20 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
     if !pruned.is_empty() {
         hub.presence.roster_changed();
     }
-    Ok(Swept { messages, attachments, pruned })
+    Ok(Swept { messages, attachments, pruned, threads })
 }
 
 /// One pass and its stdout line (v1 printed only when something went).
 pub async fn pass(hub: &Hub) {
     match run_once(hub).await {
         Ok(s) => {
-            if s.messages > 0 || !s.pruned.is_empty() {
+            if s.messages > 0 || !s.pruned.is_empty() || s.threads > 0 {
                 let mut v = json!({ "ts": clock::now_iso(), "sweep": s.messages });
                 if !s.pruned.is_empty() {
                     v["orgs_pruned"] = json!(s.pruned);
+                }
+                if s.threads > 0 {
+                    v["threads_removed"] = json!(s.threads);
                 }
                 crate::log::line(&v);
             }

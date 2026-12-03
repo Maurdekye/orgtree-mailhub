@@ -33,9 +33,15 @@ pub const MAX_RECIPIENTS: usize = 10;
 pub const MAX_LIVE_PER_SENDER: usize = 32;
 /// the largest request body `POST /api/typing` reads
 pub const MAX_BODY: usize = 4096;
+/// conversations (the main one and threads) one sender may beat in to one
+/// recipient within `KEEP` (v2.7.0): a heartbeat names at most one, so more
+/// are not a person typing
+pub const MAX_LIVE_PER_PAIR: usize = 8;
 
 struct Beat {
     from: String,
+    /// the thread it is for (v2.7.0); None is the main conversation
+    thread: Option<String>,
     at: Instant,
     seq: u64,
 }
@@ -78,6 +84,14 @@ impl Typing {
     /// counted for: never the sender itself, nor one that had a heartbeat
     /// from it less than `MIN_GAP` ago (absorbed).
     pub fn beat(&self, from: &str, to: &[String], now: Instant) -> Result<Vec<String>, TooMany> {
+        self.beat_in(from, to, None, now)
+    }
+
+    /// The same, for one conversation with each of `to` (v2.7.0): the
+    /// thread `thread`, or the main conversation. Each conversation has its
+    /// own gap; one sender beats in at most `MAX_LIVE_PER_PAIR` of them to
+    /// one recipient at a time (more are absorbed).
+    pub fn beat_in(&self, from: &str, to: &[String], thread: Option<&str>, now: Instant) -> Result<Vec<String>, TooMany> {
         let mut g = self.inner();
         let inner = &mut *g;
         let live = inner.by_to.values().filter(|v| holds(v, from, now)).count();
@@ -91,16 +105,17 @@ impl Typing {
                 continue;
             }
             let v = inner.by_to.entry(t.clone()).or_default();
-            match v.iter().position(|b| b.from == from) {
+            match v.iter().position(|b| b.from == from && b.thread.as_deref() == thread) {
                 Some(i) if now.saturating_duration_since(v[i].at) < MIN_GAP => continue,
                 Some(i) => {
                     inner.seq += 1;
                     v[i].at = now;
                     v[i].seq = inner.seq;
                 }
+                None if v.iter().filter(|b| b.from == from && now.saturating_duration_since(b.at) < KEEP).count() >= MAX_LIVE_PER_PAIR => continue,
                 None => {
                     inner.seq += 1;
-                    v.push(Beat { from: from.to_string(), at: now, seq: inner.seq });
+                    v.push(Beat { from: from.to_string(), thread: thread.map(str::to_string), at: now, seq: inner.seq });
                 }
             }
             counted.push(t.clone());
@@ -119,14 +134,24 @@ impl Typing {
     /// senders of the fresh heartbeats it was not told yet, sorted, and the
     /// mark it sends back next time.
     pub fn relay(&self, to: &str, seen: u64, now: Instant) -> (Vec<String>, u64) {
+        let (beats, mark) = self.relay_threads(to, seen, now);
+        let mut from: Vec<String> = beats.into_iter().map(|b| b.0).collect();
+        from.dedup();
+        (from, mark)
+    }
+
+    /// The same with the conversation each heartbeat is for (v2.7.0):
+    /// `(sender, thread)`, None being the main conversation, sorted by
+    /// sender and then thread (the main conversation first).
+    pub fn relay_threads(&self, to: &str, seen: u64, now: Instant) -> (Vec<(String, Option<String>)>, u64) {
         let g = self.inner();
-        let mut from: Vec<String> = g
+        let mut from: Vec<(String, Option<String>)> = g
             .by_to
             .get(to)
             .into_iter()
             .flatten()
             .filter(|b| b.seq > seen && now.saturating_duration_since(b.at) < FRESH)
-            .map(|b| b.from.clone())
+            .map(|b| (b.from.clone(), b.thread.clone()))
             .collect();
         from.sort_unstable();
         (from, g.seq)
@@ -247,6 +272,33 @@ mod tests {
         // other senders are not limited by it, and old heartbeats free room
         assert!(t.beat("cat", &to(&["z"]), now).is_ok());
         assert_eq!(t.beat("org", &to(&["z"]), now + KEEP + ms(400)), Ok(to(&["z"])));
+    }
+
+    #[test]
+    fn each_conversation_has_its_own_heartbeat() {
+        let t = Typing::default();
+        let now = Instant::now();
+        assert_eq!(t.beat_in("org", &to(&["ann"]), Some("plans"), now), Ok(to(&["ann"])));
+        // the main conversation is another one: not absorbed by the thread's
+        assert_eq!(t.beat("org", &to(&["ann"]), now + ms(10)), Ok(to(&["ann"])));
+        assert_eq!(t.beat_in("org", &to(&["ann"]), Some("plans"), now + ms(20)), Ok(vec![]), "the same thread again within the gap");
+        let (beats, mark) = t.relay_threads("ann", 0, now + ms(30));
+        assert_eq!(beats, [("org".to_string(), None), ("org".to_string(), Some("plans".to_string()))], "the main conversation first");
+        // an app that knows no threads is told the sender once
+        assert_eq!(t.relay("ann", 0, now + ms(30)), (to(&["org"]), mark));
+        // one recipient is one recipient, however many conversations
+        let thirty: Vec<String> = (0..31).map(|i| format!("r{i}")).collect();
+        for c in thirty.chunks(MAX_RECIPIENTS) {
+            t.beat_in("org", c, Some("plans"), now).unwrap();
+        }
+        assert_eq!(t.beat("org", &to(&["x"]), now), Err(TooMany), "ann and 31 more are 32 recipients");
+        // and a sender beats in a bounded number of conversations to one
+        let u = Typing::default();
+        for i in 0..MAX_LIVE_PER_PAIR {
+            assert_eq!(u.beat_in("org", &to(&["ann"]), Some(&format!("t{i}")), now), Ok(to(&["ann"])));
+        }
+        assert_eq!(u.beat_in("org", &to(&["ann"]), Some("one-more"), now), Ok(vec![]), "absorbed");
+        assert_eq!(u.beat_in("org", &to(&["ann"]), Some("one-more"), now + KEEP), Ok(to(&["ann"])), "room again once the old ones ended");
     }
 
     #[test]
