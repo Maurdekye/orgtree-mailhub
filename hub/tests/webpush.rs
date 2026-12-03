@@ -257,3 +257,82 @@ async fn webpush() {
     println!("ok 8 a subscription the push service no longer knows is forgotten");
     let _ = (carol, std::fs::remove_dir_all(&data));
 }
+
+/// Threads (v2.7.0): a browser that can open a thread says `threads: true`,
+/// and only its notifications name the thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webpush_names_the_thread_only_for_a_browser_that_asked() {
+    let pg = TestPg::start();
+    let database = pg.fresh_db("hubwebpushthr").await;
+    let data = std::env::temp_dir().join(format!("hubwebpushthr-{}", token_hex16()));
+    let hub = hub(&database, &data, &[("HUB_PUSH_CONTACT", "mailto:owner@example.com")]).await;
+    let sql = sql_client(&database).await;
+    let (alice, alice_auth) = identity(&hub, "alice").await;
+    let (bob, bob_auth) = identity(&hub, "bob").await;
+    assert_eq!(post(&hub, &alice_auth, "/api/sync", json!({"device_id":"web","wait":0})).await.code(), 200);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let state = Receiver { received: tx, status: Arc::new(AtomicU16::new(201)) };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/subscription-secret", listener.local_addr().unwrap());
+    let router = Router::new().fallback(receive).with_state(state.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let private = SecretKey::from_slice(&SUBSCRIPTION).unwrap();
+    let p256dh = URL_SAFE_NO_PAD.encode(private.public_key().to_encoded_point(false).as_bytes());
+    let registration = json!({"kind":"webpush","device_id":"web","endpoint":endpoint,"p256dh":p256dh,"auth":URL_SAFE_NO_PAD.encode(AUTH),
+        "vapid":URL_SAFE_NO_PAD.encode(VAPID),"navigate":"http://localhost:8080","preview":true});
+    assert_eq!(post(&hub, &alice_auth, "/api/push", registration.clone()).await.json(), json!({"registered":true}), "POSITIVE CONTROL: a browser registers");
+    assert_eq!(dispatch(&hub, &sql).await, 1);
+    assert!(rx.try_recv().is_err());
+    let r = post(&hub, &bob_auth, "/api/threads", json!({"with":alice,"thread":"plans"})).await;
+    assert_eq!(r.code(), 200, "the hub has no threads: {}", r.text());
+    let in_thread = |id: &'static str, body: &'static str| json!({"to":alice,"id":id,"body":body,"kind":"message","thread_id":"plans"});
+
+    // a browser that did not ask: exactly the notification it got before
+    assert_eq!(post(&hub, &bob_auth, "/api/threads/send", in_thread("t1", "in the thread")).await.code(), 200);
+    assert_eq!(dispatch(&hub, &sql).await, 1);
+    let (headers, bytes) = rx.recv().await.unwrap();
+    assert_eq!(
+        opened(&headers, &bytes, &endpoint, "mailto:owner@example.com")["notification"],
+        json!({"title": "bob", "body": "in the thread", "navigate": format!("http://localhost:8080/#/chat/{bob}"), "tag": format!("hc-{bob}"), "silent": false})
+    );
+    println!("ok 1 a browser that did not ask is told of thread mail as of any mail");
+
+    // one that asked: the thread is named and opened
+    for bad in [json!("yes"), json!(1)] {
+        let mut body = registration.clone();
+        body["threads"] = bad.clone();
+        assert_eq!(post(&hub, &alice_auth, "/api/push", body).await.code(), 422, "threads {bad}");
+    }
+    let mut asked = registration.clone();
+    asked["threads"] = json!(true);
+    assert_eq!(post(&hub, &alice_auth, "/api/push", asked).await.code(), 200);
+    assert_eq!(post(&hub, &bob_auth, "/api/threads/send", in_thread("t2", "again in the thread")).await.code(), 200);
+    assert_eq!(dispatch(&hub, &sql).await, 1);
+    let (headers, bytes) = rx.recv().await.unwrap();
+    assert_eq!(
+        opened(&headers, &bytes, &endpoint, "mailto:owner@example.com")["notification"],
+        json!({"title": "bob · plans", "body": "again in the thread", "navigate": format!("http://localhost:8080/#/chat/{bob}/plans"),
+               "tag": format!("hc-{bob}/plans"), "silent": false})
+    );
+    println!("ok 2 a browser that asked: the notification names the thread and opens it");
+
+    // main-conversation mail is as before for it too
+    send(&hub, &bob_auth, &alice, "m1", "in the main conversation").await;
+    assert_eq!(dispatch(&hub, &sql).await, 1);
+    let (headers, bytes) = rx.recv().await.unwrap();
+    let n = opened(&headers, &bytes, &endpoint, "mailto:owner@example.com");
+    assert_eq!((n["notification"]["title"].clone(), n["notification"]["tag"].clone()), (json!("bob"), json!(format!("hc-{bob}"))));
+    // one sender in two conversations: the contact, not one of them
+    assert_eq!(post(&hub, &bob_auth, "/api/threads/send", in_thread("t3", "thread")).await.code(), 200);
+    send(&hub, &bob_auth, &alice, "m2", "main").await;
+    assert_eq!(dispatch(&hub, &sql).await, 1);
+    let (headers, bytes) = rx.recv().await.unwrap();
+    let n = opened(&headers, &bytes, &endpoint, "mailto:owner@example.com");
+    assert_eq!(n["notification"]["title"], "bob");
+    assert_eq!(n["notification"]["navigate"], format!("http://localhost:8080/#/chat/{bob}"));
+    assert_eq!(n["notification"]["tag"], format!("hc-{bob}"));
+    println!("ok 3 main-conversation mail, and one sender in two conversations, open the contact");
+    let _ = std::fs::remove_dir_all(&data);
+}
