@@ -1089,6 +1089,289 @@ like any upload.
 - `/healthz` lists `attachment-copy`. A client that does not find it uploads
   the bytes again, as before. No schema change.
 
+## Threads (feature `threads`, v2.7.0, schema 19)
+
+Several conversations at once between the same two addresses (user
+2026-12-03, Orgtree docket threads-committee-plan-for-hubchat-1-6-0-mail-hu;
+the approved plan, sections 2 and 6). A thread is a named side conversation
+of one pair of addresses on one hub. Mail that is in no thread is the MAIN
+conversation, exactly as all mail was before. This section is the contract
+Hubchat 1.6 and Orgtree 4.9 build against.
+
+### What a thread is
+
+- **Key.** The two addresses, their current owners (an address and its
+  secret's fingerprint, as for a block) and the thread's name. Two different
+  pairs can both have a `release-notes`. An address may have a thread with
+  itself.
+- **Name.** 1 to 64 characters: lowercase letters and digits in groups joined
+  by single hyphens (`^[a-z0-9]+(-[a-z0-9]+)*$`). It is the id and what
+  people see, and it never changes. There is no title.
+- **Field names.** In requests and thread objects the name travels as
+  `thread`. `slug` keeps its meaning: which of the caller's addresses is
+  acting. A message names its thread in the envelope's existing `thread_id`.
+- **Who.** Any registered address (person, org or agent session) may create a
+  thread with any registered address, close it and reopen it, any number of
+  times. All three are refused in the cases where a send from the caller to
+  the other address would be refused: a block (403, the block's own body) or
+  a lockdown (403, the lockdown's own body), asked under the same row locks
+  as a send.
+- **Owners.** A thread belongs to its two owners. When an address is
+  registered by a different owner, that address's threads are removed in the
+  same transaction and the other side is told (`gone`, below); the mail in
+  them stays as ordinary main-conversation mail. A new owner of a recycled
+  address never sees a thread of the old one. The same owner coming back
+  keeps its threads.
+- **Limits.** 500 threads kept per pair, open and closed together (the
+  operator can raise it, `HUB_THREADS_PER_PAIR`; `/healthz` says
+  `max_threads_per_pair`); 30 new threads per address per rolling minute.
+  Reopening, by a state change or by a send, never counts against either.
+
+### The thread object
+
+```
+<thread> = {"id": "<opaque>", "with": "<the other address>", "peer_owner": "<token>",
+            "thread": "<name>", "state": "open"|"closed", "rev": n,
+            "created_by": "<address>", "created_at": "<iso>",
+            "state_by": "<address>", "state_at": "<iso>"}
+```
+
+- `with` is always the other address from the caller's side.
+- `id` names this thread on this hub and never names another: a thread made
+  later under the same name has a different `id`. Opaque text.
+- `peer_owner` is the other side's owner token (the `picture_owner` of its
+  roster entry), never a fingerprint.
+- `rev` starts at 1 and goes up by one with every change of `state`.
+  `state_by` and `state_at` say who last changed it and when (the creator and
+  the creation time until someone does).
+- `GET /api/threads` adds `unread`, `last` and `status` to each (below).
+
+### Create, close, reopen
+
+```
+POST /api/threads {"with": "<address>", "thread": "<name>", "op"?: "<operation id>", "slug"?}
+→ 200 {"thread": <thread>, "created": true}
+→ 200 {"thread": <thread>, "created": true, "duplicate": true}      (the same `op` again)
+→ 409 {"detail": "...", "thread": <thread>}                          (the name exists)
+
+POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?: n, "slug"?}
+→ 200 {"thread": <thread>}
+→ 409 {"detail": "...", "thread": <thread>}                          (stale)
+```
+
+- **Create** makes an open, empty thread; no mail is written. The other side
+  is told at once (thread news, below). `op` is the caller's own id for this
+  operation (1 to 64 printable ASCII characters without spaces): a repeat of
+  the same create by the same address with the same `op` answers as the
+  first did, with `duplicate: true`, so a lost answer is safe to retry. Any
+  other create of a name that exists, by either side, is a 409 that carries
+  the existing thread, so an app can offer "open it" or another name. Nothing
+  is ever taken over silently.
+- **State.** Either side closes or reopens. Nothing is deleted or marked
+  read. Asking for the state the thread already has answers 200 and changes
+  nothing. `if_rev` is the revision the caller acts on: when the thread has
+  moved on and is not already in the state asked for, the request is stale
+  and is refused 409 with the thread as it stands. Without `if_rev` the
+  request is applied.
+- Refusals. 422: a malformed `thread` (`thread must be 1 to 64 characters:
+  lowercase letters and digits in groups joined by single hyphens`), a
+  missing or malformed `with`, `no org registered as '<with>'`, an `op` or
+  `if_rev` of the wrong shape, a `state` that is not `open` or `closed`, or
+  the pair's limit (`{"detail", "max_threads_per_pair": n}`). 422
+  `{"detail": "no thread named '<name>' with <address>: create it first (POST
+  /api/threads)", "unknown_thread": "<name>"}` for a thread that does not
+  exist; every route that names one answers this. 429 `{"detail",
+  "retry_after": <seconds>}` with a `Retry-After` header for the 31st new
+  thread in a minute. 403 as a send. 401 unsigned.
+
+### Sending into a thread
+
+```
+POST /api/threads/send      (the body of POST /api/send; `thread_id` is required: the thread's name)
+```
+
+- A thin route of its own into the one send code every message uses (`mail::send_core`):
+  the same body, limits, files, long bodies, idempotence, receipts, push and
+  translation, the same answer. An older hub has no such route (404 `Not
+  Found`), so a message meant for a thread can never be accepted there as a
+  plain one.
+- A thread that does not exist is refused (422 `unknown_thread`, above): a
+  typing mistake never starts a conversation.
+- A new message that is accepted reopens a closed thread in the same
+  transaction (`state_by` its sender, `rev` up by one), and both sides get
+  the thread news with the message. A repeat of a message the hub already
+  accepted answers `duplicate: true` and reopens nothing.
+- A message id is one message in one place: a repeat must name the same
+  sender, recipient and conversation (the same thread, or none), or it is
+  the 409 `this message id is already used by another message`.
+- The hub places a message only by the thread it names. It never reads
+  `reply_to` or `meta` to place one.
+- **The plain send is unchanged.** `POST /api/send` treats `thread_id` as it
+  did in 2.6: opaque text kept in the envelope. Such a message is in the main
+  conversation even when the text equals a thread's name.
+- **How a reader tells.** A message the hub filed in a thread carries
+  `"thread": "<name>"` in its envelope, beside `thread_id`, in the answers of
+  a caller that asked for thread news (below) and in `GET /api/threads`. A
+  thread-aware client decides by `thread` alone, never by `thread_id`.
+  Envelopes sent to a caller that did not ask are as in 2.6 (`thread_id` as
+  the sender wrote it, no `thread`), so an older app shows thread mail in the
+  contact's one conversation.
+- Existing mail is not rewritten: rows from before schema 19 keep whatever
+  `thread_id` they held and are in the main conversation.
+
+### List and search
+
+```
+GET /api/threads[?with=<address>][&state=open|closed|all][&q=<text>][&after=<cursor>][&limit=<n>][&slug=]
+→ 200 {"slug": "<caller>", "threads": [<thread> + {"unread": n, "last": <message>|null, "status": <status>|null}, ...],
+       "after": "<cursor>"|null}
+```
+
+- The caller's threads with one address (`with`) or with everyone, open and
+  closed (`state`, default `all`), ordered by the other address and then the
+  name. `limit` is 100 by default and 500 at most; `after` from an answer
+  fetches the next page and is null on the last.
+- `q` finds threads whose name contains it (any case, matched literally),
+  closed ones too.
+- `unread` counts the caller's unread mail in the thread; `last` is its
+  newest message the caller still holds, as history shows a message (with
+  `thread`); `status` is what the other side reports for it (below), or null.
+
+### History, conversations, delete
+
+Unchanged by default: the whole pair, as older apps expect. A filter narrows
+each:
+
+- `GET /api/history?with=<address>&thread=<name>` pages one thread;
+  `&main=1` pages the main conversation only (mail in no thread). Both
+  together are a 422. With either filter, or with `&threads=1` (the whole
+  pair), envelopes carry `thread`.
+- `GET /api/conversations?main=1` counts each row's `unread` and picks its
+  `last` from the main conversation only (`last` is null when all the mail
+  with that address is in threads). Per-thread counts come from
+  `GET /api/threads`. `?threads=1` keeps the whole-pair rows and adds
+  `thread` to `last`.
+- `DELETE /api/conversations/{address}?thread=<name>` deletes the caller's
+  copies in that thread only, `?main=1` in the main conversation only.
+  Deleting is still per side and never changes the thread's record.
+- Receipts are per message, as before: reading a message in a thread on one
+  device is reading it on all.
+
+### Thread news
+
+An app hears of new, closed, reopened and removed threads through the calls
+it already makes, when it asks:
+
+```
+POST /api/sync   {..., "threads": "<thread cursor>" | ""}
+→ {..., "threads": {"cursor": "<next>", "changes": [<thread> | {"id", "with", "thread", "gone": true}, ...], "more": bool}}
+
+POST /api/poll   {"threads": {"<slug>": "<thread cursor>" | "", ...}}        (a JSON body; none is today's poll)
+→ {..., "threads": {"<slug>": {"cursor", "changes", "more"}, ...}}
+```
+
+- Each address has its own log of thread changes: one entry per thread, moved
+  to the end when the thread changes, so a cursor sees each thread once, as
+  it is now. `""` starts from the beginning: every thread the address has.
+  At most 500 changes per answer; `more: true` says to ask again at once. A
+  cursor from another history (a restored database) starts over, and the
+  answer says `"reset": true` inside `threads`.
+- A change wakes the parked sync or poll of both addresses. One that did not
+  ask answers nothing new for it.
+- An answer that carries a message also carries the news of its thread, or an
+  earlier answer did (the message is read first, the thread news after it);
+  only a backlog of more than 500 thread changes can break this, and then
+  `GET /api/threads?with=` has the thread.
+- **Not asking is today's answer.** Without the key there is no `threads`, no
+  `thread_status`, no `thread` in an envelope or a typing row: the same keys
+  as 2.6.
+- The stream (`/api/stream`) carries the same bodies and answers; its `poll`
+  frame's body takes `threads` beside `wait`.
+- **Removal.** A thread's record is removed only when it is closed, neither
+  side holds any mail in it, and it has stayed closed for the hub's
+  retention period (`HUB_RETENTION_DAYS`), or for 30 days in a row when none
+  is set. Until then a closed thread stays searchable and can be reopened.
+  Both sides get `gone`. A name used again later is a new thread with a new
+  `id`.
+
+### Who is listening: `thread_status`
+
+A thread with an org or an agent session shows whether an agent is there to
+take a new message (`listening`) and whether the agent that handles it is in
+a turn right now (`active_now`). The side that knows says so with its
+existing presence report:
+
+```
+POST /api/presence {"busy": ..., "thread_status": {
+    "default": {"listening": bool, "active_now"?: bool},
+    "threads": {"<with>": {"<thread>": {"listening": bool, "active_now"?: bool}, ...}, ...}}}
+→ 200 {..., "thread_status": {"default": {"listening", "active_now"}, "threads": <how many overrides>}}
+```
+
+- One report replaces the one before: a default for all the address's
+  threads and overrides for single threads. `active_now` left out is false.
+  At most 2,000 overrides. A report without `thread_status` leaves the last
+  one standing (an older engine's presence report changes nothing here);
+  `"thread_status": null` withdraws it.
+- Only an org's or an agent session's report is taken; a person's is ignored
+  and not answered.
+- **In memory only, and it lapses.** The hub keeps the report in memory. It
+  drops it when the address is seen offline, and when the address has not
+  reported for two of its five-minute refreshes (10 minutes and half a
+  minute's grace): a client refreshes it every five minutes and on every
+  change.
+- **What a viewer is told**, for each OPEN thread it is part of, about the
+  other side:
+
+| The other side | `status` |
+| --- | --- |
+| a person | none |
+| an org or agent session, offline | `{"listening": false, "active_now": false}` |
+| online, with a report that has not lapsed | the thread's override, else the default |
+| online, no report or a lapsed one (an older Orgtree) | none |
+| in lockdown and closed to the viewer | none (as its presence) |
+
+  A block hides nothing here, as it hides no presence (user 2026-11-24). A
+  closed thread has no status.
+- Only these two yes/no values cross the hub, and only to the two addresses
+  of the thread: never a reason, an agent's name, or anything about another
+  contact's threads.
+- **Where.** `GET /api/threads` (`status`, null for none). Sync answers of a
+  caller that asked for thread news carry `"thread_status": {"<with>":
+  {"<thread>": {"listening", "active_now"}}}` whenever they carry `online`:
+  the whole map (a thread not in it has no status). It is folded into the
+  cursor's presence print for such a caller, so a device in use hears a
+  change within a second and the rest with their next answer. Poll answers
+  of a caller that asked carry `"thread_status": {"<slug>": {"<with>": {...}}}`
+  for each polling address that has any; a change is not a wake there.
+
+### Typing and browser push
+
+- `POST /api/typing` takes `"thread": "<name>"` beside `slug` and `to`: the
+  heartbeat is for that thread with each of `to`. A sync that asked for
+  thread news gets `{"from", "thread"}` for it; one that did not gets
+  `{"from"}`, as before. Only the grammar is checked: nothing is read from
+  the database.
+- `POST /api/push` with `kind: "webpush"` takes `"threads": true` from a
+  browser that can open a thread. Its notification for unread mail of one
+  sender in one thread then names the thread (title `<name> · <thread>`,
+  `navigate` `…#/chat/<from>/<thread>`, tag `hc-<from>/<thread>`). A browser
+  that did not ask gets exactly the notification it got before. UnifiedPush
+  is content-free and unchanged.
+
+### Older apps and hubs
+
+| Hub | App | What happens |
+| --- | --- | --- |
+| 2.7 | knows threads | Threads in full. |
+| 2.7 | does not | It never asks for thread news, so its answers are 2.6's. Thread mail arrives in the pair's one conversation; what it sends (`POST /api/send`) is in the main conversation, also when it quotes a thread message. |
+| 2.6 or older | knows threads | `/healthz` lists no `threads`: no thread controls for that hub. A thread message is never sent there as a plain one: the route is missing. |
+
+- `/healthz` lists `threads` and says `max_threads_per_pair`. Schema 19 is
+  one-way: a hub without it refuses the database (docs/OPERATIONS.md).
+- hubtool takes `thread` on send, read and history and lists, creates,
+  closes and reopens threads (`hub_threads`).
+
 ## Telling what a hub supports
 
 `/healthz` also reports `"version"` (`"2.2.0-alpha.0"` in the local alpha), `"features"` and `"now"`
@@ -1096,7 +1379,7 @@ like any upload.
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), and `profile_at` and `attachment-copy` (2.6.1). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), and `threads` (2.7.0). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 
