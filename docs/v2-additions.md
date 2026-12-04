@@ -1154,7 +1154,7 @@ POST /api/threads {"with": "<address>", "thread": "<name>", "op"?: "<operation i
 → 200 {"thread": <thread>, "created": true, "duplicate": true}      (the same `op` again)
 → 409 {"detail": "...", "thread": <thread>}                          (the name exists)
 
-POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?: n, "slug"?}
+POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?: n, "thread_ref"?: "<id>", "slug"?}
 → 200 {"thread": <thread>}
 → 409 {"detail": "...", "thread": <thread>}                          (stale)
 ```
@@ -1172,7 +1172,11 @@ POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?: 
   nothing. `if_rev` is the revision the caller acts on: when the thread has
   moved on and is not already in the state asked for, the request is stale
   and is refused 409 with the thread as it stands. Without `if_rev` the
-  request is applied.
+  request is applied. `thread_ref` (a string, optional) is the `id` of the
+  thread the caller decided about: when the thread of that name now is
+  another one (removed and made again), nothing changes and the answer is
+  the unknown-thread refusal, 422. A client that keeps a close or reopen
+  for later sends both.
 - Refusals. 422: a malformed `thread` (`thread must be 1 to 64 characters:
   lowercase letters and digits in groups joined by single hyphens`), a
   missing or malformed `with`, `no org registered as '<with>'`, an `op` or

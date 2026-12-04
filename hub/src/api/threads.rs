@@ -154,7 +154,10 @@ pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     ok(json!({ "thread": made.json(&me), "created": true }))
 }
 
-/// `POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?, "slug"?}`.
+/// `POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?, "thread_ref"?, "slug"?}`.
+/// `thread_ref` is the id of the thread the caller decided about: a thread
+/// made later under the same name is another one and is not changed (it
+/// answers as an unknown thread; review 2026-12-04).
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let body = req.json_object_strict_max(4096).await?;
@@ -176,6 +179,11 @@ pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Some(Value::Number(n)) if n.as_i64().is_some_and(|r| r >= 0) => n.as_i64(),
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "if_rev must be the thread's revision (a whole number)"),
     };
+    let thread_ref = match body.get("thread_ref") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
+    };
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
     lock_pair(&tx, &me, &with).await?;
@@ -183,6 +191,11 @@ pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let Some(t) = threads::find(&tx, &me, &with, &name, true).await? else {
         return threads::unknown(&name, &with);
     };
+    // the caller decided about another thread of this name: this one is
+    // not it, whatever state it is in
+    if thread_ref.is_some_and(|r| r != threads::id_of(t.n)) {
+        return threads::unknown(&name, &with);
+    }
     // already in the state asked for: nothing changes, whatever revision
     // the caller last saw
     if t.open == open {

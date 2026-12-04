@@ -356,6 +356,21 @@ async fn closing_and_reopening_is_shared_by_both_sides() {
     assert_eq!(same.code(), 200, "{}", same.text());
     assert_eq!(same.json()["thread"]["rev"], json!(4));
     println!("  ok  if_rev: stale is a 409 with the current thread; current applies; already there is fine");
+    // thread_ref: a decision about another thread of this name (one that was removed and made again) is not
+    // applied to this one, whatever revision it names (review 2026-12-04)
+    let its_id = same.json()["thread"]["id"].clone();
+    let other = post(&hub, &ann, "/api/threads/state", json!({ "with": org.0, "thread": "billing", "state": "open", "if_rev": 4, "thread_ref": "999999" })).await;
+    assert_eq!(other.code(), 422, "{}", other.text());
+    assert_eq!(other.json()["unknown_thread"], json!("billing"), "{}", other.text());
+    assert_eq!(thread_of(&hub, &ann, &org.0, "billing").await["state"], json!("closed"), "nothing changed");
+    let r = post(&hub, &ann, "/api/threads/state", json!({ "with": org.0, "thread": "billing", "state": "open", "thread_ref": 7 })).await;
+    assert_eq!(r.code(), 422, "{}", r.text());
+    let mine = post(&hub, &ann, "/api/threads/state", json!({ "with": org.0, "thread": "billing", "state": "open", "if_rev": 4, "thread_ref": its_id })).await;
+    assert_eq!(mine.code(), 200, "POSITIVE CONTROL, the right id: {}", mine.text());
+    assert_eq!(mine.json()["thread"]["state"], json!("open"));
+    let back = post(&hub, &ann, "/api/threads/state", json!({ "with": org.0, "thread": "billing", "state": "closed" })).await;
+    assert_eq!(back.code(), 200, "closed again for what follows: {}", back.text());
+    println!("  ok  thread_ref: another thread of the name is not changed");
 
     for (bad, what) in [
         (json!({ "with": org.0, "thread": "billing", "state": "ajar" }), "a state that is neither"),
