@@ -90,10 +90,10 @@ pub const BUSY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// how often an address that reports its threads' status says it again (and
 /// on every change): the clients' side
 pub const THREAD_STATUS_REFRESH: Duration = Duration::from_secs(5 * 60);
-/// a report this old has lapsed: two missed refreshes and half a minute's
-/// grace for a slow call (user 2026-12-03, approved plan section 2.4). The
-/// one place it lives.
-pub const THREAD_STATUS_LAPSE: Duration = Duration::from_secs(2 * 5 * 60 + 30);
+/// a report this old has lapsed: two missed refreshes, ten minutes, with no
+/// grace on top (user 2026-12-03, approved plan section 2.4; review
+/// 2026-12-04, finding 7). The one place it lives.
+pub const THREAD_STATUS_LAPSE: Duration = Duration::from_secs(2 * 5 * 60);
 /// overrides one report may carry
 pub const THREAD_STATUS_MAX: usize = 2000;
 
@@ -632,9 +632,14 @@ impl Presence {
                     self.gone_active.lock().unwrap_or_else(|e| e.into_inner()).push(k.clone());
                 }
                 // v2.7.0: nor does what it said of its threads outlive it
-                if s.has_thread_status.swap(false, Ordering::AcqRel) {
-                    *s.thread_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    self.thread_status_seq.fetch_add(1, Ordering::AcqRel);
+                // (the lock first, as every writer of the two takes them:
+                // a report coming in meanwhile is whole, before or after)
+                if s.has_thread_status.load(Ordering::Acquire) {
+                    let mut said = s.thread_status.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.has_thread_status.swap(false, Ordering::AcqRel) {
+                        *said = None;
+                        self.thread_status_seq.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
             }
         }

@@ -1123,7 +1123,17 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let mut out = json!({ "slug": slug, "busy": busy, "dnd": dnd });
     // v2.7.0: a person's threads show no status (their presence stands on
     // their contact): only an org's or an agent session's report is taken
-    if let (true, Some(report)) = (kind != "person", thread_status) {
+    if let (true, Some(mut report)) = (kind != "person", thread_status) {
+        // B4 (user 2026-12-03; review 2026-12-04, finding 7): "active now" on a thread is an org's to say.
+        // An agent session says only whether it is listening
+        if !org {
+            if let Some(t) = report.as_mut() {
+                t.default.1 = false;
+                for s in t.threads.values_mut() {
+                    s.1 = false;
+                }
+            }
+        }
         out["thread_status"] = match &report {
             Some(t) => json!({ "default": crate::threads::status_json(t.default), "threads": t.threads.len() }),
             None => Value::Null,

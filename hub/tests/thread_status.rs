@@ -147,7 +147,16 @@ async fn an_org_says_who_is_listening_and_each_viewer_is_told_its_own_threads() 
     assert_eq!(status(&hub, &ann, &bot.0, "session").await, Value::Null, "nothing said yet");
     assert_eq!(report(&hub, &bot, json!({ "default": { "listening": true } })).await.code(), 200);
     assert_eq!(status(&hub, &ann, &bot.0, "session").await, st(true, false));
-    println!("  ok  people have none; an agent session says its own");
+    // "active now" on a thread is an org's to say (B4): an agent session's is not taken, as a default or for one thread
+    let r = report(&hub, &bot, json!({ "default": { "listening": true, "active_now": true }, "threads": { ann.0.clone(): { "session": { "listening": true, "active_now": true } } } })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    assert_eq!(r.json()["thread_status"]["default"], st(true, false), "echoed as the hub took it: {}", r.text());
+    assert_eq!(status(&hub, &ann, &bot.0, "session").await, st(true, false), "an agent session is listening, never active now");
+    // POSITIVE CONTROL: the same report from an org is taken whole
+    assert_eq!(report(&hub, &org, json!({ "default": { "listening": true, "active_now": true } })).await.code(), 200);
+    assert_eq!(status(&hub, &ann, &org.0, "other").await, st(true, true), "POSITIVE CONTROL: an org says active now");
+    assert_eq!(report(&hub, &org, json!({ "default": { "listening": true, "active_now": false }, "threads": { ann.0.clone(): { "help": { "listening": false, "active_now": true } } } })).await.code(), 200);
+    println!("  ok  people have none; an agent session says whether it listens; active now is an org's");
 
     // a closed thread has no status
     let r = post(&hub, &ann, "/api/threads/state", json!({ "with": org.0, "thread": "other", "state": "closed" })).await;
