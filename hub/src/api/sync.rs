@@ -1090,10 +1090,16 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Some(v) => Some(Some(parse_thread_status(v)?)),
     };
     let mut c = hub.db.get().await?;
-    mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     // only an org says these two (a person's come from their devices, an
-    // agent session's from its sends): anyone else's are ignored
-    let kind: String = db::query_opt(&c, "SELECT kind FROM identities WHERE slug = $1", &[&slug]).await?.map(|r| r.get(0)).unwrap_or_default();
+    // agent session's from its sends): anyone else's are ignored. An
+    // address whose registration went between the credential check and
+    // here is nobody's: it says nothing, and is not marked seen (that
+    // would make a presence slot for an address no one holds; review
+    // 2026-12-04). An empty kind is an org registered before kinds.
+    let Some(kind) = db::query_opt(&c, "SELECT kind FROM identities WHERE slug = $1", &[&slug]).await?.map(|r| r.get::<_, String>(0)) else {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    };
+    mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     let org = kind.is_empty() || kind == "org";
     let (active, active_at) = if org { (active, active_at) } else { (false, None) };
     if let Some(at) = active_at {
