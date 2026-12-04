@@ -67,7 +67,13 @@ that does not list the feature `threads` in /healthz is not asked for a
 thread's history or for the list.
     python hub/hubtool.py threads <name> [<peer>]
     python hub/hubtool.py thread <name> create|close|reopen <peer> <thread>
-    python hub/hubtool.py send <name> <to-slug> --thread <thread> <message…>
+                                 [--ref <ref>] [--rev <rev>]
+    python hub/hubtool.py send <name> <to-slug> --thread <thread>
+                               [--ref <ref>] <message…>
+`--ref` and `--rev` are what `threads` lists for a thread: with `--ref` only
+that very thread is closed, reopened or written in (never one made later
+under the same name), and with `--rev` a close or reopen is made only if the
+thread has not been closed or reopened since.
 
 The BOOTSTRAP hub, used until an identity carries its own list: MAILHUB_URL
 when the process has it, else this machine's stored default, else
@@ -1095,10 +1101,10 @@ def _older(hub: str) -> str:
 
 
 def _send(d: dict[str, Any], to: str, body: str,
-          thread: str = "") -> dict[str, Any]:
+          thread: str = "", ref: str = "") -> dict[str, Any]:
     thread = str(thread or "").strip()
     if thread:
-        return _send_in_thread(d, to, body, thread)
+        return _send_in_thread(d, to, body, thread, str(ref or "").strip())
     hub, searched = _resolve_send_hub(d, to)
     if hub is None:
         return _unreached(to, searched)
@@ -1113,7 +1119,7 @@ def _send(d: dict[str, Any], to: str, body: str,
 
 
 def _send_in_thread(d: dict[str, Any], to: str, body: str,
-                    thread: str) -> dict[str, Any]:
+                    thread: str, ref: str = "") -> dict[str, Any]:
     """hub_send with `thread`: the message goes into the thread of that name
     this identity has with `to`, through POST /api/threads/send, or it is
     not sent at all. It is NEVER sent as a plain message instead: /api/send
@@ -1137,6 +1143,10 @@ def _send_in_thread(d: dict[str, Any], to: str, body: str,
     msg = {"id": uuid.uuid4().hex, "to": to, "body": body,
            "thread_id": thread,
            "sent_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    # `ref` (the list's): only into the thread with that id; a hub whose
+    # thread of the name is another one refuses it as unknown
+    if ref:
+        msg["thread_ref"] = ref
     searched: list[str] = []
     unknown: list[str] = []           # hubs that have no such thread
     older: list[str] = []             # hubs that have no threads at all
@@ -1950,6 +1960,14 @@ def _thread_status(told: Any) -> str:
     return "inactive, active now" if said.get("active_now") else "inactive"
 
 
+def _thread_ref(t: dict[str, Any]) -> dict[str, Any]:
+    """Which thread a hub's row is, and at which revision: what a later
+    close or reopen can name (`ref`, `rev`), so it changes that thread in
+    that state and no other (a name used again later is another thread,
+    and revisions start at 1 for each)."""
+    return {"ref": str(t.get("id") or ""), "rev": t.get("rev")}
+
+
 def _thread_row(found: dict[tuple[str, str], dict[str, Any]],
                 t: dict[str, Any], hub: str) -> None:
     """One hub's thread into the merged list. The same name with the same
@@ -1966,12 +1984,14 @@ def _thread_row(found: dict[tuple[str, str], dict[str, Any]],
     if row is None:
         found[(who, name)] = {"with": who, "thread": name,
                               "state": "open" if is_open else "closed",
-                              "unread": unread, "status": said, "hubs": [hub]}
+                              "unread": unread, "status": said, "hubs": [hub],
+                              "refs": {hub: _thread_ref(t)}}
         return
     on = cast("list[str]", row["hubs"])
     if hub in on:
         return
     on.append(hub)
+    cast("dict[str, Any]", row["refs"])[hub] = _thread_ref(t)
     row["unread"] += unread
     if is_open:
         row["state"] = "open"
@@ -2041,9 +2061,16 @@ def thread_list(d: dict[str, Any], peer: str = "", q: str = "",
                                "state": r["state"], "unread": r["unread"]}
         if r["status"]:
             row["status"] = r["status"]
+        refs = cast("dict[str, dict[str, Any]]", r["refs"])
         if many:             # where it is: its hub, or each hub that has it
             on = cast("list[str]", r["hubs"])
             row.update({"hub": on[0]} if len(on) == 1 else {"hubs": on})
+        # which thread it is (a later close or reopen can say `ref` and
+        # `rev`): one hub's as the row's own, several hubs' by hub
+        if len(refs) == 1:
+            row.update(next(iter(refs.values())))
+        else:
+            row["refs"] = refs
         listed.append(row)
     who = f" with {peer}" if peer else ""
     if listed:
@@ -2125,7 +2152,8 @@ def thread_create(d: dict[str, Any], peer: str, thread: str) -> dict[str, Any]:
 
 
 def thread_set_state(d: dict[str, Any], peer: str, thread: str,
-                     state: str) -> dict[str, Any]:
+                     state: str, rev: int | None = None,
+                     ref: str = "") -> dict[str, Any]:
     """hub_threads, action=close and action=reopen: `state` (closed or
     open) on EVERY hub on the list that has the thread, because one name
     with one address is one conversation to its reader wherever its mail
@@ -2135,18 +2163,39 @@ def thread_set_state(d: dict[str, Any], peer: str, thread: str,
     well-formed request that is a hub the other address is not registered
     on). `hubs` says what each answered, and it is an error when none has
     the thread. Nothing is deleted or marked read; asking for the state it
-    already has changes nothing."""
+    already has changes nothing.
+
+    `ref` and `rev` are what the list of hub_threads gave for the thread
+    (`ref` is the hub's id of it, `rev` its revision there). With `ref`
+    only the thread with that id is changed: a hub whose thread of the name
+    is another one answers that it has no such thread. With `rev` the
+    change is made only if the thread is still at that revision: one that
+    was closed or reopened since keeps its state (409), and `kept` says
+    what it is. Without them the thread of that name is changed as it
+    stands when the hub is asked."""
     hubs = _local_first(_hubs(d))
     many = len(hubs) > 1
     per_hub: dict[str, dict[str, str]] = {}
     unknown = False
     for h in hubs:
         try:
-            out = _call("/api/threads/state", {"with": peer, "thread": thread,
-                                               "state": state}, hub=h)
+            ask: dict[str, Any] = {"with": peer, "thread": thread,
+                                   "state": state}
+            if rev is not None:
+                ask["if_rev"] = rev
+            if ref:
+                ask["thread_ref"] = ref
+            out = _call("/api/threads/state", ask, hub=h)
         except Exception as e:                                   # noqa: BLE001
             code = _status(e)
-            if code == 404:
+            if code == 409:           # it changed since `rev`: its state stays
+                now_t = _refusal_body(e).get("thread")
+                kept = str(now_t.get("state") or "") \
+                    if isinstance(now_t, dict) else ""
+                per_hub[h] = {"kept": kept or "changed",
+                              "note": f"changed since revision {rev}: "
+                                      f"nothing was changed there"}
+            elif code == 404:
                 per_hub[h] = {"skipped": f"no threads (older than "
                                          f"{_THREADS_SINCE})"}
             elif code == 422 and "unknown_thread" in _refusal_body(e):
@@ -2162,8 +2211,16 @@ def thread_set_state(d: dict[str, Any], peer: str, thread: str,
         per_hub[h] = {"state": str(now.get("state") or state)}
     res: dict[str, Any]
     errors = {h: v["error"] for h, v in per_hub.items() if "error" in v}
+    kept = {h: v for h, v in per_hub.items() if "kept" in v}
     if not any("state" in v for v in per_hub.values()):
-        if errors:                    # a hub that may have it could not say
+        if kept:                      # asked for a revision that has passed
+            now = ", ".join(sorted({v["kept"] for v in kept.values()}))
+            res = {"error": f"thread {thread!r} with {peer} changed since "
+                            f"revision {rev} (it is {now} now), so nothing "
+                            f"was changed: hub_threads lists it as it is; "
+                            f"ask again with its `rev` if you still want it "
+                            f"{state}"}
+        elif errors:                  # a hub that may have it could not say
             res = {"error": _refusals(errors)}
         elif unknown:
             res = {"error": f"there is no thread named {thread!r} with "
@@ -2184,7 +2241,8 @@ def thread_set_state(d: dict[str, Any], peer: str, thread: str,
 
 def hub_threads(d: dict[str, Any], action: str = "", peer: str = "",
                 thread: str = "", q: str = "",
-                state: str = "") -> dict[str, Any]:
+                state: str = "", rev: Any = None,
+                ref: str = "") -> dict[str, Any]:
     """The hub_threads tool and the `threads` and `thread` verbs: list (the
     default), create, close, reopen. A thread's name is checked here first,
     so a malformed one costs no request."""
@@ -2203,8 +2261,13 @@ def hub_threads(d: dict[str, Any], action: str = "", peer: str = "",
                          f"and thread (the thread's name)"}
     if action == "create":
         return thread_create(d, peer, thread)
+    if rev is not None and not (isinstance(rev, int)
+                                and not isinstance(rev, bool)):
+        return {"error": "rev is the thread's revision, a whole number, as "
+                         "the list of hub_threads gives it"}
     return thread_set_state(d, peer, thread,
-                            "closed" if action == "close" else "open")
+                            "closed" if action == "close" else "open",
+                            rev, str(ref or "").strip())
 
 
 # ─────────────────────────────────────── pre-approving the mailhub tools
@@ -2411,9 +2474,15 @@ TOOLS: list[dict[str, Any]] = [
                     "with the same `thread`. The thread must exist: an "
                     "unknown name is refused, never created, and the "
                     "message is not sent as a plain one instead. Without "
-                    "`thread` it goes to the main conversation.",
+                    "`thread` it goes to the main conversation. "
+                    "`thread_ref` (the `ref` hub_threads lists for the "
+                    "thread) sends it only into that very thread, never "
+                    "into one made later under the same name.",
      "inputSchema": {"type": "object", "properties": {
          "to": {"type": "string"}, "body": {"type": "string"},
+         "thread_ref": {"type": "string",
+                        "description": "with `thread`: the `ref` the list "
+                                       "of hub_threads gave for it"},
          "thread": {"type": "string",
                     "description": "the name of a thread you have with "
                                    "`to`, to send into it; omit it for the "
@@ -2532,6 +2601,14 @@ TOOLS: list[dict[str, Any]] = [
                "description": "list: only threads whose name contains this"},
          "state": {"type": "string", "enum": ["open", "closed", "all"],
                    "description": "list: open, closed or all (default: all)"},
+         "ref": {"type": "string",
+                 "description": "close, reopen: the `ref` the list gave for "
+                                "the thread; only that thread is changed, "
+                                "never one made later under the same name"},
+         "rev": {"type": "number",
+                 "description": "close, reopen: the `rev` the list gave; "
+                                "the change is made only if the thread has "
+                                "not been closed or reopened since"},
      }}},
     {"name": "hub_hubs",
      "description": "This identity's mailserver list. No args = show it. "
@@ -2627,13 +2704,16 @@ def dispatch(tool: str, args: dict[str, Any]) -> str:
     if tool == "hub_send":
         return json.dumps(_send(d, str(args.get("to") or ""),
                                 str(args.get("body") or ""),
-                                str(args.get("thread") or "")))
+                                str(args.get("thread") or ""),
+                                str(args.get("thread_ref") or "")))
     if tool == "hub_threads":
         return json.dumps(hub_threads(d, str(args.get("action") or ""),
                                       str(args.get("peer") or ""),
                                       str(args.get("thread") or ""),
                                       str(args.get("q") or ""),
-                                      str(args.get("state") or "")))
+                                      str(args.get("state") or ""),
+                                      args.get("rev"),
+                                      str(args.get("ref") or "")))
     if tool == "hub_unregister":
         return json.dumps(unregister_identity(str(d["name"])))
     if tool == "hub_fetch":
@@ -2771,9 +2851,14 @@ def cli(argv: list[str]) -> int:
         # `--thread <thread>` right after the recipient: into that thread
         threaded = len(argv) > 3 and argv[3] == "--thread"
         words = argv[5:] if threaded else argv[3:]
+        # `--ref <ref>` right after the thread: only into that very thread
+        ref = ""
+        if threaded and len(words) > 1 and words[0] == "--ref":
+            ref, words = words[1].strip(), words[2:]
         if len(argv) < 4 or not words:
             print("usage: hubtool.py send <name> <to-slug> "
-                  "[--thread <thread>] <message…>", flush=True)
+                  "[--thread <thread>] [--ref <ref>] <message…> (--ref: with "
+                  "--thread)", flush=True)
             return 2
         d = _ident(argv[1], mint=False)      # a typo must not mint (redteam ③)
         if not d.get("slug"):
@@ -2789,7 +2874,7 @@ def cli(argv: list[str]) -> int:
             # straight to the thread send: an empty name (an unset shell
             # variable) is refused there, never read as "no thread"
             out = _send_in_thread(d, argv[2], " ".join(words),
-                                  argv[4].strip())
+                                  argv[4].strip(), ref)
         else:
             out = _send(d, argv[2], " ".join(words))
         print(json.dumps(out), flush=True)
@@ -2811,9 +2896,19 @@ def cli(argv: list[str]) -> int:
     if verb == "thread":
         # exactly these five: a name typed with a space in it must not make
         # a thread out of its first word
-        if len(argv) != 5 or argv[2] not in ("create", "close", "reopen"):
+        # (and, for close and reopen, `--ref <ref>` and `--rev <rev>`)
+        opts: dict[str, str] = {}
+        rest = argv[5:]
+        while len(rest) >= 2 and rest[0] in ("--ref", "--rev") \
+                and rest[0] not in opts:
+            opts[rest[0]], rest = rest[1], rest[2:]
+        rev_ok = "--rev" not in opts or opts["--rev"].isdigit()
+        if len(argv) < 5 or rest or not rev_ok \
+                or argv[2] not in ("create", "close", "reopen") \
+                or (opts and argv[2] == "create"):
             print("usage: hubtool.py thread <name> create|close|reopen "
-                  "<peer-slug> <thread>", flush=True)
+                  "<peer-slug> <thread> [--ref <ref>] [--rev <rev>] "
+                  "(--ref and --rev: close and reopen only)", flush=True)
             return 2
         d = _ident(argv[1], mint=False)      # a typo must not mint (redteam ③)
         if not d.get("slug"):
@@ -2821,7 +2916,9 @@ def cli(argv: list[str]) -> int:
                               f"known: {', '.join(_known_names()) or 'none'}"
                               f"; register first"}), flush=True)
             return 1
-        out = hub_threads(d, argv[2], argv[3], argv[4])
+        out = hub_threads(d, argv[2], argv[3], argv[4],
+                          rev=int(opts["--rev"]) if "--rev" in opts else None,
+                          ref=opts.get("--ref", ""))
         print(json.dumps(out), flush=True)
         return 1 if out.get("error") else 0
     if verb == "list":

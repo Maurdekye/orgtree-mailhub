@@ -86,6 +86,13 @@ FAIL: list[tuple[str, str]] = []
 VERBOSE = "-v" in sys.argv
 
 
+def bare(rows: list) -> list:
+    """List rows without what names the thread on its hub (`ref`, `rev`,
+    `refs`): the checks of what a row says of the thread itself."""
+    return [{k: v for k, v in r.items() if k not in ("ref", "rev", "refs")}
+            for r in rows]
+
+
 def check(label: str, fn: Callable[[], None]) -> None:
     global PASS
     try:
@@ -484,7 +491,8 @@ class FakeHub:
         if (frm, to) in self.blocked or (to, frm) in self.blocked:
             refuse(403, f"{to} does not take mail from {frm}", blocked=True)
         t = self.find(frm, to, str(name)) if named else None
-        if named and t is None:
+        ref = body.get("thread_ref") if named else None
+        if named and (t is None or (ref is not None and ref != str(t["n"]))):
             raise self.unknown(str(name), to)
         mid = str(body.get("id") or uuid.uuid4().hex)
         was = next((m for m in self.msgs if m["id"] == mid), None)
@@ -566,7 +574,9 @@ class FakeHub:
         if (me, with_) in self.blocked or (with_, me) in self.blocked:
             refuse(403, f"{with_} does not take mail from {me}", blocked=True)
         t = self.find(me, with_, name)
-        if t is None:
+        # `thread_ref`: the thread with that id, or none (mail hub b380479)
+        ref = body.get("thread_ref")
+        if t is None or (ref is not None and ref != str(t["n"])):
             raise self.unknown(name, with_)
         if t["state"] != state:
             if if_rev is not None and if_rev != t["rev"]:
@@ -1798,7 +1808,7 @@ def sec_threads() -> None:
         NEW.send(me, PEER, "mine does not count", thread="a-active")
         NEW.requests.clear()
         out = tool("hub_threads")
-        assert out["threads"] == [
+        assert bare(out["threads"]) == [
             {"with": PEER, "thread": "a-active", "state": "open", "unread": 2,
              "status": "active"},
             {"with": PEER, "thread": "b-active-now", "state": "open",
@@ -1922,7 +1932,7 @@ def sec_threads() -> None:
         LOCAL.requests.clear()
         NEW.requests.clear()
         out = tool("hub_threads")
-        assert out["threads"] == [
+        assert bare(out["threads"]) == [
             {"with": PEER, "thread": "closed-everywhere", "state": "closed",
              "unread": 0, "hubs": [LOCAL_URL, NEW_URL]},
             {"with": PEER, "thread": "only-local", "state": "open",
@@ -1953,7 +1963,7 @@ def sec_threads() -> None:
         NEW.requests.clear()
         OLD.requests.clear()
         out = tool("hub_threads")
-        assert out["threads"] == [{"with": PEER, "thread": "ops",
+        assert bare(out["threads"]) == [{"with": PEER, "thread": "ops",
                                    "state": "open", "unread": 0,
                                    "hub": NEW_URL}], out
         assert f"{OLD_URL} is older than mail hub 2.7.0" in out["note"], out
@@ -1968,7 +1978,7 @@ def sec_threads() -> None:
         fresh()
         identity("old-lister", OLD)
         out = tool("hub_threads")
-        assert out["threads"] == [] and "error" not in out, out
+        assert bare(out["threads"]) == [] and "error" not in out, out
         assert f"{OLD_URL} is older than mail hub 2.7.0" in out["note"], out
         fresh()
         me = identity("half-dark", LOCAL, NEW)
@@ -2121,6 +2131,52 @@ def sec_threads() -> None:
           "or open; an unknown thread and an older hub are errors",
           _close_and_reopen)
 
+    def _a_close_names_the_thread_and_the_revision_it_was_decided_on():
+        # review 2026-12-04 (finding 3 and its follow-up): revisions start
+        # at 1 for every thread, so a close decided on a listing names the
+        # thread's id too
+        me = setup("ref-rev", NEW)
+        NEW.create(me, PEER, "ops")
+        row = tool("hub_threads", peer=PEER, thread="ops")["threads"][0]
+        t = NEW.find(me, PEER, "ops")
+        assert (row["ref"], row["rev"]) == (str(t["n"]), 1), row
+        # the other side reopens-and-closes meanwhile: the revision passed
+        NEW.r_state(PEER, {"with": me, "thread": "ops", "state": "closed"})
+        NEW.r_state(PEER, {"with": me, "thread": "ops", "state": "open"})
+        out = tool("hub_threads", action="close", peer=PEER, thread="ops",
+                   ref=row["ref"], rev=row["rev"])
+        assert set(out) == {"error"} and "changed since revision 1" in \
+            out["error"] and "open now" in out["error"], out
+        assert calls(NEW)[-1]["json"] == {
+            "with": PEER, "thread": "ops", "state": "closed", "if_rev": 1,
+            "thread_ref": row["ref"]}, calls(NEW)[-1]
+        assert t["state"] == "open", "nothing was changed"
+        # another thread's id: not this thread
+        out = tool("hub_threads", action="close", peer=PEER, thread="ops",
+                   ref="no-such-id")
+        assert set(out) == {"error"} and "no thread named" in out["error"], out
+        assert t["state"] == "open"
+        out = tool("hub_send", to=PEER, body="x", thread="ops",
+                   thread_ref="no-such-id")
+        assert set(out) == {"error"} and "no thread named" in out["error"], out
+        assert not [m for m in NEW.msgs if m["body"] == "x"]
+        # POSITIVE CONTROL: the thread as it is listed now
+        row = tool("hub_threads", peer=PEER, thread="ops")["threads"][0]
+        assert row["rev"] == 3, row
+        out = tool("hub_threads", action="close", peer=PEER, thread="ops",
+                   ref=row["ref"], rev=row["rev"])
+        assert out == {"thread": "ops", "with": PEER, "state": "closed"}, out
+        out = tool("hub_send", to=PEER, body="y", thread="ops",
+                   thread_ref=row["ref"])
+        assert "error" not in out, out
+        assert calls(NEW)[-1]["json"]["thread_ref"] == row["ref"]
+        out = tool("hub_threads", action="close", peer=PEER, thread="ops",
+                   rev="3")
+        assert set(out) == {"error"} and "whole number" in out["error"], out
+    check("threads · close, reopen and send can name the thread (ref) and "
+          "the revision (rev) the list gave; a passed revision changes "
+          "nothing", _a_close_names_the_thread_and_the_revision_it_was_decided_on)
+
     def _state_reaches_every_hub_that_has_it():
         me = setup("fan-out", LOCAL, NEW, OLD)
         LOCAL.create(me, PEER, "ops")
@@ -2173,7 +2229,8 @@ def sec_threads() -> None:
         by_name = {t["name"]: t for t in hubtool.TOOLS}
         t = by_name["hub_threads"]
         props = t["inputSchema"]["properties"]
-        assert set(props) == {"action", "peer", "thread", "q", "state"}, props
+        assert set(props) == {"action", "peer", "thread", "q", "state", "ref",
+                              "rev"}, props
         assert props["action"]["enum"] == ["list", "create", "close", "reopen"]
         assert props["state"]["enum"] == ["open", "closed", "all"]
         for word in ("side conversation", "hub_send", "2.7.0", "release-notes"):
@@ -2220,7 +2277,7 @@ def sec_threads() -> None:
             return json.loads(answers[i]["content"][0]["text"])
         assert text(3)["created"] is True, text(3)
         assert text(4)["thread"] == "served", text(4)
-        assert text(5)["threads"] == [{"with": PEER, "thread": "served",
+        assert bare(text(5)["threads"]) == [{"with": PEER, "thread": "served",
                                        "state": "open", "unread": 0}], text(5)
         assert NEW.msgs[-1]["thread_n"] == NEW.find(me, PEER, "served")["n"]
     check("threads · the tool, hub_send's and hub_history's new arguments "
