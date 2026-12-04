@@ -2145,7 +2145,7 @@ def sec_threads() -> None:
         NEW.r_state(PEER, {"with": me, "thread": "ops", "state": "open"})
         out = tool("hub_threads", action="close", peer=PEER, thread="ops",
                    ref=row["ref"], rev=row["rev"])
-        assert set(out) == {"error"} and "changed since revision 1" in \
+        assert set(out) == {"error"} and "changed since the revision given" in \
             out["error"] and "open now" in out["error"], out
         assert calls(NEW)[-1]["json"] == {
             "with": PEER, "thread": "ops", "state": "closed", "if_rev": 1,
@@ -2173,9 +2173,66 @@ def sec_threads() -> None:
         out = tool("hub_threads", action="close", peer=PEER, thread="ops",
                    rev="3")
         assert set(out) == {"error"} and "whole number" in out["error"], out
+        # a thread's id without its name never takes the plain route
+        NEW.requests.clear()
+        out = tool("hub_send", to=PEER, body="z", thread_ref=row["ref"])
+        assert set(out) == {"error"} and "give `thread`" in out["error"], out
+        assert seen(NEW) == [], seen(NEW)
     check("threads · close, reopen and send can name the thread (ref) and "
           "the revision (rev) the list gave; a passed revision changes "
           "nothing", _a_close_names_the_thread_and_the_revision_it_was_decided_on)
+
+    def _an_id_is_one_hubs_own():
+        # review 2026-12-04 (07:49Z): ids are counters of each hub, so a
+        # scalar ref is never replayed across hubs
+        me = setup("ref-hubs", LOCAL, NEW)
+        LOCAL.create(me, PEER, "filler")          # LOCAL's ops gets id 2
+        LOCAL.create(me, PEER, "ops")
+        NEW.create(me, PEER, "ops")               # NEW's ops gets id 1
+        NEW.create(me, PEER, "other")             # NEW's id 2 is ANOTHER thread
+        row = tool("hub_threads", peer=PEER, thread="ops")["threads"][0]
+        refs = row["refs"]
+        assert refs[LOCAL_URL]["ref"] != refs[NEW_URL]["ref"], refs
+        # a bare ref on several hubs is refused, nothing is asked
+        for h in (LOCAL, NEW):
+            h.requests.clear()
+        out = tool("hub_threads", action="close", peer=PEER, thread="ops",
+                   ref=refs[LOCAL_URL]["ref"])
+        assert set(out) == {"error"} and "say which with hub" in out["error"], out
+        assert seen(LOCAL) == [] and seen(NEW) == []
+        # with its hub: that hub only
+        out = tool("hub_threads", action="close", peer=PEER, thread="ops",
+                   ref=refs[LOCAL_URL]["ref"], rev=refs[LOCAL_URL]["rev"],
+                   hub=LOCAL_URL)
+        assert out["state"] == "closed" and out["hubs"][LOCAL_URL] == \
+            {"state": "closed"} and "skipped" in out["hubs"][NEW_URL], out
+        assert LOCAL.find(me, PEER, "ops")["state"] == "closed"
+        assert NEW.find(me, PEER, "ops")["state"] == "open", "not asked"
+        assert seen(NEW) == []
+        # the list's map, whole: each hub with its own id and revision
+        row = tool("hub_threads", peer=PEER, thread="ops")["threads"][0]
+        out = tool("hub_threads", action="reopen", peer=PEER, thread="ops",
+                   refs=row["refs"])
+        assert out["state"] == "open", out
+        sent = {h: calls(hub)[-1]["json"] for h, hub in
+                ((LOCAL_URL, LOCAL), (NEW_URL, NEW))}
+        assert {h: (j["thread_ref"], j["if_rev"]) for h, j in sent.items()} \
+            == {h: (g["ref"], g["rev"]) for h, g in row["refs"].items()}, sent
+        # a send that names an id goes through the hub that gave it only
+        NEW.requests.clear()
+        out = tool("hub_send", to=PEER, body="via local", thread="ops",
+                   thread_ref=row["refs"][LOCAL_URL]["ref"])
+        assert set(out) == {"error"} and "say which with hub" in out["error"], out
+        out = tool("hub_send", to=PEER, body="via local", thread="ops",
+                   thread_ref=row["refs"][LOCAL_URL]["ref"], hub=LOCAL_URL)
+        assert "error" not in out and out.get("via") == LOCAL_URL, out
+        assert calls(NEW, "/api/threads/send") == [], "NEW was not tried"
+        out = tool("hub_threads", action="close", peer=PEER, thread="ops",
+                   refs={"http://nowhere.test:7370": {"ref": "1", "rev": 1}})
+        assert set(out) == {"error"} and "not one of your hubs" in out["error"], out
+    check("threads · a thread's ref and rev are one hub's own: a bare ref "
+          "on several hubs is refused; hub, or the list's refs, says which",
+          _an_id_is_one_hubs_own)
 
     def _state_reaches_every_hub_that_has_it():
         me = setup("fan-out", LOCAL, NEW, OLD)
@@ -2230,7 +2287,7 @@ def sec_threads() -> None:
         t = by_name["hub_threads"]
         props = t["inputSchema"]["properties"]
         assert set(props) == {"action", "peer", "thread", "q", "state", "ref",
-                              "rev"}, props
+                              "rev", "hub", "refs"}, props
         assert props["action"]["enum"] == ["list", "create", "close", "reopen"]
         assert props["state"]["enum"] == ["open", "closed", "all"]
         for word in ("side conversation", "hub_send", "2.7.0", "release-notes"):
