@@ -147,7 +147,7 @@ pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // last: this holds the two logs' heads
     threads::log_changes(&tx, vec![(lo.to_string(), made.n), (hi.to_string(), made.n)]).await?;
     tx.commit().await?;
-    hub.threads.set(lo, hi, &name, true);
+    hub.threads.set(lo, hi, &name, (made.n, made.rev), true);
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
     // both sides' parked calls: the other side sees it at once
     hub.presence.wake([me.as_str(), with.as_str()]);
@@ -209,7 +209,7 @@ pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let moved = Row::read(&row, 0);
     threads::log_changes(&tx, vec![(moved.lo.clone(), moved.n), (moved.hi.clone(), moved.n)]).await?;
     tx.commit().await?;
-    hub.threads.set(&moved.lo, &moved.hi, &moved.thread, open);
+    hub.threads.set(&moved.lo, &moved.hi, &moved.thread, (moved.n, moved.rev), open);
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
     hub.presence.wake([me.as_str(), with.as_str()]);
     ok(json!({ "thread": moved.json(&me) }))

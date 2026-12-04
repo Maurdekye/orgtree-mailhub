@@ -95,35 +95,75 @@ pub(super) fn with_ladder(r: &tokio_postgres::Row) -> Map<String, Value> {
     m
 }
 
-/// `GET /api/conversations[?slug=][&main=1][&threads=1]`: one row per
-/// address the caller has mail with (newest first): the last message and
-/// how many are unread. v2.7.0: with `main=1`, each row's `unread` and
-/// `last` are the main conversation's alone (`last` null when all the mail
-/// with that address is in threads; the rows and their order stay the
-/// pair's); `threads=1` adds `thread` to `last`.
+/// `GET /api/conversations[?slug=][&main=1 | &thread=<name>][&threads=1]`:
+/// one row per address the caller has mail with (newest first): the last
+/// message and how many are unread. v2.7.0: with `main=1`, each row's
+/// `unread` and `last` are the main conversation's alone (`last` null when
+/// all the mail with that address is in threads; the rows and their order
+/// stay the pair's); with `thread=<name>`, only the addresses the caller has
+/// a thread of that name with, each row's `unread` and `last` that
+/// thread's alone (`last` null for a thread with no mail of the caller's
+/// left); `threads=1` adds `thread` to `last`. Without either filter the
+/// answer is as it was before 2.7.0.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let main = parse_main(req.query("main"))?;
-    let marked = main || asks_threads(req.query("threads"));
+    // one thread, by name (review 2026-12-04, finding 9): the caller's own thread of that name with each address
+    let thread = match req.query("thread") {
+        None => None,
+        Some(t) if crate::threads::valid_name(t) => Some(t.to_string()),
+        Some(_) => {
+            return refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "thread must be a thread's name: 1 to 64 characters, lowercase letters and digits in groups joined by single hyphens",
+            )
+        }
+    };
+    if main && thread.is_some() {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "give thread or main, not both");
+    }
+    let marked = main || thread.is_some() || asks_threads(req.query("threads"));
     let me = caller(hub, req).await?;
     let c = hub.db.get().await?;
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
-    let narrowed = if main { Scope::Main.sql() } else { String::new() };
+    // what narrows a row's count and its newest message: nothing, mail in no thread, or mail in the row's
+    // thread of that name (`tt`, joined below)
+    let within = match (&thread, main) {
+        (Some(_), _) => Some("thread_n = tt.n"),
+        (None, true) => Some("thread_n IS NULL"),
+        (None, false) => None,
+    };
+    let narrowed = within.map(|w| format!(" AND {w}")).unwrap_or_default();
     // the newest message of the conversation shown: the pair's own newest,
-    // or with `main=1` the newest outside every thread
-    let shown = if main {
-        "(SELECT b.n FROM (
+    // or the newest of the narrowed part
+    let shown = match within {
+        Some(w) => format!(
+            "(SELECT b.n FROM (
             (SELECT n, received_at FROM messages
-              WHERE from_slug = $1 AND to_slug = latest.p AND sender_deleted_at IS NULL AND thread_n IS NULL
+              WHERE from_slug = $1 AND to_slug = latest.p AND sender_deleted_at IS NULL AND {w}
               ORDER BY received_at DESC, n DESC LIMIT 1)
             UNION ALL
             (SELECT n, received_at FROM messages
-              WHERE from_slug = latest.p AND to_slug = $1 AND recipient_deleted_at IS NULL AND thread_n IS NULL
+              WHERE from_slug = latest.p AND to_slug = $1 AND recipient_deleted_at IS NULL AND {w}
               ORDER BY received_at DESC, n DESC LIMIT 1)
           ) b ORDER BY b.received_at DESC, b.n DESC LIMIT 1)"
-    } else {
-        "latest.last_n"
+        ),
+        None => "latest.last_n".to_string(),
     };
+    // the caller's thread of that name with the row's address: the pair's row whose owner on the caller's
+    // side is the caller's owner now (as `threads::find` reads it)
+    let joined = if thread.is_some() {
+        " JOIN threads tt ON tt.thread = $3
+              AND ((tt.lo = $1 AND tt.hi = latest.p) OR (tt.hi = $1 AND tt.lo = latest.p))
+              AND EXISTS (SELECT 1 FROM identities i WHERE i.slug = $1
+                           AND i.fingerprint = CASE WHEN tt.lo = $1 THEN tt.lo_fp ELSE tt.hi_fp END)"
+    } else {
+        ""
+    };
+    let mut args: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&me, &CONVERSATIONS_MAX];
+    if let Some(t) = &thread {
+        args.push(t);
+    }
     // who the caller has mail with: a loose index scan per direction, so
     // the cost follows the number of correspondents, not of messages
     let rows = db::query(
@@ -157,11 +197,11 @@ pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                     (SELECT count(*) FROM messages u
                       WHERE u.to_slug = $1 AND u.from_slug = latest.p AND u.read_at IS NULL AND u.recipient_deleted_at IS NULL{narrowed}) AS unread,
                     {shown} AS shown_n
-               FROM latest JOIN messages m ON m.n = latest.last_n
+               FROM latest JOIN messages m ON m.n = latest.last_n{joined}
               ORDER BY m.received_at DESC, m.n DESC
               LIMIT $2"
         ),
-        &[&me, &CONVERSATIONS_MAX],
+        &args,
     )
     .await?;
     // each row's last message, in one read

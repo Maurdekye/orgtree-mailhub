@@ -129,6 +129,15 @@ impl Row {
         }
     }
 
+    /// The fingerprint of the owner that `me` is in this thread.
+    fn fp_of(&self, me: &str) -> &str {
+        if self.lo == me {
+            &self.lo_fp
+        } else {
+            &self.hi_fp
+        }
+    }
+
     fn peer_fp(&self, me: &str) -> &str {
         if self.lo == me {
             &self.hi_fp
@@ -220,9 +229,11 @@ pub async fn log_changes(tx: &impl GenericClient, mut entries: Vec<(String, i64)
                 INSERT INTO mailbox_heads (slug, seq, thread_seq) VALUES ($1, 0, $3)
                 ON CONFLICT (slug) DO UPDATE SET thread_seq = mailbox_heads.thread_seq + EXCLUDED.thread_seq
                 RETURNING thread_seq)
-             INSERT INTO thread_log (slug, seq, thread_n)
-             SELECT $1, (SELECT thread_seq FROM head) - $3 + u.ord, u.n FROM unnest($2::bigint[]) WITH ORDINALITY AS u(n, ord)
-             ON CONFLICT (slug, thread_n) DO UPDATE SET seq = EXCLUDED.seq, gone = NULL",
+             INSERT INTO thread_log (slug, seq, thread_n, owner_fp)
+             SELECT $1, (SELECT thread_seq FROM head) - $3 + u.ord, u.n,
+                    (SELECT CASE WHEN t.lo = $1 THEN t.lo_fp ELSE t.hi_fp END FROM threads t WHERE t.n = u.n)
+               FROM unnest($2::bigint[]) WITH ORDINALITY AS u(n, ord)
+             ON CONFLICT (slug, thread_n) DO UPDATE SET seq = EXCLUDED.seq, gone = NULL, owner_fp = EXCLUDED.owner_fp",
             &[slug, &ns, &(k as i64)],
         )
         .await?;
@@ -233,27 +244,31 @@ pub async fn log_changes(tx: &impl GenericClient, mut entries: Vec<(String, i64)
 
 /// These threads are removed: their entries in these addresses' logs move
 /// to the end as tombstones (`(address, thread n, {"id", "with",
-/// "thread"})`), so each address's apps learn of it after the row is gone.
+/// "thread"}, the fingerprint of the owner that address was in the
+/// thread)`), so each address's apps learn of it after the row is gone. An
+/// entry belongs to that owner: a later owner of the address never reads it
+/// (`owner_changed`, `news`).
 /// Call it LAST, as `log_changes`.
-async fn log_gone(tx: &impl GenericClient, mut entries: Vec<(String, i64, Value)>) -> Result<(), tokio_postgres::Error> {
+async fn log_gone(tx: &impl GenericClient, mut entries: Vec<(String, i64, Value, String)>) -> Result<(), tokio_postgres::Error> {
     entries.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
     entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     let mut rest = entries.as_slice();
-    while let Some((slug, _, _)) = rest.first() {
+    while let Some((slug, _, _, _)) = rest.first() {
         let k = rest.iter().take_while(|e| &e.0 == slug).count();
         let ns: Vec<i64> = rest[..k].iter().map(|e| e.1).collect();
         let gone: Vec<&Value> = rest[..k].iter().map(|e| &e.2).collect();
+        let fps: Vec<&str> = rest[..k].iter().map(|e| e.3.as_str()).collect();
         db::execute(
             tx,
             "WITH head AS (
                 INSERT INTO mailbox_heads (slug, seq, thread_seq) VALUES ($1, 0, $4)
                 ON CONFLICT (slug) DO UPDATE SET thread_seq = mailbox_heads.thread_seq + EXCLUDED.thread_seq
                 RETURNING thread_seq)
-             INSERT INTO thread_log (slug, seq, thread_n, gone)
-             SELECT $1, (SELECT thread_seq FROM head) - $4 + u.ord, u.n, u.g
-               FROM unnest($2::bigint[], $3::jsonb[]) WITH ORDINALITY AS u(n, g, ord)
-             ON CONFLICT (slug, thread_n) DO UPDATE SET seq = EXCLUDED.seq, gone = EXCLUDED.gone",
-            &[slug, &ns, &gone, &(k as i64)],
+             INSERT INTO thread_log (slug, seq, thread_n, gone, owner_fp)
+             SELECT $1, (SELECT thread_seq FROM head) - $4 + u.ord, u.n, u.g, u.fp
+               FROM unnest($2::bigint[], $3::jsonb[], $5::text[]) WITH ORDINALITY AS u(n, g, fp, ord)
+             ON CONFLICT (slug, thread_n) DO UPDATE SET seq = EXCLUDED.seq, gone = EXCLUDED.gone, owner_fp = EXCLUDED.owner_fp",
+            &[slug, &ns, &gone, &(k as i64), &fps],
         )
         .await?;
         rest = &rest[k..];
@@ -273,7 +288,7 @@ impl Removed {
     /// After the commit: the mirror and the wake-ups.
     pub fn done(&self, hub: &Hub) {
         for t in &self.threads {
-            hub.threads.set(&t.lo, &t.hi, &t.thread, false);
+            hub.threads.set(&t.lo, &t.hi, &t.thread, (t.n, REMOVED_REV), false);
         }
         hub.presence.wake(self.wake.iter().map(String::as_str));
     }
@@ -282,9 +297,15 @@ impl Removed {
 /// `slug` is registered by the owner `fp`: the threads a previous owner of
 /// that address had are removed, inside the registering transaction, and
 /// the other side of each is told (`gone`). Their mail stays, as
-/// main-conversation mail; the address's own log of thread changes starts
-/// empty, so a new owner of a recycled address never hears of one.
+/// main-conversation mail. Every entry of the address's log of thread
+/// changes that another owner's is goes too, removal records included and
+/// whether or not a thread row is left to remove (review 2026-12-04, finding
+/// 2: a removal record names a contact and a thread), so a new owner of a
+/// recycled address never hears of one. The same owner coming back keeps
+/// its entries, and so still hears of a removal that happened while it was
+/// away.
 pub async fn owner_changed(tx: &impl GenericClient, slug: &str, fp: &str) -> Result<Removed, tokio_postgres::Error> {
+    db::execute(tx, "DELETE FROM thread_log WHERE slug = $1 AND owner_fp IS DISTINCT FROM $2", &[&slug, &fp]).await?;
     let rows = db::query(
         tx,
         &format!("SELECT {COLS} FROM threads t WHERE (t.lo = $1 AND t.lo_fp <> $2) OR (t.hi = $1 AND t.hi_fp <> $2) ORDER BY t.n FOR UPDATE OF t"),
@@ -305,9 +326,11 @@ pub async fn owner_changed(tx: &impl GenericClient, slug: &str, fp: &str) -> Res
     )
     .await?;
     db::execute(tx, "DELETE FROM threads WHERE n = ANY($1)", &[&ns]).await?;
-    db::execute(tx, "DELETE FROM thread_log WHERE slug = $1", &[&slug]).await?;
-    let gone: Vec<(String, i64, Value)> =
-        threads.iter().filter(|t| t.peer(slug) != slug).map(|t| (t.peer(slug).to_string(), t.n, t.tombstone(t.peer(slug)))).collect();
+    let gone: Vec<(String, i64, Value, String)> = threads
+        .iter()
+        .filter(|t| t.peer(slug) != slug)
+        .map(|t| (t.peer(slug).to_string(), t.n, t.tombstone(t.peer(slug)), t.fp_of(t.peer(slug)).to_string()))
+        .collect();
     let mut wake: Vec<String> = gone.iter().map(|g| g.0.clone()).collect();
     wake.sort();
     wake.dedup();
@@ -346,9 +369,9 @@ pub async fn sweep(hub: &Hub, cut: chrono::DateTime<chrono::Utc>) -> anyhow::Res
         db::execute(&tx, "DELETE FROM threads WHERE n = ANY($1)", &[&ns]).await?;
         let mut gone = Vec::with_capacity(threads.len() * 2);
         for t in &threads {
-            gone.push((t.lo.clone(), t.n, t.tombstone(&t.lo)));
+            gone.push((t.lo.clone(), t.n, t.tombstone(&t.lo), t.lo_fp.clone()));
             if t.hi != t.lo {
-                gone.push((t.hi.clone(), t.n, t.tombstone(&t.hi)));
+                gone.push((t.hi.clone(), t.n, t.tombstone(&t.hi), t.hi_fp.clone()));
             }
         }
         let mut wake: Vec<String> = gone.iter().map(|g| g.0.clone()).collect();
@@ -413,7 +436,10 @@ pub async fn news(c: &impl GenericClient, slug: &str, after: i64) -> Result<News
         c,
         &format!(
             "SELECT l.seq, l.gone, {COLS} FROM thread_log l LEFT JOIN threads t ON t.n = l.thread_n
-              WHERE l.slug = $1 AND l.seq > $2 ORDER BY l.seq LIMIT {}",
+              WHERE l.slug = $1 AND l.seq > $2
+                -- an entry is its owner's: never another owner's of the same address
+                AND l.owner_fp = (SELECT i.fingerprint FROM identities i WHERE i.slug = $1)
+              ORDER BY l.seq LIMIT {}",
             NEWS_BATCH + 1
         ),
         &[&slug, &from],
@@ -442,7 +468,18 @@ pub async fn news(c: &impl GenericClient, slug: &str, after: i64) -> Result<News
 #[derive(Default)]
 pub struct Open {
     by_address: papaya::HashMap<String, Arc<Vec<(String, String)>>>,
+    /// What each thread NAME of a pair was last set from: the thread's
+    /// number and its revision. Every change goes through this lock, one at a
+    /// time (two changes to one address's list would otherwise lose one),
+    /// and a change older than the one already applied is dropped: writes
+    /// commit in one order and may get here in another (a close and the
+    /// send that reopens it; review 2026-12-04, MH-1).
+    applied: std::sync::Mutex<std::collections::HashMap<(String, String, String), (i64, i64)>>,
 }
+
+/// The revision a REMOVED thread is set with: after every state it had. A
+/// thread made later under the same name has a higher number.
+pub const REMOVED_REV: i64 = i64::MAX;
 
 impl Open {
     /// Everything, at start.
@@ -456,6 +493,8 @@ impl Open {
                 all.entry(hi).or_default().push((lo, name));
             }
         }
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        applied.clear();
         let map = self.by_address.pin();
         map.clear();
         for (k, mut v) in all {
@@ -465,8 +504,16 @@ impl Open {
         Ok(())
     }
 
-    /// The thread `name` of the pair is open now, or no longer.
-    pub fn set(&self, lo: &str, hi: &str, name: &str, open: bool) {
+    /// The thread `name` of the pair is open now, or no longer, as of the
+    /// revision `rev` of thread number `n` ([`REMOVED_REV`] for a removed
+    /// one). An older state than the one already applied changes nothing.
+    pub fn set(&self, lo: &str, hi: &str, name: &str, (n, rev): (i64, i64), open: bool) {
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (lo.to_string(), hi.to_string(), name.to_string());
+        if applied.get(&key).is_some_and(|at| *at > (n, rev)) {
+            return;
+        }
+        applied.insert(key, (n, rev));
         self.set_side(lo, hi, name, open);
         if lo != hi {
             self.set_side(hi, lo, name, open);
@@ -563,20 +610,70 @@ mod tests {
     #[test]
     fn the_mirror_keeps_both_sides_sorted() {
         let open = Open::default();
-        open.set("a", "b", "zeta", true);
-        open.set("a", "b", "alpha", true);
-        open.set("a", "c", "mid", true);
-        open.set("a", "a", "notes", true);
-        open.set("a", "b", "alpha", true); // twice changes nothing
+        open.set("a", "b", "zeta", (1, 1), true);
+        open.set("a", "b", "alpha", (2, 1), true);
+        open.set("a", "c", "mid", (3, 1), true);
+        open.set("a", "a", "notes", (4, 1), true);
+        open.set("a", "b", "alpha", (2, 1), true); // twice changes nothing
         let pairs = |who: &str| open.of(who).iter().map(|(p, n)| format!("{p}/{n}")).collect::<Vec<_>>();
         assert_eq!(pairs("a"), ["a/notes", "b/alpha", "b/zeta", "c/mid"]);
         assert_eq!(pairs("b"), ["a/alpha", "a/zeta"]);
-        open.set("a", "b", "alpha", false);
-        open.set("a", "b", "never-there", false);
-        open.set("a", "a", "notes", false);
+        open.set("a", "b", "alpha", (2, 2), false);
+        open.set("a", "b", "never-there", (9, REMOVED_REV), false);
+        open.set("a", "a", "notes", (4, 2), false);
         assert_eq!(pairs("a"), ["b/zeta", "c/mid"]);
         assert_eq!(pairs("b"), ["a/zeta"]);
-        open.set("a", "b", "zeta", false);
+        open.set("a", "b", "zeta", (1, 2), false);
         assert!(open.of("b").is_empty());
+    }
+
+    /// Review 2026-12-04, MH-1: writes commit in one order and may reach the
+    /// mirror in another.
+    #[test]
+    fn the_mirror_keeps_the_newest_state_whatever_order_the_changes_arrive_in() {
+        let open = Open::default();
+        let has = |name: &str| open.of("a").iter().any(|(_, n)| n == name);
+        open.set("a", "b", "plans", (5, 1), true);
+        // closed at rev 2, reopened by a send at rev 3: the reopen gets here first
+        open.set("a", "b", "plans", (5, 3), true);
+        open.set("a", "b", "plans", (5, 2), false);
+        assert!(has("plans"), "the older close must not undo the reopen");
+        // POSITIVE CONTROL: a newer close does close it
+        open.set("a", "b", "plans", (5, 4), false);
+        assert!(!has("plans"));
+        // removed, then a state from before the removal arrives
+        open.set("a", "b", "plans", (5, 5), true);
+        open.set("a", "b", "plans", (5, REMOVED_REV), false);
+        open.set("a", "b", "plans", (5, 6), true);
+        assert!(!has("plans"), "nothing reopens a removed thread");
+        // a thread made later under the same name is another, newer one
+        open.set("a", "b", "plans", (8, 1), true);
+        assert!(has("plans"));
+    }
+
+    /// Review 2026-12-04, MH-1: two changes to one address's list at the same
+    /// moment both stay.
+    #[test]
+    fn the_mirror_loses_no_change_made_at_the_same_moment_as_another() {
+        let open = std::sync::Arc::new(Open::default());
+        let (workers, each) = (8, 200);
+        let started = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let all: Vec<_> = (0..workers)
+            .map(|w| {
+                let (open, started) = (open.clone(), started.clone());
+                std::thread::spawn(move || {
+                    started.wait();
+                    for i in 0..each {
+                        // one address ("a") in every one of them
+                        open.set("a", &format!("peer-{w}"), &format!("t-{i}"), ((w * each + i) as i64, 1), true);
+                    }
+                })
+            })
+            .collect();
+        for t in all {
+            t.join().unwrap();
+        }
+        assert_eq!(open.of("a").len(), workers * each);
+        assert!(open.of("a").windows(2).all(|p| p[0] < p[1]), "sorted, each once");
     }
 }

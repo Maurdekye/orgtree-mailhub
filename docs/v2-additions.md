@@ -1197,6 +1197,12 @@ POST /api/threads/send      (the body of POST /api/send; `thread_id` is required
   plain one.
 - A thread that does not exist is refused (422 `unknown_thread`, above): a
   typing mistake never starts a conversation.
+- `thread_ref?`: the id of the thread the message was written for (the
+  thread object's `id`). When it is given and the thread of that name has
+  another id (the one written for was removed, and one of the same name
+  made since), the send is refused in the same way (422 `unknown_thread`).
+  So a message queued for a thread never lands in a later thread of the
+  same name. Left out, the name alone decides, as before.
 - A new message that is accepted reopens a closed thread in the same
   transaction (`state_by` its sender, `rev` up by one), and both sides get
   the thread news with the message. A repeat of a message the hub already
@@ -1248,8 +1254,11 @@ each:
   pair), envelopes carry `thread`.
 - `GET /api/conversations?main=1` counts each row's `unread` and picks its
   `last` from the main conversation only (`last` is null when all the mail
-  with that address is in threads). Per-thread counts come from
-  `GET /api/threads`. `?threads=1` keeps the whole-pair rows and adds
+  with that address is in threads). `?thread=<name>` gives only the
+  addresses the caller has a thread of that name with, each row counted and
+  shown from that thread alone (`thread` and `main` together are refused,
+  422, and so is a malformed name). Per-thread counts for every thread come
+  from `GET /api/threads`. `?threads=1` keeps the whole-pair rows and adds
   `thread` to `last`.
 - `DELETE /api/conversations/{address}?thread=<name>` deletes the caller's
   copies in that thread only, `?main=1` in the main conversation only.
@@ -1273,11 +1282,20 @@ POST /api/poll   {"threads": {"<slug>": "<thread cursor>" | "", ...}}        (a 
 - Each address has its own log of thread changes: one entry per thread, moved
   to the end when the thread changes, so a cursor sees each thread once, as
   it is now. `""` starts from the beginning: every thread the address has.
+  An entry belongs to the OWNER the address had in that thread, removal
+  records included: a later owner of the address is never given it, and the
+  same owner coming back still hears of a removal that happened while it
+  was away.
   At most 500 changes per answer; `more: true` says to ask again at once. A
   cursor from another history (a restored database) starts over, and the
   answer says `"reset": true` inside `threads`.
 - A change wakes the parked sync or poll of both addresses. One that did not
   ask answers nothing new for it.
+- A poll is answered for the addresses its credentials proved: a slug in
+  `threads` that is not one of them is left out of the answer, as its mail
+  is (one stale credential of several orgs does not cost the others their
+  poll). A `threads` that names none of the poll's own addresses, is not an
+  object, or holds a cursor that is not a string is refused, 422.
 - An answer that carries a message also carries the news of its thread, or an
   earlier answer did (the message is read first, the thread news after it);
   only a backlog of more than 500 thread changes can break this, and then
@@ -1314,12 +1332,13 @@ POST /api/presence {"busy": ..., "thread_status": {
   one standing (an older engine's presence report changes nothing here);
   `"thread_status": null` withdraws it.
 - Only an org's or an agent session's report is taken; a person's is ignored
-  and not answered.
+  and not answered. `active_now` is an org's to say (user 2026-12-03, B4):
+  from an agent session it is read as false, in the default and in every
+  override, and the echo shows it so.
 - **In memory only, and it lapses.** The hub keeps the report in memory. It
   drops it when the address is seen offline, and when the address has not
-  reported for two of its five-minute refreshes (10 minutes and half a
-  minute's grace): a client refreshes it every five minutes and on every
-  change.
+  reported for two of its five-minute refreshes (10 minutes, no grace on
+  top): a client refreshes it every five minutes and on every change.
 - **What a viewer is told**, for each OPEN thread it is part of, about the
   other side:
 

@@ -390,15 +390,23 @@ async fn a_message_names_its_thread_and_the_plain_send_stays_in_the_main_convers
     assert_eq!(r.json()["unknown_thread"], json!("auth-fxi"), "{}", r.text());
     let r = send_in(&hub, &ann, &org.0, "x-2", "Not A Name").await;
     assert_eq!(r.code(), 422, "{}", r.text());
+    // a sender may name the thread it wrote for by its id: another thread of that name does not take the message
+    let its_id = thread_of(&hub, &ann, &org.0, "auth-fix").await["id"].clone();
+    let r = post(&hub, &ann, "/api/threads/send", json!({ "id": "x-3", "to": org.0, "body": "for an earlier thread", "thread_id": "auth-fix", "thread_ref": "999999" })).await;
+    assert_eq!(r.code(), 422, "{}", r.text());
+    assert_eq!(r.json()["unknown_thread"], json!("auth-fix"), "{}", r.text());
+    let r = post(&hub, &ann, "/api/threads/send", json!({ "id": "x-4", "to": org.0, "body": "x", "thread_id": "auth-fix", "thread_ref": 7 })).await;
+    assert_eq!(r.code(), 422, "{}", r.text());
     let c = sql_client(&url).await;
-    let kept: i64 = c.query_one("SELECT count(*) FROM messages WHERE id IN ('x-0', 'x-1', 'x-2')", &[]).await.unwrap().get(0);
+    let kept: i64 = c.query_one("SELECT count(*) FROM messages WHERE id IN ('x-0', 'x-1', 'x-2', 'x-3', 'x-4')", &[]).await.unwrap().get(0);
     assert_eq!(kept, 0, "a refused message is not stored");
     assert_eq!(Call::new("POST", "/api/threads/send").json(json!({ "to": org.0, "body": "x", "thread_id": "auth-fix" })).send(&hub).await.code(), 401);
     println!("  ok  the thread route: thread_id required; an unknown thread is refused and nothing is stored");
 
     // a message in the thread, one in the main conversation, and a plain
     // send whose thread_id only looks like the thread's name
-    let r = send_in(&hub, &ann, &org.0, "t-1", "auth-fix").await;
+    // (with the id the thread has, POSITIVE CONTROL of the refused `thread_ref` above)
+    let r = post(&hub, &ann, "/api/threads/send", json!({ "id": "t-1", "to": org.0, "body": "hello t-1", "thread_id": "auth-fix", "thread_ref": its_id })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
     assert_eq!(r.json()["duplicate"], json!(false));
     assert_eq!(send_plain(&hub, &ann, &org.0, "m-1", None).await.code(), 200);
@@ -514,7 +522,16 @@ async fn unread_last_conversations_and_delete_are_per_conversation() {
     let main = row(&get(&hub, &org, "/api/conversations?main=1").await.json());
     assert_eq!(main["unread"], json!(3), "the control's mail and two plain: {main}");
     assert_eq!(main["last"]["id"], json!("m-2"));
-    println!("  ok  conversations: the pair as before; main=1 counts the main conversation alone");
+    // one thread by name: only the addresses the caller has that thread with, counted and shown by itself
+    let named = get(&hub, &org, "/api/conversations?thread=one").await.json();
+    assert_eq!(named["conversations"].as_array().unwrap().len(), 1, "{named}");
+    let one_row = row(&named);
+    assert_eq!((one_row["unread"].clone(), one_row["last"]["id"].clone(), one_row["last"]["thread"].clone()), (one["unread"].clone(), json!("a-2"), json!("one")), "as GET /api/threads counts it: {one_row}");
+    let none = get(&hub, &org, "/api/conversations?thread=no-such-thread").await.json();
+    assert_eq!(none["conversations"], json!([]), "a name the caller has with nobody: {none}");
+    assert_eq!(get(&hub, &org, "/api/conversations?thread=one&main=1").await.code(), 422);
+    assert_eq!(get(&hub, &org, "/api/conversations?thread=Not%20A%20Name").await.code(), 422);
+    println!("  ok  conversations: the pair as before; main=1 counts the main conversation alone; thread=<name> one thread");
 
     // reading is per message
     let r = post(&hub, &org, "/api/receipts", json!({ "receipts": [{ "id": "a-1", "state": "read" }] })).await;
@@ -662,6 +679,13 @@ async fn thread_news_reaches_the_callers_that_ask_and_only_them() {
         let r = Call::new("POST", "/api/poll?wait=0").auth(pair(&org.0, &org.1)).json(bad.clone()).send(&hub).await;
         assert_eq!(r.code(), 422, "{bad}: {}", r.text());
     }
+    // an address this poll did not prove beside one it did (one stale credential of several orgs): left out of
+    // the answer, and the proven one is answered (review 2026-12-04, MH-3)
+    let r = Call::new("POST", "/api/poll?wait=0").auth(pair(&org.0, &org.1)).json(json!({ "threads": { org.0.clone(): "", "someone.else": "" } })).send(&hub).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let news = r.json()["threads"].clone();
+    assert_eq!(news.as_object().unwrap().keys().collect::<Vec<_>>(), vec![&org.0], "{news}");
+    assert!(!news[&org.0]["changes"].as_array().unwrap().is_empty(), "{news}");
 }
 
 #[tokio::test]
@@ -816,6 +840,35 @@ async fn a_new_owner_of_an_address_inherits_no_thread() {
     assert_ne!(again["id"], t["id"], "a new thread, not the old one back");
     assert_eq!(ids(&history(&hub, &org, &format!("?with={}&thread=old-owner", ann.0)).await), Vec::<String>::new(), "the old mail is not in the new thread");
     println!("  ok  a new owner inherits nothing: the thread is removed, the other side is told `gone`, the mail stays in the main conversation");
+}
+
+#[tokio::test]
+async fn a_new_owner_of_an_address_reads_no_removal_record_of_the_old_one() {
+    let (_pg, hub, _url) = test_hub("hubthrownerlog", &[]).await;
+    let (ann, org) = control(&hub).await;
+    let t = created(&hub, &ann, &org.0, "secret-plans").await;
+    // the other address goes to a new owner: the thread is removed, and ann's log holds the removal
+    assert_eq!(post(&hub, &org, "/api/unregister", json!({})).await.code(), 200);
+    register_with(&hub, &org.0, &token_hex16(), "org").await;
+    // POSITIVE CONTROL, the continuing owner: ann leaves, comes back, and still hears that it is gone
+    assert_eq!(post(&hub, &ann, "/api/unregister", json!({})).await.code(), 200);
+    register_with(&hub, &ann.0, &ann.1, "person").await;
+    let told = sync_now(&hub, &ann, "ann-app", None, Some("")).await;
+    assert_eq!(news(&told), vec![json!({ "id": t["id"], "with": org.0, "thread": "secret-plans", "gone": true })], "POSITIVE CONTROL: {told}");
+    // ann's address goes to another owner. No thread row is left to remove, only the removal record, which
+    // names a contact and a thread of the previous owner: it is not the new owner's to read
+    assert_eq!(post(&hub, &ann, "/api/unregister", json!({})).await.code(), 200);
+    let thief = register_with(&hub, &ann.0, &token_hex16(), "person").await;
+    let seen = sync_now(&hub, &thief, "thief-app", None, Some("")).await;
+    assert_eq!(news(&seen), Vec::<Value>::new(), "{seen}");
+    assert!(!seen.to_string().contains("secret-plans"), "{seen}");
+    let polled = Call::new("POST", "/api/poll?wait=0").auth(pair(&thief.0, &thief.1)).json(json!({ "threads": { thief.0.clone(): "" } })).send(&hub).await.json();
+    assert!(!polled.to_string().contains("secret-plans"), "nor through a poll: {polled}");
+    // the new owner's own threads are heard as ever
+    let own = created(&hub, &thief, &org.0, "fresh-start").await;
+    let later = sync_now(&hub, &thief, "thief-app", Some(&seen["cursor"]), seen["threads"]["cursor"].as_str()).await;
+    assert_eq!(news(&later).iter().map(|n| n["id"].clone()).collect::<Vec<_>>(), vec![own["id"].clone()], "{later}");
+    println!("  ok  a removal record is its owner's: the continuing owner hears it, a later owner of the address never does");
 }
 
 #[tokio::test]

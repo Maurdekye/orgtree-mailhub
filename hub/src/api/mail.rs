@@ -574,10 +574,20 @@ fn poll_threads(slugs: &[String], threads: Option<Value>) -> ApiResult<Option<Ve
         Some(Value::Object(o)) => {
             let mut asked = Vec::with_capacity(o.len());
             for (slug, cursor) in &o {
-                if !slugs.contains(slug) || !cursor.is_string() {
+                if !cursor.is_string() {
                     return bad();
                 }
-                asked.push((slug.clone(), crate::threads::parse_cursor(cursor)?));
+                // an address this poll's credentials did not prove is left
+                // out of the answer, as its mail is: one stale credential of
+                // several does not cost the others their poll (review
+                // 2026-12-04, MH-3). A poll that names none of its own is
+                // refused.
+                if slugs.contains(slug) {
+                    asked.push((slug.clone(), crate::threads::parse_cursor(cursor)?));
+                }
+            }
+            if asked.is_empty() && !o.is_empty() {
+                return bad();
             }
             asked.sort();
             Ok(Some(asked))
@@ -981,6 +991,14 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     // so after the block and lockdown checks (so it reveals nothing more)
     // v2.7.0: and in the same conversation. A message id is one message in
     // one place: the same thread again, or the main conversation again
+    // v2.7.0 (review 2026-12-04): the id of the thread the message was written
+    // for, when the sender says it. A thread made later under the same name
+    // has another id and does not take the message
+    let thread_ref = match (named, body.get("thread_ref")) {
+        (true, Some(Value::String(r))) => Some(r.clone()),
+        (true, Some(Value::Null)) | (_, None) | (false, _) => None,
+        (true, Some(_)) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
+    };
     let prior = db::query_opt(&tx, "SELECT from_slug, to_slug, thread_n FROM messages WHERE id = $1", &[&mid]).await?;
     let known = prior.as_ref().is_some_and(|r| {
         r.get::<_, String>(0) == frm
@@ -1005,6 +1023,12 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         // mistake never starts a conversation
         if let (Some(name), None) = (&into_thread, &thread) {
             return crate::threads::unknown(name, &to);
+        }
+        // the thread of that name is another one than the sender wrote for
+        if let (Some(name), Some(t), Some(r)) = (&into_thread, &thread, &thread_ref) {
+            if crate::threads::id_of(t.n) != *r {
+                return crate::threads::unknown(name, &to);
+            }
         }
         if taken {
             return refuse(StatusCode::CONFLICT, "this message id is already used by another message");
@@ -1076,7 +1100,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     mark_seen(hub, &c, std::slice::from_ref(&frm)).await?;
     if let (true, Some(t)) = (reopened, &thread) {
         // open again: the mirror, and both sides' parked calls for the news
-        hub.threads.set(&t.lo, &t.hi, &t.thread, true);
+        hub.threads.set(&t.lo, &t.hi, &t.thread, (t.n, t.rev + 1), true);
         hub.presence.wake([frm.as_str(), to.as_str()]);
     }
     if fresh {

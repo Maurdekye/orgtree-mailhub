@@ -40,12 +40,17 @@ CREATE INDEX threads_closed ON threads (state_at) WHERE state = 'closed';
 -- `seq` is drawn under the address's mailbox_heads row lock (its own
 -- counter, `thread_seq`), held until commit. A removed thread's entry stays
 -- as a tombstone that says what went (`gone`: {"id", "with", "thread"}).
+-- `owner_fp`: the fingerprint of the owner the address was in that thread
+-- when the entry was written. An entry is that owner's alone: a later owner
+-- of the address is never given it, and it goes when another owner claims
+-- the address.
 ALTER TABLE mailbox_heads ADD COLUMN thread_seq bigint NOT NULL DEFAULT 0;
 CREATE TABLE thread_log (
   slug     text COLLATE "C" NOT NULL,
   seq      bigint NOT NULL,
   thread_n bigint NOT NULL,           -- threads.n (no foreign key: tombstones outlive the row)
   gone     jsonb,
+  owner_fp text COLLATE "C",
   PRIMARY KEY (slug, seq),
   UNIQUE (slug, thread_n)
 );
