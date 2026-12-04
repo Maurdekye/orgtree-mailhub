@@ -154,20 +154,27 @@ impl TestPg {
     pub async fn fresh_db(&self, name: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(60);
         let (client, conn) = loop {
-            match tokio_postgres::connect(&self.admin_url, tokio_postgres::NoTls).await {
-                Ok(c) => break c,
-                Err(e) if Instant::now() < deadline => {
-                    let _ = e;
+            // Each attempt is bounded: a connect that never answers (the port taken by something else between
+            // `free_port` and the server's start, or a server still starting under load) is tried again, and
+            // the test fails with the reason after the deadline instead of standing still (2026-12-04: one test
+            // of tests/threads.rs was still running when a whole-suite run was stopped, cause not found).
+            match tokio::time::timeout(Duration::from_secs(5), tokio_postgres::connect(&self.admin_url, tokio_postgres::NoTls)).await {
+                Ok(Ok(c)) => break c,
+                Ok(Err(_)) | Err(_) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                Err(e) => panic!("the test database server never accepted connections: {e}"),
+                Ok(Err(e)) => panic!("the test database server never accepted connections: {e}"),
+                Err(_) => panic!("the test database server never answered a connection (60 s)"),
             }
         };
         tokio::spawn(async move {
             let _ = conn.await;
         });
         let db = format!("{name}_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        client.batch_execute(&format!("CREATE DATABASE {db}")).await.expect("create the test database");
+        tokio::time::timeout(Duration::from_secs(60), client.batch_execute(&format!("CREATE DATABASE {db}")))
+            .await
+            .unwrap_or_else(|_| panic!("creating the test database {db} did not finish in 60 s"))
+            .expect("create the test database");
         replace_db(&self.admin_url, &db)
     }
 }
