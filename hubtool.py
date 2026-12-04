@@ -2176,7 +2176,7 @@ def _thread_guards(d: dict[str, Any], rev: Any, ref: str, hub: str,
     which may be left out only by an identity with one hub."""
     hubs = _hubs(d)
     if rev is not None and not (isinstance(rev, int)
-                                and not isinstance(rev, bool)):
+                                and not isinstance(rev, bool) and rev >= 0):
         return ("rev is the thread's revision, a whole number, as the list "
                 "of hub_threads gives it")
     if refs is not None:
@@ -2195,7 +2195,8 @@ def _thread_guards(d: dict[str, Any], rev: Any, ref: str, hub: str,
                 cast("dict[str, Any]", one).get("rev")
             if not isinstance(r, str) or not r or (
                     v is not None and not (isinstance(v, int)
-                                           and not isinstance(v, bool))):
+                                           and not isinstance(v, bool)
+                                           and v >= 0)):
                 return (f"refs[{h!r}] must be {{\"ref\": <the id the list "
                         f"gave>, \"rev\": <its revision>}}")
             out[str(h)] = {"ref": r, "rev": v}
@@ -2302,9 +2303,12 @@ def thread_set_state(d: dict[str, Any], peer: str, thread: str,
                                        for h, v in per_hub.items()})}
     else:
         res = {"thread": thread, "with": peer, "state": state}
-        if errors:
-            res["note"] = (f"not changed on {', '.join(errors)}: `hubs` says "
-                           f"what each hub answered")
+        # a hub that could not be asked, or whose copy changed since the
+        # revision given and so kept its state: the answer must not read as
+        # if every hub had it (review 2026-12-04, MH-8)
+        if errors or kept:
+            res["note"] = (f"not changed on {', '.join([*errors, *kept])}: "
+                           f"`hubs` says what each hub answered")
     if many:
         res["hubs"] = per_hub
     return res
@@ -2947,7 +2951,7 @@ def cli(argv: list[str]) -> int:
                 via, words = words[1].strip(), words[2:]
         if len(argv) < 4 or not words:
             print("usage: hubtool.py send <name> <to-slug> "
-                  "[--thread <thread>] [--ref <ref>] <message…> (--ref: with "
+                  "[--thread <thread>] [--ref <ref> [--hub <hub>]] <message…> (--ref: with "
                   "--thread)", flush=True)
             return 2
         d = _ident(argv[1], mint=False)      # a typo must not mint (redteam ③)
@@ -2992,7 +2996,8 @@ def cli(argv: list[str]) -> int:
         while len(rest) >= 2 and rest[0] in ("--ref", "--rev", "--hub") \
                 and rest[0] not in opts:
             opts[rest[0]], rest = rest[1], rest[2:]
-        rev_ok = "--rev" not in opts or opts["--rev"].isdigit()
+        rev_ok = "--rev" not in opts or (opts["--rev"].isascii()
+                                         and opts["--rev"].isdigit())
         if len(argv) < 5 or rest or not rev_ok \
                 or argv[2] not in ("create", "close", "reopen") \
                 or (opts and argv[2] == "create"):

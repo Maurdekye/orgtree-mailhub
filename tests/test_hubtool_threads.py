@@ -2227,6 +2227,19 @@ def sec_threads() -> None:
                    thread_ref=row["refs"][LOCAL_URL]["ref"], hub=LOCAL_URL)
         assert "error" not in out and out.get("via") == LOCAL_URL, out
         assert calls(NEW, "/api/threads/send") == [], "NEW was not tried"
+        # one hub changes, the other's copy moved on since the revision
+        # given: the answer says so, it does not read as closed everywhere
+        row = tool("hub_threads", peer=PEER, thread="ops")["threads"][0]
+        NEW.r_state(PEER, {"with": me, "thread": "ops", "state": "closed"})
+        NEW.r_state(PEER, {"with": me, "thread": "ops", "state": "open"})
+        out = tool("hub_threads", action="close", peer=PEER, thread="ops",
+                   refs=row["refs"])
+        assert out["state"] == "closed" and NEW_URL in out.get("note", ""), out
+        assert out["hubs"][NEW_URL]["kept"] == "open", out
+        assert NEW.find(me, PEER, "ops")["state"] == "open"
+        out = tool("hub_threads", action="close", peer=PEER, thread="ops",
+                   ref="1", rev=-1, hub=NEW_URL)
+        assert set(out) == {"error"} and "whole number" in out["error"], out
         out = tool("hub_threads", action="close", peer=PEER, thread="ops",
                    refs={"http://nowhere.test:7370": {"ref": "1", "rev": 1}})
         assert set(out) == {"error"} and "not one of your hubs" in out["error"], out
