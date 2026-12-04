@@ -103,8 +103,11 @@ pub(super) fn with_ladder(r: &tokio_postgres::Row) -> Map<String, Value> {
 /// stay the pair's); with `thread=<name>`, only the addresses the caller has
 /// a thread of that name with, each row's `unread` and `last` that
 /// thread's alone (`last` null for a thread with no mail of the caller's
-/// left); `threads=1` adds `thread` to `last`. Without either filter the
-/// answer is as it was before 2.7.0.
+/// left; the rows and their order are still the pair's, by the newest
+/// message with that address in any conversation, so an address the
+/// caller has no mail with at all has no row even when a thread of that
+/// name exists); `threads=1` adds `thread` to `last`. Without either
+/// filter the answer is as it was before 2.7.0.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let main = parse_main(req.query("main"))?;
@@ -222,8 +225,10 @@ pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             let shown: Option<i64> = r.get("shown_n");
             let message = shown.and_then(|n| last.remove(&n));
             // a message deleted between the two reads: the row comes with the
-            // next call (only the main conversation may have none at all)
-            if message.is_none() && !(main && shown.is_none()) {
+            // next call. A conversation that has none at all (the main one,
+            // or the named thread) is a row with `last` null, as documented
+            // (review 2026-12-04, MH-4b)
+            if message.is_none() && !((main || thread.is_some()) && shown.is_none()) {
                 return None;
             }
             Some(json!({ "with": r.get::<_, String>("peer"), "unread": r.get::<_, i64>("unread"), "last": message.unwrap_or(Value::Null) }))

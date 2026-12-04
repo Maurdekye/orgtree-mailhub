@@ -542,6 +542,11 @@ async fn unread_last_conversations_and_delete_are_per_conversation() {
     assert_eq!(named["conversations"].as_array().unwrap().len(), 1, "{named}");
     let one_row = row(&named);
     assert_eq!((one_row["unread"].clone(), one_row["last"]["id"].clone(), one_row["last"]["thread"].clone()), (one["unread"].clone(), json!("a-2"), json!("one")), "as GET /api/threads counts it: {one_row}");
+    // a thread nothing was written in yet is a row too, with no last message (review 2026-12-04, MH-4b)
+    created(&hub, &ann, &org.0, "empty").await;
+    let empty = get(&hub, &org, "/api/conversations?thread=empty").await.json();
+    assert_eq!(empty["conversations"].as_array().unwrap().len(), 1, "{empty}");
+    assert_eq!((row(&empty)["unread"].clone(), row(&empty)["last"].clone()), (json!(0), Value::Null), "{empty}");
     let none = get(&hub, &org, "/api/conversations?thread=no-such-thread").await.json();
     assert_eq!(none["conversations"], json!([]), "a name the caller has with nobody: {none}");
     assert_eq!(get(&hub, &org, "/api/conversations?thread=one&main=1").await.code(), 422);
