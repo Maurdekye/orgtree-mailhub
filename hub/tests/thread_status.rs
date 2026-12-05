@@ -558,7 +558,7 @@ async fn lockdown_suppresses_activity_only_thread_news_and_refreshes_on_allow() 
     assert_eq!(woke_resp["threads"]["cursor"], json!(out_tcur), "{woke_resp}");
 
     // Genuine lifecycle change (close) DOES arrive for outsider, without active_at
-    assert_eq!(post(&hub, &org, "/api/threads/close", json!({ "with": &outsider.0, "thread": "work" })).await.code(), 200);
+    assert_eq!(post(&hub, &org, "/api/threads/state", json!({ "with": &outsider.0, "thread": "work", "state": "closed" })).await.code(), 200);
     let out_s2 = post(&hub, &outsider, "/api/sync", json!({ "device_id": "o1", "wait": 0, "threads": out_tcur })).await.json();
     let changes2 = out_s2["threads"]["changes"].as_array().unwrap();
     assert_eq!(changes2.len(), 1, "genuine lifecycle change must arrive: {out_s2}");

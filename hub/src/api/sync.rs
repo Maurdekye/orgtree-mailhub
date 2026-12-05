@@ -931,14 +931,14 @@ async fn thread_active_ended(hub: &Hub, ended: &[(String, crate::presence::LiveT
         by_actor.entry(actor.as_str()).or_default().push((lt.clone(), now));
     }
     let mut c = hub.db.get().await?;
-    let mut any_moved = false;
+    let mut logged: Vec<String> = Vec::new();
     for (actor, items) in by_actor {
-        if crate::threads::touch_active_by_id(&mut c, actor, &items, false).await? {
-            any_moved = true;
-        }
+        logged.extend(crate::threads::touch_active_by_id(&mut c, actor, &items, false).await?);
     }
-    if any_moved {
-        hub.presence.soft_roster_changed();
+    if !logged.is_empty() {
+        logged.sort_unstable();
+        logged.dedup();
+        hub.presence.wake(logged.iter().map(String::as_str));
     }
     Ok(())
 }
@@ -1113,8 +1113,11 @@ pub async fn active(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     } else if let Some(prev) = &prev_thread {
         touch_threads.push((prev.clone(), now));
     }
-    if !touch_threads.is_empty() && crate::threads::touch_active_by_id(&mut c, &slug, &touch_threads, false).await? {
-        hub.presence.soft_roster_changed();
+    if !touch_threads.is_empty() {
+        let logged = crate::threads::touch_active_by_id(&mut c, &slug, &touch_threads, false).await?;
+        if !logged.is_empty() {
+            hub.presence.wake(logged.iter().map(String::as_str));
+        }
     }
     if thread_changed {
         hub.presence.online_changed();
@@ -1294,8 +1297,11 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             out["thread_active"] = Value::Null;
         }
         Some(Some((active_set, times, total))) => {
-            if !times.is_empty() && crate::threads::touch_active_many(&mut c, &slug, &times, false).await? {
-                hub.presence.soft_roster_changed();
+            if !times.is_empty() {
+                let logged = crate::threads::touch_active_many(&mut c, &slug, &times, false).await?;
+                if !logged.is_empty() {
+                    hub.presence.wake(logged.iter().map(String::as_str));
+                }
             }
             let resolved = crate::threads::resolve_live(&c, &slug, &actor_fp, &active_set).await?;
             let active_count = resolved.len();
@@ -1389,8 +1395,9 @@ pub async fn status(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if going_invisible && !shown_threads.is_empty() {
         let items: Vec<(crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)> =
             shown_threads.into_iter().map(|lt| (lt, now)).collect();
-        if crate::threads::touch_active_by_id(&mut c, &slug, &items, true).await? {
-            hub.presence.soft_roster_changed();
+        let logged = crate::threads::touch_active_by_id(&mut c, &slug, &items, true).await?;
+        if !logged.is_empty() {
+            hub.presence.wake(logged.iter().map(String::as_str));
         }
     }
     // their parked syncs read it again: one in use answers with it at once

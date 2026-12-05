@@ -22,7 +22,7 @@
 //! its answer carries the address's lockdown, so a client re-applies at once
 //! what it finds missing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use deadpool_postgres::GenericClient;
@@ -96,11 +96,22 @@ pub fn parse(body: &Map<String, Value>, me: &str) -> ApiResult<Change> {
 
 /// Applies a change for `me` (held by `fp`) inside `tx`, whose caller holds
 /// `me`'s identity row (`FOR UPDATE`): the lock a send to it takes too.
-pub async fn apply(tx: &impl GenericClient, me: &str, fp: &str, ch: &Change) -> ApiResult<()> {
+/// Returns sorted, deduplicated peers that regained access and received
+/// refreshed thread `active_at` news so the caller can wake them after commit.
+pub async fn apply(tx: &impl GenericClient, me: &str, fp: &str, ch: &Change) -> ApiResult<Vec<String>> {
     // a previous owner's lockdown is not this one's
     db::execute(tx, "DELETE FROM lockdowns WHERE address = $1 AND owner_fp <> $2", &[&me, &fp]).await?;
     let stored = db::query_opt(tx, "SELECT on_, rev FROM lockdowns WHERE address = $1 FOR UPDATE", &[&me]).await?;
     let (was_on, stored_rev) = stored.map(|r| (r.get::<_, bool>(0), r.get::<_, i64>(1))).unwrap_or((false, -1));
+    let old_allowed: HashSet<String> = if was_on {
+        db::query(tx, "SELECT allowed FROM lockdown_allow WHERE address = $1", &[&me])
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let rev = match ch.rev {
         Some(r) if r < stored_rev => {
             return Err(ApiError::Body(
@@ -158,9 +169,20 @@ pub async fn apply(tx: &impl GenericClient, me: &str, fp: &str, ch: &Change) -> 
         .await?;
         db::execute(tx, "DELETE FROM lockdown_allow WHERE address = $1", &[&me]).await?;
     }
+    // Peers that just regained access (lockdown lifted, or newly added to allow)
+    // receive refreshed thread rows for threads carrying `me`'s `active_at`,
+    // since activity-only news was suppressed while locked down.
+    let wake_peers = if was_on && !ch.on {
+        crate::threads::refresh_active_for_peers(tx, me, fp, None, &old_allowed).await?
+    } else if was_on && ch.on && ch.allow.is_some() {
+        let newly_allowed: Vec<String> = bound.iter().filter(|a| !old_allowed.contains(*a)).cloned().collect();
+        crate::threads::refresh_active_for_peers(tx, me, fp, Some(&newly_allowed), &old_allowed).await?
+    } else {
+        Vec::new()
+    };
     // everyone's view of this address may move: its roster row goes out again
     db::execute(tx, "UPDATE identities SET roster_seq = nextval('roster_seq') WHERE slug = $1", &[&me]).await?;
-    Ok(())
+    Ok(wake_peers)
 }
 
 /// The full answer for `me`: every entry, with whether its address is
@@ -200,10 +222,15 @@ pub async fn answer(c: &impl GenericClient, me: &str) -> ApiResult<Value> {
 }
 
 /// After a committed change of `me`'s lockdown: the mirror, and every
-/// parked sync (the row and, folded into the print, the `locked` view moved).
-pub async fn after(hub: &Hub, c: &impl GenericClient, me: &str) -> ApiResult<()> {
+/// parked sync (the row and, folded into the print, the `locked` view moved),
+/// plus targeted wakes for peers whose suppressed thread `active_at` was just
+/// refreshed (wakes parked polls as well as syncs).
+pub async fn after(hub: &Hub, c: &impl GenericClient, me: &str, wake_peers: &[String]) -> ApiResult<()> {
     hub.lockdown.reload(c, me).await?;
     hub.presence.roster_changed();
+    if !wake_peers.is_empty() {
+        hub.presence.wake(wake_peers.iter().map(String::as_str));
+    }
     Ok(())
 }
 
@@ -224,9 +251,9 @@ pub async fn set(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
     let fp: String = row.get(0);
-    apply(&tx, &me, &fp, &ch).await?;
+    let wake_peers = apply(&tx, &me, &fp, &ch).await?;
     tx.commit().await?;
-    after(hub, &c, &me).await?;
+    after(hub, &c, &me, &wake_peers).await?;
     ok(answer(&c, &me).await?)
 }
 

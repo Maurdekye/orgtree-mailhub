@@ -388,8 +388,9 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                 &[&slug, &fp, &org_name, &username, &blurb, &now, &initial_kind, &n_at, &a_at, &k_at],
             )
             .await?;
+            let mut reg_lock_wake: Vec<String> = Vec::new();
             if let (1, Some(ch)) = (inserted, &lock_change) {
-                super::lockdown::apply(&tx, &slug, &fp, ch).await?;
+                reg_lock_wake = super::lockdown::apply(&tx, &slug, &fp, ch).await?;
                 lock_applied = true;
             }
             // v2.7.0: threads belong to their owners. A previous owner's go
@@ -398,6 +399,9 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             let removed = if inserted == 1 { crate::threads::owner_changed(&tx, &slug, &fp).await? } else { Default::default() };
             tx.commit().await?;
             removed.done(hub);
+            if !reg_lock_wake.is_empty() {
+                hub.presence.wake(reg_lock_wake.iter().map(String::as_str));
+            }
             if inserted == 1 {
                 changed = true;
                 break;
@@ -480,10 +484,11 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // v2.6.0: a lockdown too (a previous owner's goes; this owner's counts
     // again), applied now when it came with this registration and was not
     // applied with the insert
+    let mut lock_wake: Vec<String> = Vec::new();
     if let (false, Some(ch)) = (lock_applied, &lock_change) {
         let tx = c.transaction().await?;
         if db::query_opt(&tx, "SELECT 1 FROM identities WHERE slug = $1 AND fingerprint = $2 FOR UPDATE", &[&slug, &fp]).await?.is_some() {
-            super::lockdown::apply(&tx, &slug, &fp, ch).await?;
+            lock_wake = super::lockdown::apply(&tx, &slug, &fp, ch).await?;
         }
         tx.commit().await?;
     }
@@ -493,6 +498,9 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if stale > 0 || before != now_lock {
         db::execute(&c, "UPDATE identities SET roster_seq = nextval('roster_seq') WHERE slug = $1", &[&slug]).await?;
         hub.presence.roster_changed();
+    }
+    if !lock_wake.is_empty() {
+        hub.presence.wake(lock_wake.iter().map(String::as_str));
     }
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     let mut roster = roster(hub, &c).await?;

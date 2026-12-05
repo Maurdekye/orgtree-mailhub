@@ -453,10 +453,92 @@ impl News {
     }
 }
 
+/// Authoritative in-tx view of `actor`'s lockdown: `None` when lockdown is off
+/// (every peer is allowed to see activity-only thread news), or `Some(allowed)`
+/// when lockdown is on for `(actor, actor_fp)`.
+async fn lockdown_allowed(
+    tx: &impl GenericClient,
+    actor: &str,
+    actor_fp: &str,
+) -> Result<Option<std::collections::HashSet<String>>, tokio_postgres::Error> {
+    let on: bool = db::query_opt(
+        tx,
+        "SELECT on_ FROM lockdowns WHERE address = $1 AND owner_fp = $2",
+        &[&actor, &actor_fp],
+    )
+    .await?
+    .is_some_and(|r| r.get(0));
+    if !on {
+        return Ok(None);
+    }
+    let rows = db::query(tx, "SELECT allowed FROM lockdown_allow WHERE address = $1", &[&actor]).await?;
+    Ok(Some(rows.iter().map(|r| r.get(0)).collect()))
+}
+
+/// Re-log threads of `(actor, actor_fp)` that already have a non-null
+/// `active_at` for peers that just regained access (lockdown lifted when
+/// `only_peers` is `None`, or newly added allow entries when `Some`). Returns
+/// sorted, deduplicated peers whose `thread_log` received entries.
+pub async fn refresh_active_for_peers(
+    tx: &impl GenericClient,
+    actor: &str,
+    actor_fp: &str,
+    only_peers: Option<&[String]>,
+    exclude_peers: &std::collections::HashSet<String>,
+) -> Result<Vec<String>, tokio_postgres::Error> {
+    let rows = match only_peers {
+        None => {
+            db::query(
+                tx,
+                "SELECT n, CASE WHEN lo = $1 THEN hi ELSE lo END AS peer
+                   FROM threads
+                  WHERE ((lo = $1 AND lo_fp = $2 AND lo_active_at IS NOT NULL)
+                      OR (hi = $1 AND hi_fp = $2 AND hi_active_at IS NOT NULL))
+                    AND lo <> hi
+                  ORDER BY n",
+                &[&actor, &actor_fp],
+            )
+            .await?
+        }
+        Some(list) if list.is_empty() => return Ok(Vec::new()),
+        Some(list) => {
+            db::query(
+                tx,
+                "SELECT n, CASE WHEN lo = $1 THEN hi ELSE lo END AS peer
+                   FROM threads
+                  WHERE ((lo = $1 AND lo_fp = $2 AND lo_active_at IS NOT NULL AND hi = ANY($3))
+                      OR (hi = $1 AND hi_fp = $2 AND hi_active_at IS NOT NULL AND lo = ANY($3)))
+                    AND lo <> hi
+                  ORDER BY n",
+                &[&actor, &actor_fp, &list],
+            )
+            .await?
+        }
+    };
+    let mut to_log: Vec<(String, i64)> = Vec::new();
+    let mut peers: Vec<String> = Vec::new();
+    for r in &rows {
+        let n: i64 = r.get(0);
+        let peer: String = r.get(1);
+        if exclude_peers.contains(&peer) {
+            continue;
+        }
+        peers.push(peer.clone());
+        to_log.push((peer, n));
+    }
+    if !to_log.is_empty() {
+        log_changes(tx, to_log).await?;
+    }
+    peers.sort_unstable();
+    peers.dedup();
+    Ok(peers)
+}
+
 /// Advance `actor`'s monotonic `active_at` on open thread `(actor, with, name)`
 /// inside an existing transaction (e.g. `POST /api/threads/send`). Skipped when
-/// `actor` is Invisible. Returns `Some(peer)` if updated so the caller can log
-/// thread news for the peer.
+/// `actor` is Invisible. Returns `Some(peer)` if updated AND `peer` is allowed
+/// by `actor`'s lockdown so the caller can log thread news for the peer without
+/// leaking activity-only updates to locked-out viewers.
 pub async fn touch_active_in_tx(
     tx: &impl GenericClient,
     actor: &str,
@@ -476,22 +558,32 @@ pub async fn touch_active_in_tx(
         &[&t.n, &at],
     )
     .await?;
-    Ok((moved > 0).then(|| t.peer(actor).to_string()))
+    if moved == 0 {
+        return Ok(None);
+    }
+    let peer = t.peer(actor);
+    let allowed = lockdown_allowed(tx, actor, t.fp_of(actor)).await?;
+    if allowed.as_ref().is_some_and(|a| !a.contains(peer)) {
+        return Ok(None);
+    }
+    Ok(Some(peer.to_string()))
 }
 
 /// Advance `actor`'s monotonic `active_at` on one or more threads in a single
 /// lock-ordered transaction (`ORDER BY t.n FOR UPDATE`, then `log_changes`).
 /// Skipped when `actor` is Invisible unless `allow_invisible` is true (used
-/// once when an active address turns Invisible). Returns `true` if at least
-/// one thread's `active_at` moved forward.
+/// once when an active address turns Invisible). Suppresses `thread_log`
+/// entries for peers outside `actor`'s lockdown allow list while still updating
+/// the stored timestamp. Returns sorted, deduplicated peers whose `thread_log`
+/// received entries so callers can wake only those peers.
 pub async fn touch_active_many(
     c: &mut deadpool_postgres::Object,
     actor: &str,
     items: &[(String, String, chrono::DateTime<chrono::Utc>)],
     allow_invisible: bool,
-) -> Result<bool, tokio_postgres::Error> {
+) -> Result<Vec<String>, tokio_postgres::Error> {
     if items.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let mut best: std::collections::HashMap<(&str, &str), chrono::DateTime<chrono::Utc>> = std::collections::HashMap::new();
     for (w, t, at) in items {
@@ -505,12 +597,13 @@ pub async fn touch_active_many(
     }
     let tx = c.transaction().await?;
     let Some(id_row) = db::query_opt(&tx, "SELECT fingerprint, status FROM identities WHERE slug = $1", &[&actor]).await? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let (fp, status): (String, String) = (id_row.get(0), id_row.get(1));
     if !allow_invisible && status == "invisible" {
-        return Ok(false);
+        return Ok(Vec::new());
     }
+    let allowed = lockdown_allowed(&tx, actor, &fp).await?;
     let mut los: Vec<&str> = Vec::with_capacity(best.len());
     let mut his: Vec<&str> = Vec::with_capacity(best.len());
     let mut names: Vec<&str> = Vec::with_capacity(best.len());
@@ -534,7 +627,7 @@ pub async fn touch_active_many(
     )
     .await?;
     let mut to_log: Vec<(String, i64)> = Vec::new();
-    let mut any_moved = false;
+    let mut logged_peers: Vec<String> = Vec::new();
     for r in &locked {
         let n: i64 = r.get(0);
         let lo: String = r.get(1);
@@ -548,9 +641,9 @@ pub async fn touch_active_many(
         }
         let col = if is_lo { "lo_active_at" } else { "hi_active_at" };
         db::execute(&tx, &format!("UPDATE threads SET {col} = $2 WHERE n = $1"), &[&n, &at]).await?;
-        any_moved = true;
         let peer = if is_lo { hi } else { lo };
-        if peer != actor {
+        if peer != actor && allowed.as_ref().is_none_or(|a| a.contains(&peer)) {
+            logged_peers.push(peer.clone());
             to_log.push((peer, n));
         }
     }
@@ -558,7 +651,9 @@ pub async fn touch_active_many(
         log_changes(&tx, to_log).await?;
     }
     tx.commit().await?;
-    Ok(any_moved)
+    logged_peers.sort_unstable();
+    logged_peers.dedup();
+    Ok(logged_peers)
 }
 
 /// Resolve reported `(with, thread)` pairs into live hub thread entries bound
@@ -658,15 +753,17 @@ pub async fn filter_live_for_viewer(
 /// Advance `actor`'s monotonic `active_at` on exact threads identified by
 /// [`crate::presence::LiveThread`] (`t.n` + both owner fingerprints). Delayed
 /// reports for a removed or replaced thread cannot touch a newer thread of the
-/// same name.
+/// same name. Suppresses `thread_log` for peers outside `actor`'s lockdown
+/// allow list and returns the sorted, deduplicated peers whose `thread_log`
+/// received entries.
 pub async fn touch_active_by_id(
     c: &mut deadpool_postgres::Object,
     actor: &str,
     items: &[(crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)],
     allow_invisible: bool,
-) -> Result<bool, tokio_postgres::Error> {
+) -> Result<Vec<String>, tokio_postgres::Error> {
     if items.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let mut best: std::collections::HashMap<i64, (&crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)> = std::collections::HashMap::new();
     for (lt, at) in items {
@@ -680,12 +777,13 @@ pub async fn touch_active_by_id(
     }
     let tx = c.transaction().await?;
     let Some(id_row) = db::query_opt(&tx, "SELECT fingerprint, status FROM identities WHERE slug = $1", &[&actor]).await? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let (fp, status): (String, String) = (id_row.get(0), id_row.get(1));
     if !allow_invisible && status == "invisible" {
-        return Ok(false);
+        return Ok(Vec::new());
     }
+    let allowed = lockdown_allowed(&tx, actor, &fp).await?;
     let mut ns: Vec<i64> = Vec::with_capacity(best.len());
     let mut peer_fps: Vec<&str> = Vec::with_capacity(best.len());
     let mut ats: Vec<chrono::DateTime<chrono::Utc>> = Vec::with_capacity(best.len());
@@ -698,7 +796,7 @@ pub async fn touch_active_by_id(
         ats.push(*at);
     }
     if ns.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let locked = db::query(
         &tx,
@@ -713,7 +811,7 @@ pub async fn touch_active_by_id(
     )
     .await?;
     let mut to_log: Vec<(String, i64)> = Vec::new();
-    let mut any_moved = false;
+    let mut logged_peers: Vec<String> = Vec::new();
     for r in &locked {
         let n: i64 = r.get(0);
         let lo: String = r.get(1);
@@ -727,9 +825,9 @@ pub async fn touch_active_by_id(
         }
         let col = if is_lo { "lo_active_at" } else { "hi_active_at" };
         db::execute(&tx, &format!("UPDATE threads SET {col} = $2 WHERE n = $1"), &[&n, &at]).await?;
-        any_moved = true;
         let peer = if is_lo { hi } else { lo };
-        if peer != actor {
+        if peer != actor && allowed.as_ref().is_none_or(|a| a.contains(&peer)) {
+            logged_peers.push(peer.clone());
             to_log.push((peer, n));
         }
     }
@@ -737,7 +835,9 @@ pub async fn touch_active_by_id(
         log_changes(&tx, to_log).await?;
     }
     tx.commit().await?;
-    Ok(any_moved)
+    logged_peers.sort_unstable();
+    logged_peers.dedup();
+    Ok(logged_peers)
 }
 
 /// Every thread of `slug` that was created, closed, reopened, removed, or had
