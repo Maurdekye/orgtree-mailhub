@@ -580,3 +580,52 @@ async fn lockdown_suppresses_activity_only_thread_news_and_refreshes_on_allow() 
     assert_eq!(changes_u2.len(), 1, "lifting lockdown must refresh outsider2 thread active_at: {out2_s1}");
     assert_eq!(changes_u2[0]["active_at"], json!(t_mark2), "{out2_s1}");
 }
+
+#[tokio::test]
+async fn thread_send_locks_mailbox_heads_in_sorted_slug_order() {
+    let (_pg, hub, _url) = test_hub("hubstalockord").await;
+    let alice = register(&hub, "alice", "person").await;
+    let zoe = register(&hub, "zoe", "agent/org").await;
+    assert!(alice.0 < zoe.0, "expected alice < zoe: {} vs {}", alice.0, zoe.0);
+    create(&hub, &alice, &zoe.0, "work").await;
+
+    // Ensure both mailbox_heads rows exist
+    assert_eq!(
+        post(&hub, &alice, "/api/send", json!({ "to": &zoe.0, "body": "seed" })).await.code(),
+        200
+    );
+
+    // Hold mailbox_heads(alice) in a separate transaction (as an opposite-direction
+    // DM zoe -> alice does before acquiring zoe)
+    let mut blocker = hub.db.get().await.unwrap();
+    let tx = blocker.transaction().await.unwrap();
+    tx.query_one("SELECT 1 FROM mailbox_heads WHERE slug = $1 FOR UPDATE", &[&alice.0]).await.unwrap();
+
+    // Start alice -> zoe thread send (recipient sorts AFTER sender!)
+    let hub_c = hub.clone();
+    let alice_c = alice.clone();
+    let zoe_slug = zoe.0.clone();
+    let send_task = tokio::spawn(async move {
+        post(&hub_c, &alice_c, "/api/threads/send", json!({ "to": zoe_slug, "thread_id": "work", "body": "in-thread" })).await
+    });
+
+    // Give send_task enough time to reach mailbox_heads locking
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // If send_task respected sorted slug order (alice then zoe), it is blocked
+    // waiting for alice and MUST NOT yet hold zoe. Locking zoe NOWAIT succeeds.
+    let lock_zoe = tx
+        .query_one("SELECT 1 FROM mailbox_heads WHERE slug = $1 FOR UPDATE NOWAIT", &[&zoe.0])
+        .await;
+    assert!(
+        lock_zoe.is_ok(),
+        "thread send locked recipient mailbox_heads ({}) before sender ({}) — AB-BA deadlock risk: {:?}",
+        zoe.0,
+        alice.0,
+        lock_zoe.err()
+    );
+    tx.commit().await.unwrap();
+
+    let resp = send_task.await.unwrap();
+    assert_eq!(resp.code(), 200, "{}", resp.text());
+}
