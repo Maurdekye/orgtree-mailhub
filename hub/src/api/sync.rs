@@ -39,6 +39,26 @@ pub const DEVICE_NAME_MAX: usize = 64;
 /// longest ago.
 pub const DEVICES_MAX: i64 = 100;
 
+/// Acquire the `mailbox_heads` row locks for the union of `slugs` in sorted
+/// slug order before writing to both `thread_log` and `mailbox_log` in the same
+/// transaction, preventing AB-BA deadlocks when the two logs touch different
+/// subsets of addresses.
+#[tracing::instrument(level = "debug", skip(tx), err(level = "debug", Debug))]
+pub async fn lock_heads(tx: &impl GenericClient, mut slugs: Vec<String>) -> Result<(), tokio_postgres::Error> {
+    slugs.sort();
+    slugs.dedup();
+    for slug in &slugs {
+        db::execute(
+            tx,
+            "INSERT INTO mailbox_heads (slug, seq, thread_seq) VALUES ($1, 0, 0)
+             ON CONFLICT (slug) DO UPDATE SET seq = mailbox_heads.seq",
+            &[slug],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Append these messages to these addresses' change logs, moving an entry
 /// that is already there to the end. Call it LAST in a transaction: it
 /// holds the addresses' head rows, taken in slug order, until commit.

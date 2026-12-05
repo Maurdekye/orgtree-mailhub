@@ -1114,10 +1114,13 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
                 }
             }
         }
+        let mut heads = vec![frm.clone(), to.clone()];
+        heads.extend(thread_log_entries.iter().map(|(s, _)| s.clone()));
+        sync::lock_heads(&tx, heads).await?;
         if !thread_log_entries.is_empty() {
             crate::threads::log_changes(&tx, thread_log_entries).await?;
         }
-        // G1: both sides' devices see it (last: this holds the logs' heads)
+        // G1: both sides' devices see it (last: heads are already locked in sorted order)
         sync::log_changes(&tx, vec![(frm.clone(), row.get(0)), (to.clone(), row.get(0))]).await?;
         received
     } else {

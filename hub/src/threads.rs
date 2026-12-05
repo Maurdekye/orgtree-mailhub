@@ -235,8 +235,9 @@ pub async fn find(c: &impl GenericClient, me: &str, with: &str, name: &str, lock
 
 /// Append these threads to these addresses' logs of thread changes, moving
 /// an entry that is already there to the end. Call it LAST in a transaction
-/// (before `sync::log_changes` when both are written): it holds the
-/// addresses' head rows, taken in address order, until commit.
+/// (after `sync::lock_heads` on the union of slugs when both `thread_log` and
+/// `mailbox_log` are written): it holds the addresses' head rows, taken in
+/// address order, until commit.
 #[tracing::instrument(level = "debug", skip(tx), err(level = "debug", Debug))]
 pub async fn log_changes(tx: &impl GenericClient, mut entries: Vec<(String, i64)>) -> Result<(), tokio_postgres::Error> {
     entries.sort();
