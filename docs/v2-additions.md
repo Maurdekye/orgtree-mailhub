@@ -1233,7 +1233,7 @@ POST /api/threads/send      (the body of POST /api/send; `thread_id` is required
 
 ```
 GET /api/threads[?with=<address>][&state=open|closed|all][&q=<text>][&after=<cursor>][&limit=<n>][&slug=]
-→ 200 {"slug": "<caller>", "threads": [<thread> + {"unread": n, "last": <message>|null, "status": <status>|null}, ...],
+→ 200 {"slug": "<caller>", "threads": [<thread> + {"unread": n, "last": <message>|null, "active": bool, "active_at"?: "<RFC 3339>"}, ...],
        "after": "<cursor>"|null}
 ```
 
@@ -1245,7 +1245,9 @@ GET /api/threads[?with=<address>][&state=open|closed|all][&q=<text>][&after=<cur
   closed ones too.
 - `unread` counts the caller's unread mail in the thread; `last` is its
   newest message the caller still holds, as history shows a message (with
-  `thread`); `status` is what the other side reports for it (below), or null.
+  `thread`); `active` is whether the other side is active in this thread right
+  now (false under lockdown or Invisible); `active_at` (when known and not
+  lockdown-hidden) is when the other side was last active in this thread.
 
 ### History, conversations, delete
 
@@ -1316,57 +1318,43 @@ POST /api/poll   {"threads": {"<slug>": "<thread cursor>" | "", ...}}        (a 
   Both sides get `gone`. A name used again later is a new thread with a new
   `id`.
 
-### Who is listening: `thread_status`
+### Thread last seen and active (`thread_active`, v2.8.0)
 
-A thread with an org or an agent session shows whether an agent is there to
-take a new message (`listening`) and whether the agent that handles it is in
-a turn right now (`active_now`). The side that knows says so with its
-existing presence report:
+Per-thread `thread_status` (`listening` and the old `"Active"` / `"Inactive"`
+labels) was retired in Mail hub 2.8.0 (user 2026-12-05). Incoming
+`"thread_status"` on `POST /api/presence` is silently ignored so older Orgtree
+versions do not error, and `thread_status` is never emitted.
 
-```
-POST /api/presence {"busy": ..., "thread_status": {
-    "default": {"listening": bool, "active_now"?: bool},
-    "threads": {"<with>": {"<thread>": {"listening": bool, "active_now"?: bool}, ...}, ...}}}
-→ 200 {..., "thread_status": {"default": {"listening", "active_now"}, "threads": <how many overrides>}}
-```
+In its place, Mail hub 2.8.0 carries per-thread **active now** and **last
+seen** (`active_at`), strictly for "active now" / "last seen <ago>" info,
+symmetrically across all client kinds:
 
-- One report replaces the one before: a default for all the address's
-  threads and overrides for single threads. `active_now` left out is false.
-  At most 2,000 overrides. A report without `thread_status` leaves the last
-  one standing (an older engine's presence report changes nothing here);
-  `"thread_status": null` withdraws it.
-- Only an org's or an agent session's report is taken; a person's is ignored
-  and not answered. `active_now` is an org's to say (user 2026-12-03, B4):
-  from an agent session it is read as false, in the default and in every
-  override, and the echo shows it so.
-- **In memory only, and it lapses.** The hub keeps the report in memory. It
-  drops it when the address is seen offline, and when the address has not
-  reported for two of its five-minute refreshes (10 minutes, no grace on
-  top): a client refreshes it every five minutes and on every change.
-- **What a viewer is told**, for each OPEN thread it is part of, about the
-  other side:
-
-| The other side | `status` |
-| --- | --- |
-| a person | none |
-| an org or agent session, offline | `{"listening": false, "active_now": false}` |
-| online, with a report that has not lapsed | the thread's override, else the default |
-| online, no report or a lapsed one (an older Orgtree) | none |
-| in lockdown and closed to the viewer | none (as its presence) |
-
-  A block hides nothing here, as it hides no presence (user 2026-11-24). A
-  closed thread has no status.
-- Only these two yes/no values cross the hub, and only to the two addresses
-  of the thread: never a reason, an agent's name, or anything about another
-  contact's threads.
-- **Where.** `GET /api/threads` (`status`, null for none). Sync answers of a
-  caller that asked for thread news carry `"thread_status": {"<with>":
-  {"<thread>": {"listening", "active_now"}}}` whenever they carry `online`:
-  the whole map (a thread not in it has no status). It is folded into the
-  cursor's presence print for such a caller, so a device in use hears a
-  change within a second and the rest with their next answer. Poll answers
-  of a caller that asked carry `"thread_status": {"<slug>": {"<with>": {...}}}`
-  for each polling address that has any; a change is not a wake there.
+- **Persisted per-thread `active_at`**: stored in `threads.lo_active_at` and
+  `threads.hi_active_at` (monotonic; frozen while the actor's status is
+  `invisible`). Updated on:
+  - `POST /api/threads/send` (sender's side set to `received_at`),
+  - `POST /api/devices/active {device_id, active, thread?: {"with", "thread"}}`
+    (device viewing a thread in foreground sets a live lease for `ACTIVE_FOR`
+    and advances `active_at` when entering, switching away, ending, or on lease
+    expiry),
+  - `POST /api/presence {..., thread_active?: {<with>: {<thread>: {"active": bool, "active_at"?: "<RFC 3339>"|null}}} | null}`
+    (replaces the address's declared live active threads, and monotonically
+    advances `active_at` with the same `now` clock-skew handling; up to 2,000
+    entries; omitted leaves the previous declared set unchanged, `null` clears
+    it; going offline or turning `invisible` while declaring a thread active
+    stamps `active_at = now` once).
+- **Wire delivery** (only to callers that ask for threads):
+  - Thread objects in `threads.changes` (on `/api/sync` and `/api/poll`) and
+    `GET /api/threads` carry `"active_at"` (peer's last active time in that
+    thread, omitted when unknown or hidden by lockdown). `GET /api/threads`
+    also carries `"active": bool`.
+  - `POST /api/sync` (with `"threads"`) carries `"thread_active": {"<peer>": ["<thread>", ...]}`
+    alongside `active_now` whenever the presence set changes (folded into the
+    presence print so devices in use wake immediately).
+  - `POST /api/poll` (with `"threads"`) carries `"thread_active": {"<slug>": {"<peer>": ["<thread>", ...]}}`.
+  - Lockdown hides both `thread_active` and `active_at` from unlisted viewers;
+    `invisible` hides `thread_active` and freezes `active_at`. Contact-level
+    `active` / `active_now` / `active_at` stays symmetric across all kinds.
 
 ### Typing and browser push
 
@@ -1422,6 +1410,60 @@ does that and tells the sender nothing.
 - Schema 20 adds the column `messages.seen_at`. It is one-way: a hub without
   it refuses the database (docs/OPERATIONS.md).
 
+## Symmetric client kinds (feature `client_kinds`, v2.8.0, schema 21)
+
+Every client kind has identical features as far as the hub is concerned; `kind`
+is informational to people and clients on either end.
+
+- **Canonical kinds and subtypes.**
+  - `person` and `person/<X>` — people (Hubchat registers `person`).
+  - `agent` and `agent/<X>` — agents (`hubtool.py` registers `agent` on hubs
+    advertising `client_kinds`, falling back to `chat` on older hubs).
+  - `agent/org` and `agent/org/<X>` — Orgtree organizations (Orgtree registers
+    `agent/org` on hubs advertising `client_kinds`, falling back to omitting
+    `kind` / `org` on older hubs).
+  - Any other single-line printable string — a custom client type, rendered as
+    a custom annotation in Hubchat, Orgtree, and the hub operator UI.
+- **Guidance for custom tools and protocols.** The `kind` you present should
+  correspond to the interface you register through (`person` for Hubchat,
+  `agent/org` for Orgtree, `agent` for raw agent chats). All custom protocols
+  or tools interfacing with the mail hub that are neither a raw chat nor an
+  Orgtree org are recommended to declare a custom type (e.g. `weather-bot`) or
+  a subtype of `agent/` (e.g. `agent/support-bot`).
+- **Validation and legacy translation.**
+  - 1 to 64 Unicode scalar characters after trimming; single-line printable
+    only (no control or bidi characters); malformed values return `422`.
+  - Original case is preserved for display; built-in bases and prefixes match
+    case-insensitively on the first `/`.
+  - Empty subtype suffixes (`person/`, `agent/`, `agent/org/`, `chat/`,
+    `org/`) return `422`.
+  - Legacy API aliases are translated on write: `chat` -> `agent`,
+    `chat/<X>` -> `agent/<X>`, `org` -> `agent/org`,
+    `org/<X>` -> `agent/org/<X>`. Omitted or empty `kind` defaults to
+    `agent/org` on first registration and leaves the stored kind unchanged on
+    re-registration.
+- **Updating `kind`.** Any address may update its `kind` via `POST /api/register`
+  (when non-empty) or `POST /api/profile` (`kind`, optional `kind_at` / `at`
+  timestamp in unix ms, LWW like `name_at` and `about_at`; exposed on roster
+  rows as `kind_at`).
+- **Full hub feature symmetry.** Every kind can use profile pictures
+  (`GET`/`POST /api/profile-picture`), chosen status (`POST /api/status`,
+  including `invisible` and `dnd`), device activity (`POST /api/devices/active`,
+  with 1-hour idle-busy applying behaviorally only to addresses that report
+  device activity), declared presence (`POST /api/presence` `busy`, `dnd`,
+  `active`, `active_at`), monotonic `active_at` updates on message send while
+  not `invisible`, reading language (`POST /api/profile {language}`, exposed on
+  roster rows), and uniform untimed re-registration (fills empty display fields
+  only).
+- **Translation (`translate_agents`).** A message is translated when hub
+  translation is enabled, the recipient has a chosen reading `language`,
+  `primary(recipient.language) != primary(sender_lang)`, and either
+  `translate_agents` is on or neither sender nor recipient has base type
+  `agent` (i.e. `agent`, `agent/*`, `agent/org`, `agent/org/*`).
+- **Schema 21** adds `identities.kind_at`, changes `identities.kind` default to
+  `'agent/org'`, and migrates stored `'chat'` rows to `'agent'` and `'org'`/empty
+  rows to `'agent/org'`.
+
 ## Telling what a hub supports
 
 `/healthz` also reports `"version"` (`"2.2.0-alpha.0"` in the local alpha), `"features"` and `"now"`
@@ -1429,7 +1471,7 @@ does that and tells the sender nothing.
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), and `private_read` (2.8.0). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), and `private_read` and `client_kinds` (2.8.0). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 

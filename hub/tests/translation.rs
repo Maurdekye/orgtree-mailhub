@@ -214,11 +214,14 @@ async fn a_person_reads_in_a_language() {
     let row = later["roster"].as_array().unwrap().iter().find(|r| r["slug"] == ann.0).cloned();
     assert_eq!(row.map(|r| r["language"].clone()), Some(json!("fr")), "{later}");
     rig.reads(&ann, "he").await;
-    // an org's entry and a person without one carry none
+    // an org without a language and a person without one carry none
     let row = rig.sync(&ann).await["roster"].as_array().unwrap().iter().find(|r| r["slug"] == org.0 || r["slug"] == bob.0).cloned().unwrap();
     assert!(row.get("language").is_none(), "{row}");
-    // only a person reads in a language; a tag must look like one
-    assert_eq!(rig.post(&org, "/api/profile", json!({ "language": "en" })).await.code(), 403);
+    // v2.8.0 (client_kinds): any kind can set a reading language; a tag must look like one
+    rig.reads(&org, "en").await;
+    let row = rig.sync(&ann).await["roster"].as_array().unwrap().iter().find(|r| r["slug"] == org.0).cloned().unwrap();
+    assert_eq!(row["language"], json!("en"), "{row}");
+    rig.reads(&org, "").await;
     for bad in ["english", "e", "he_IL", "he-", "x".repeat(40).as_str()] {
         let r = rig.post(&ann, "/api/profile", json!({ "language": bad })).await;
         assert_eq!(r.code(), 422, "{bad}: {}", r.text());
@@ -543,4 +546,49 @@ async fn nobody_else_can_tell_a_message_was_translated() {
     let langs: Vec<Value> = listing["entries"].as_array().cloned().unwrap_or_default()
         .iter().map(|e| e.get("language").cloned().unwrap_or(Value::Null)).collect();
     assert_eq!(langs.iter().filter(|l| **l == json!("he")).count(), 1, "the profile's language, once: {listing}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_kinds_translation_matrix() {
+    let rig = Rig::start("hubtrkinds").await;
+    let person = rig.register("per", "person/vip").await;
+    let agent = rig.register("agt", "agent/worker").await;
+    let org = rig.register("org", "agent/org/support").await;
+    let custom = rig.register("cus", "Bridge/Slack").await;
+
+    rig.reads(&person, "en").await;
+    rig.reads(&agent, "he").await;
+    rig.reads(&org, "fr").await;
+    rig.reads(&custom, "es").await;
+
+    // translate_agents = false:
+    // - non-agent -> non-agent (person <-> custom): translated
+    // - anything involving base "agent" (agent/* or agent/org/*) as sender or recipient: NOT translated
+    rig.settings(json!({ "enabled": true, "default_language": "de", "monthly_limit_usd": 5, "translate_agents": false }));
+    let p_to_c = rig.send(&person, &custom, "hello bridge").await;
+    let c_to_p = rig.send(&custom, &person, "hola person").await;
+    let p_to_a = rig.send(&person, &agent, "hello agent").await;
+    let p_to_o = rig.send(&person, &org, "hello org").await;
+    let a_to_c = rig.send(&agent, &custom, "shalom bridge").await;
+    let o_to_p = rig.send(&org, &person, "bonjour person").await;
+    assert_eq!(rig.work().await, 2, "only non-agent pairs translate when translate_agents is off");
+    assert_eq!(rig.seen(&custom, &p_to_c).await["translation"]["status"], json!("translated"));
+    assert_eq!(rig.seen(&person, &c_to_p).await["translation"]["status"], json!("translated"));
+    assert!(rig.seen(&agent, &p_to_a).await.get("translation").is_none());
+    assert!(rig.seen(&org, &p_to_o).await.get("translation").is_none());
+    assert!(rig.seen(&custom, &a_to_c).await.get("translation").is_none());
+    assert!(rig.seen(&person, &o_to_p).await.get("translation").is_none());
+
+    // translate_agents = true:
+    // - any pair where recipient has a chosen language != sender's language translates,
+    //   using sender's own chosen language when set (not hub default)
+    rig.settings(json!({ "enabled": true, "default_language": "de", "monthly_limit_usd": 5, "translate_agents": true }));
+    let p_to_a2 = rig.send(&person, &agent, "hello agent 2").await;
+    let p_to_o2 = rig.send(&person, &org, "hello org 2").await;
+    let a_to_o2 = rig.send(&agent, &org, "shalom org 2").await;
+    assert_eq!(rig.work().await, 3);
+    assert_eq!(rig.seen(&agent, &p_to_a2).await["translation"]["source_lang"], json!("en"));
+    assert_eq!(rig.seen(&org, &p_to_o2).await["translation"]["source_lang"], json!("en"));
+    assert_eq!(rig.seen(&org, &a_to_o2).await["translation"]["source_lang"], json!("he"));
+    assert_eq!(rig.seen(&org, &a_to_o2).await["translation"]["lang"], json!("fr"));
 }

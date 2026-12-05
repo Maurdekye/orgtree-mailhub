@@ -599,15 +599,15 @@ def register(name: str | None = None) -> dict[str, Any]:
     # address is identical on all of them (the fingerprint derives from the
     # uid, not the hub). Per-hub failures are reported, not fatal: one dark
     # hub must not block the others.
-    payload = {"slug": d["slug"], "org_name": d["name"],
-               "username": getpass.getuser(), "kind": "chat",
-               "blurb": _BLURB}
+    payload_base = {"slug": d["slug"], "org_name": d["name"],
+                    "username": getpass.getuser(), "blurb": _BLURB}
     hubs = _hubs(d)
     per_hub: dict[str, Any] = {}
     first_out: dict[str, Any] = {}
     for h in hubs:
         try:
-            out = _call("/api/register", dict(payload), hub=h)
+            payload = dict(payload_base, kind=_register_kind(h))
+            out = _call("/api/register", payload, hub=h)
             per_hub[h] = {"hub": out.get("name")}
             if not first_out:
                 first_out = out
@@ -973,7 +973,8 @@ def listen(name: str | None = None) -> None:
                 if not registered:
                     _call("/api/register", {
                         "slug": d["slug"], "org_name": d["name"],
-                        "username": getpass.getuser(), "kind": "chat",
+                        "username": getpass.getuser(),
+                        "kind": _register_kind(h),
                         "blurb": _BLURB}, hub=h)
                     registered = True
                 many = len(_hubs(_load_ident(str(d["name"])))) > 1
@@ -1942,6 +1943,31 @@ _THREADS_MAX = 500          # threads read from one hub, and rows listed
 _NO_THREADS_FOR = 60.0      # seconds a hub's "no threads" is believed
 # hub: (it has threads, when it said so)
 _THREAD_HUBS: dict[str, tuple[bool, float]] = {}
+# hub: (it has client_kinds, when it said so)
+_CLIENT_KINDS_HUBS: dict[str, tuple[bool, float]] = {}
+
+
+def _has_client_kinds(hub: str) -> bool:
+    """Whether `hub` supports Mail hub 2.8.0 `client_kinds`: its /healthz lists
+    the feature `client_kinds`. Caches yes for the process and rechecks no
+    after `_NO_THREADS_FOR`, matching `_has_threads`."""
+    key = hub.rstrip("/")
+    known = _CLIENT_KINDS_HUBS.get(key)
+    if known and (known[0] or time.monotonic() - known[1] < _NO_THREADS_FOR):
+        return known[0]
+    listed: Any = _healthz(key).get("features")
+    has = isinstance(listed, list) and "client_kinds" in cast("list[Any]", listed)
+    _CLIENT_KINDS_HUBS[key] = (has, time.monotonic())
+    return has
+
+
+def _register_kind(hub: str) -> str:
+    """Kind hubtool presents to `hub`: `agent` on hubs listing `client_kinds`,
+    falling back to legacy `chat` on older hubs."""
+    try:
+        return "agent" if _has_client_kinds(hub) else "chat"
+    except Exception:                                            # noqa: BLE001
+        return "chat"
 
 
 def _has_threads(hub: str) -> bool:
@@ -1960,21 +1986,6 @@ def _has_threads(hub: str) -> bool:
     return has
 
 
-def _thread_status(told: Any) -> str:
-    """What the other side of an open thread reports, in the apps' words
-    (docs/v2-additions.md, "Who is listening"): active when an agent is
-    there to take a new message (`listening`), inactive when none is, and
-    "active now" when the agent that handles the thread is in a turn right
-    now (`active_now`). "" when the hub tells nothing: the other side is a
-    person, reports nothing, or the thread is closed."""
-    if not isinstance(told, dict):
-        return ""
-    said = cast("dict[str, Any]", told)
-    if said.get("listening"):
-        return "active now" if said.get("active_now") else "active"
-    return "inactive, active now" if said.get("active_now") else "inactive"
-
-
 def _thread_ref(t: dict[str, Any]) -> dict[str, Any]:
     """Which thread a hub's row is, and at which revision: what a later
     close or reopen can name (`ref`, `rev`), so it changes that thread in
@@ -1987,19 +1998,17 @@ def _thread_row(found: dict[tuple[str, str], dict[str, Any]],
                 t: dict[str, Any], hub: str) -> None:
     """One hub's thread into the merged list. The same name with the same
     address on several hubs is one row: open when it is open on any of
-    them, its unread mail counted on all, its status the first an open copy
-    gives (hubs in list order)."""
+    them, its unread mail counted on all."""
     who, name = str(t.get("with") or ""), str(t.get("thread") or "")
     if not who or not name:
         return
     is_open = t.get("state") == "open"
-    said = _thread_status(t.get("status")) if is_open else ""
     unread = int(t.get("unread") or 0)
     row = found.get((who, name))
     if row is None:
         found[(who, name)] = {"with": who, "thread": name,
                               "state": "open" if is_open else "closed",
-                              "unread": unread, "status": said, "hubs": [hub],
+                              "unread": unread, "hubs": [hub],
                               "refs": {hub: _thread_ref(t)}}
         return
     on = cast("list[str]", row["hubs"])
@@ -2010,7 +2019,6 @@ def _thread_row(found: dict[tuple[str, str], dict[str, Any]],
     row["unread"] += unread
     if is_open:
         row["state"] = "open"
-        row["status"] = row["status"] or said
 
 
 def thread_list(d: dict[str, Any], peer: str = "", q: str = "",
@@ -2074,8 +2082,6 @@ def thread_list(d: dict[str, Any], peer: str = "", q: str = "",
     for r in rows:
         row: dict[str, Any] = {"with": r["with"], "thread": r["thread"],
                                "state": r["state"], "unread": r["unread"]}
-        if r["status"]:
-            row["status"] = r["status"]
         refs = cast("dict[str, dict[str, Any]]", r["refs"])
         if many:             # where it is: its hub, or each hub that has it
             on = cast("list[str]", r["hubs"])
@@ -2654,11 +2660,8 @@ TOOLS: list[dict[str, Any]] = [
          "action=list (the default): your threads on every hub of yours "
          "that has them, optionally only those with `peer`, whose name "
          "contains `q`, or in one `state`. Each row says who it is with, "
-         "its name, whether it is open or closed, how much mail in it you "
-         "have not read and, for a thread with an org or an agent session "
-         "that reports it, `status`: active (an agent is there to take a "
-         "new message) or inactive (none is), with \"active now\" while its "
-         "agent is working. "
+         "its name, whether it is open or closed, and how much mail in it "
+         "you have not read. "
          "action=create makes a new open thread `thread` with `peer`; no "
          "mail is sent, and a name that is already there answers `exists` "
          "with its state instead. action=close closes it and action=reopen "
@@ -3029,7 +3032,7 @@ def cli(argv: list[str]) -> int:
                               f"; register first"}), flush=True)
             return 1
         for r in _merged_roster(d):
-            print(f"{r.get('slug')}  [{r.get('kind') or 'org'}]"
+            print(f"{r.get('slug')}  [{r.get('kind') or 'agent/org'}]"
                   + ("  online" if r.get("online") else
                      f"  last seen {r.get('last_seen')}")
                   + (f"  on {', '.join(cast('list[str]', r['hubs']))}"

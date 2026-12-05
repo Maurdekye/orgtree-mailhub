@@ -402,22 +402,27 @@ async fn a_person_is_busy_an_hour_after_their_last_device_in_use() {
     w.sees(&hub, &pat, "busy").await;
     println!("  ok  a device that stops renewing counts until its lease runs out, then busy an hour after");
 
-    // someone the hub has seen no device of counts from when it first saw them
+    // v2.8.0 (client_kinds): auto-busy after BUSY_AFTER is behavior-based — it
+    // applies to any kind that uses /api/devices/active, and never to an
+    // address that has never reported device activity.
     let quinn = register(&hub, "quinn", "person").await;
     let _quinn_poll = park_poll(&hub, &quinn);
     w.sees(&hub, &quinn, "online").await;
-    hub.presence.advance(BUSY_AFTER - Duration::from_secs(60));
+    hub.presence.advance(BUSY_AFTER * 2);
     w.sees(&hub, &quinn, "online").await;
-    hub.presence.advance(Duration::from_secs(120));
-    w.sees(&hub, &quinn, "busy").await;
-    println!("  ok  a person never seen in front counts from when the hub first saw them: busy an hour later");
+    println!("  ok  an address that never reported device activity stays online");
 
-    // a chat client (v1) has no devices in use and is never busy
+    // an agent (registered via legacy `chat`) that never uses devices stays
+    // online, and one that DOES use /api/devices/active auto-busies after an hour
     let cli = register(&hub, "cli", "chat").await;
     let _cli_poll = park_poll(&hub, &cli);
     hub.presence.advance(BUSY_AFTER * 2);
     w.sees(&hub, &cli, "online").await;
-    println!("  ok  a chat client is never busy");
+    in_use(&hub, &cli, "cli-desk", true).await;
+    in_use(&hub, &cli, "cli-desk", false).await;
+    hub.presence.advance(BUSY_AFTER + Duration::from_secs(60));
+    w.sees(&hub, &cli, "busy").await;
+    println!("  ok  an agent behaves identically: online without device activity, auto-busy an hour after a device stops");
 
     let _ = std::fs::remove_dir_all(&data);
     drop(pg);
@@ -574,16 +579,14 @@ async fn a_person_chooses_their_status() {
         let r = post(&hub, &pat, "/api/status", body.clone()).await;
         assert_eq!((r.code(), r.json()["detail"].clone()), (code, json!(detail)), "{body}");
     }
+    // v2.8.0 (client_kinds): every kind can choose a status via POST /api/status
     let acme = register(&hub, "acme", "org").await;
     let r = post(&hub, &acme, "/api/status", json!({ "status": "dnd" })).await;
-    assert_eq!(
-        (r.code(), r.json()["detail"].clone()),
-        (403, json!("only a person chooses a status; an org says busy and Do not disturb with POST /api/presence"))
-    );
+    assert_eq!((r.code(), r.json()), (200, json!({ "slug": acme.0, "status": "dnd" })));
     let r = Call::new("POST", "/api/status").json(json!({ "status": "dnd" })).send(&hub).await;
     assert_eq!(r.code(), 401, "{}", r.text());
     assert_eq!(told(&hub, &pat, "pat-phone").await, json!("dnd"), "a refusal changes nothing");
-    println!("  ok  refused: status missing or not auto, online, busy, dnd or invisible (422), an org (403), no credentials (401)");
+    println!("  ok  refused: status missing or not auto, online, busy, dnd or invisible (422), no credentials (401); orgs may choose status symmetrically");
 
     let _ = std::fs::remove_dir_all(&data);
     drop(pg);

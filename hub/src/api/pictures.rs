@@ -76,7 +76,7 @@ pub async fn picture(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if req.method == Method::GET {
         let slug = req.query("slug").unwrap_or("");
         let row = db::query_opt(&c,
-            "SELECT p.v, i.fingerprint FROM identities i LEFT JOIN hub_meta p ON p.k = 'profile_picture:' || i.slug || ':' || i.fingerprint WHERE i.slug=$1 AND i.kind IN ('person','org')",
+            "SELECT p.v, i.fingerprint FROM identities i LEFT JOIN hub_meta p ON p.k = 'profile_picture:' || i.slug || ':' || i.fingerprint WHERE i.slug=$1",
             &[&slug]).await?;
         let Some(row) = row else { return refuse(StatusCode::NOT_FOUND, "profile picture identity not found"); };
         return ok(json!({"picture":row.get::<_,Option<Value>>(0),"picture_owner":owner_token(slug,&row.get::<_,String>(1))}));
@@ -92,12 +92,10 @@ pub async fn picture(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if !auth::authenticate(&tx, &pairs).await?.contains(&slug) {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
-    let row = db::query_opt(&tx, "SELECT kind, fingerprint FROM identities WHERE slug=$1", &[&slug]).await?;
+    let row = db::query_opt(&tx, "SELECT fingerprint FROM identities WHERE slug=$1", &[&slug]).await?;
     let Some(row) = row else { return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials"); };
-    if !matches!(row.get::<_,String>(0).as_str(), "person" | "org") {
-        return refuse(StatusCode::FORBIDDEN, "direct sessions do not support profile pictures");
-    }
-    let key = format!("{PREFIX}{slug}:{}", row.get::<_,String>(1));
+    let fingerprint: String = row.get(0);
+    let key = format!("{PREFIX}{slug}:{fingerprint}");
     let old = db::query_opt(&tx, "SELECT v FROM hub_meta WHERE k=$1", &[&key]).await?.map(|r| r.get::<_,Value>(0));
     let changed = match &old {
         Some(old) if old["revision"].as_str() == incoming["revision"].as_str() => {
@@ -113,5 +111,5 @@ pub async fn picture(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     }
     tx.commit().await?;
     if changed { hub.presence.roster_changed(); }
-    ok(json!({"changed":changed,"picture_owner":owner_token(&slug,&row.get::<_,String>(1)),"picture":if changed { incoming } else { old.unwrap_or(incoming) }}))
+    ok(json!({"changed":changed,"picture_owner":owner_token(&slug,&fingerprint),"picture":if changed { incoming } else { old.unwrap_or(incoming) }}))
 }

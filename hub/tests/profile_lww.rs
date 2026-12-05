@@ -177,16 +177,24 @@ async fn an_old_client_without_a_time_never_blanks_or_overwrites_a_persons_name(
 }
 
 #[tokio::test]
-async fn an_org_renamed_by_registering_again_is_renamed_as_before() {
+async fn untimed_reregister_is_uniform_across_all_kinds() {
     let (_pg, hub) = test_hub("hublwworg").await;
-    // Orgtree renames an org by registering again, with no time: one engine
-    // speaks for an org, so its word stands as it always has
+    // v2.8.0 (client_kinds): untimed re-register keeps non-empty display fields
+    // uniformly across all kinds (edits go through POST /api/profile or a timed
+    // register with name_at/about_at).
     let org = (format!("lab.lww.{}", token_hex3()), token_hex16());
-    assert_eq!(register(&hub, &org, "org", "Far Lab", None).await.code(), 200);
-    assert_eq!(register(&hub, &org, "org", "Near Lab", None).await.code(), 200);
+    assert_eq!(register(&hub, &org, "agent/org", "Far Lab", None).await.code(), 200);
+    assert_eq!(register(&hub, &org, "agent/org", "Near Lab", None).await.code(), 200);
     let e = own_entry(&hub, &org, "engine").await;
-    assert_eq!((e["org_name"].clone(), e["blurb"].clone()), (json!("Near Lab"), json!("about Near Lab")), "{e}");
-    println!("  ok  an org's re-registration renames it");
+    assert_eq!((e["org_name"].clone(), e["blurb"].clone()), (json!("Far Lab"), json!("about Far Lab")), "untimed re-register keeps stored fields: {e}");
+    let t = now_ms() - 1_000;
+    assert_eq!(register(&hub, &org, "agent/org", "Near Lab", Some(t)).await.code(), 200);
+    let e = own_entry(&hub, &org, "engine").await;
+    assert_eq!((e["org_name"].clone(), e["blurb"].clone()), (json!("Near Lab"), json!("about Near Lab")), "timed re-register updates: {e}");
+    assert_eq!(profile(&hub, &org, "Closest Lab", None).await.code(), 200);
+    let e = own_entry(&hub, &org, "engine").await;
+    assert_eq!((e["org_name"].clone(), e["blurb"].clone()), (json!("Closest Lab"), json!("about Closest Lab")), "POST /api/profile updates: {e}");
+    println!("  ok  untimed re-register is uniform across all kinds; timed register and POST /api/profile update");
 }
 
 #[tokio::test]

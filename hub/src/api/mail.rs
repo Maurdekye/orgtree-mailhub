@@ -69,29 +69,6 @@ pub fn continues_line(total_bytes: i64) -> String {
     format!("\n\n[message continues: {total_bytes} bytes — open it in a client that supports long messages]")
 }
 
-/// The client kinds an address registers as. v1 knew org and chat (and
-/// stored anything else as org); v2 adds person (G2). Fixed at the first
-/// registration, except that a chat may become a person (`kept_kind`).
-pub fn register_kind(asked: &str) -> &'static str {
-    match asked {
-        "chat" => "chat",
-        "person" => "person",
-        _ => "org",
-    }
-}
-
-/// The kind a re-registration leaves an address with: the first one, except
-/// that a chat asking to be a person becomes one. Hubchat registered its
-/// people as chats on v1 hubs, which had no person kind; nothing else
-/// changes kind (no person to chat, nothing into or out of org).
-pub fn kept_kind<'a>(stored: &'a str, asked: &'a str) -> &'a str {
-    if stored == "chat" && asked == "person" {
-        "person"
-    } else {
-        stored
-    }
-}
-
 /// The longest `reply_to` a send may carry (message ids are client-minted;
 /// this only stops a reference from being used as a payload).
 pub const REPLY_TO_MAX: usize = 4096;
@@ -194,20 +171,22 @@ macro_rules! shown_active {
 pub const SHOWN_ACTIVE: &str = shown_active!();
 
 const ROSTER_COLS: &str = concat!("slug, org_name, username, blurb, ", shown_seen!(), ", kind,
-    (SELECT v - 'data' FROM hub_meta WHERE k = 'profile_picture:' || identities.slug || ':' || identities.fingerprint AND identities.kind IN ('person','org')), fingerprint, language, ",
-    shown_active!(), ", name_at, about_at");
+    (SELECT v - 'data' FROM hub_meta WHERE k = 'profile_picture:' || identities.slug || ':' || identities.fingerprint), fingerprint, language, ",
+    shown_active!(), ", name_at, about_at, kind_at");
 
 /// One roster row as v1 sent it (presence from this process).
 pub fn roster_entry(hub: &Hub, r: &tokio_postgres::Row) -> Value {
     let v = roster_json(hub, &r.get::<_, String>(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9));
-    with_times(v, r.get(10), r.get(11))
+    with_times(v, r.get(10), r.get(11), r.get(12))
 }
 
-/// v2.6.1: when the name and the about line were set (unix milliseconds, or
-/// null for not known), so each device keeps the newest (crate::profile_times).
-pub fn with_times(mut v: Value, name_at: Option<i64>, about_at: Option<i64>) -> Value {
+/// v2.6.1 / v2.8.0: when the name, about line and kind were set (unix
+/// milliseconds, or null for not known), so each device keeps the newest
+/// (crate::profile_times).
+pub fn with_times(mut v: Value, name_at: Option<i64>, about_at: Option<i64>, kind_at: Option<i64>) -> Value {
     v["name_at"] = json!(name_at);
     v["about_at"] = json!(about_at);
+    v["kind_at"] = json!(kind_at);
     v
 }
 
@@ -235,17 +214,15 @@ pub fn roster_json(
         "busy": hub.presence.busy(slug),
         "dnd": hub.presence.dnd(slug),
         "last_seen": last_seen.map(clock::iso),
-        "kind": if kind.is_empty() { "org".to_string() } else { kind },
-        // v2.6.0: active now (a person's device in use, an org mid-turn), and
-        // when it was last active (a person's device use, an org's last
-        // finished turn, an agent session's last message sent), or null
+        "kind": if kind.is_empty() { crate::kinds::DEFAULT_KIND.to_string() } else { kind },
+        // v2.6.0 / v2.8.0: active now (device in use or declared active), and
+        // when it was last active, symmetric across all kinds
         "active": hub.presence.active(slug),
         "active_at": active_at.map(clock::iso),
     });
     if let Some(picture) = picture { value["picture"] = picture; }
-    // v2.4.0: the language a person reads in, for others to see (user
-    // 2026-11-01 16:13Z: on their profile, and so agents can write in it)
-    if let Some(l) = language.filter(|l| !l.is_empty() && value["kind"] == "person") { value["language"] = json!(l); }
+    // v2.4.0 / v2.8.0: reading language, symmetric across all kinds
+    if let Some(l) = language.filter(|l| !l.is_empty()) { value["language"] = json!(l); }
     value["picture_owner"] = json!(super::pictures::owner_token(slug,&fingerprint));
     value
 }
@@ -365,13 +342,20 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         );
     }
     let fp = auth::fingerprint(&secret);
-    let kind = register_kind(&str_field(&body, "kind"));
+    let asked_kind = match body.get("kind") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match crate::kinds::parse_kind(s) {
+            Ok(k) => k,
+            Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
+        },
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "kind must be a string"),
+    };
     let org_name = pg_text(str_field(&body, "org_name"));
     let username = pg_text(str_field(&body, "username"));
     let blurb = pg_text(str_field(&body, "blurb"));
-    // v2.6.1: when the name and the about line were set (crate::profile_times)
+    // v2.6.1 / v2.8.0: when display fields and kind were set (crate::profile_times)
     let time = |key: &str| crate::profile_times::parse(body.get(key)).or_else(|why| refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("{key}: {why}")));
-    let (name_at, about_at) = (time("name_at")?, time("about_at")?);
+    let (name_at, about_at, kind_at) = (time("name_at")?, time("about_at")?, time("kind_at")?);
     // v2.6.0: a lockdown to apply with the registration (review I4: a new
     // address is never reachable before its lockdown)
     let lock_change = match body.get("lockdown") {
@@ -385,7 +369,7 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     for _ in 0..3 {
         let row = db::query_opt(
             &c,
-            "SELECT fingerprint, org_name, username, blurb, kind, shared_key_enabled, name_at, about_at FROM identities WHERE slug = $1",
+            "SELECT fingerprint, org_name, username, blurb, kind, shared_key_enabled, name_at, about_at, kind_at FROM identities WHERE slug = $1",
             &[&slug],
         )
         .await?;
@@ -395,12 +379,13 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             sync::roster_lock(&tx).await?;
             let now = clock::now();
             let ms = now.timestamp_millis();
-            let (n_at, a_at) = (name_at.map(|t| t.min(ms)), about_at.map(|t| t.min(ms)));
+            let (n_at, a_at, k_at) = (name_at.map(|t| t.min(ms)), about_at.map(|t| t.min(ms)), kind_at.map(|t| t.min(ms)));
+            let initial_kind = asked_kind.as_deref().unwrap_or(crate::kinds::DEFAULT_KIND);
             let inserted = db::execute(
                 &tx,
-                "INSERT INTO identities (slug, fingerprint, org_name, username, blurb, registered_at, last_seen, kind, name_at, about_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9) ON CONFLICT (slug) DO NOTHING",
-                &[&slug, &fp, &org_name, &username, &blurb, &now, &kind, &n_at, &a_at],
+                "INSERT INTO identities (slug, fingerprint, org_name, username, blurb, registered_at, last_seen, kind, name_at, about_at, kind_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10) ON CONFLICT (slug) DO NOTHING",
+                &[&slug, &fp, &org_name, &username, &blurb, &now, &initial_kind, &n_at, &a_at, &k_at],
             )
             .await?;
             if let (1, Some(ch)) = (inserted, &lock_change) {
@@ -428,25 +413,29 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         if !row.get::<_, bool>(5) {
             return refuse(StatusCode::UNAUTHORIZED, "this address no longer accepts its shared secret");
         }
-        // re-registration refreshes the display fields, and the kind only as
-        // `kept_kind` allows; one that changes nothing leaves the roster's
-        // order alone
+        // re-registration refreshes display fields and kind symmetrically
+        // across all kinds (crate::profile_times); one that changes nothing
+        // leaves the roster's order alone
         let stored_kind: String = row.get(4);
-        let kind_now = kept_kind(&stored_kind, kind);
-        // v2.6.1: the name and the about line change only by the newest set
-        // time (crate::profile_times); a stale device's register keeps them
-        let org = stored_kind.is_empty() || stored_kind == "org";
+        let stored_kind_at: Option<i64> = row.get(8);
         let now_ms = crate::profile_times::now_ms();
         let field = |stored: String, stored_at: Option<i64>, sent: &str, sent_at: Option<i64>| {
-            match crate::profile_times::decide(&stored, stored_at, Some(sent), sent_at, org, now_ms) {
+            match crate::profile_times::decide(&stored, stored_at, Some(sent), sent_at, now_ms) {
                 crate::profile_times::Outcome::Set(at) => (sent.to_string(), at),
+                _ => (stored, stored_at),
+            }
+        };
+        let kind_field = |stored: String, stored_at: Option<i64>| {
+            match crate::profile_times::decide_kind(&stored, stored_at, asked_kind.as_deref(), kind_at, now_ms) {
+                crate::profile_times::Outcome::Set(at) => (asked_kind.clone().unwrap_or(stored), at),
                 _ => (stored, stored_at),
             }
         };
         let (name_now, name_at_now) = field(row.get(1), row.get(6), &org_name, name_at);
         let (blurb_now, about_at_now) = field(row.get(3), row.get(7), &blurb, about_at);
+        let (kind_now, kind_at_now) = kind_field(stored_kind.clone(), stored_kind_at);
         if (row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3)) == (name_now.clone(), username.clone(), blurb_now.clone())
-            && (row.get::<_, Option<i64>>(6), row.get::<_, Option<i64>>(7)) == (name_at_now, about_at_now)
+            && (row.get::<_, Option<i64>>(6), row.get::<_, Option<i64>>(7), stored_kind_at) == (name_at_now, about_at_now, kind_at_now)
             && kind_now == stored_kind
         {
             break;
@@ -455,16 +444,17 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         sync::roster_lock(&tx).await?;
         // decided again on the row as locked: another device's profile change
         // may have landed since the read above
-        let Some(locked) = db::query_opt(&tx, "SELECT org_name, blurb, name_at, about_at FROM identities WHERE slug = $1 AND fingerprint = $2 FOR UPDATE", &[&slug, &fp]).await? else {
+        let Some(locked) = db::query_opt(&tx, "SELECT org_name, blurb, kind, name_at, about_at, kind_at FROM identities WHERE slug = $1 AND fingerprint = $2 FOR UPDATE", &[&slug, &fp]).await? else {
             continue; // removed in between: claim it again
         };
-        let (name_now, name_at_now) = field(locked.get(0), locked.get(2), &org_name, name_at);
-        let (blurb_now, about_at_now) = field(locked.get(1), locked.get(3), &blurb, about_at);
+        let (name_now, name_at_now) = field(locked.get(0), locked.get(3), &org_name, name_at);
+        let (blurb_now, about_at_now) = field(locked.get(1), locked.get(4), &blurb, about_at);
+        let (kind_now, kind_at_now) = kind_field(locked.get(2), locked.get(5));
         let updated = db::execute(
             &tx,
-            "UPDATE identities SET org_name = $2, username = $3, blurb = $4, kind = $6, name_at = $7, about_at = $8, roster_seq = nextval('roster_seq')
+            "UPDATE identities SET org_name = $2, username = $3, blurb = $4, kind = $6, name_at = $7, about_at = $8, kind_at = $9, roster_seq = nextval('roster_seq')
               WHERE slug = $1 AND fingerprint = $5",
-            &[&slug, &name_now, &username, &blurb_now, &fp, &kind_now, &name_at_now, &about_at_now],
+            &[&slug, &name_now, &username, &blurb_now, &fp, &kind_now, &name_at_now, &about_at_now, &kind_at_now],
         )
         .await?;
         tx.commit().await?;
@@ -503,10 +493,6 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if stale > 0 || before != now_lock {
         db::execute(&c, "UPDATE identities SET roster_seq = nextval('roster_seq') WHERE slug = $1", &[&slug]).await?;
         hub.presence.roster_changed();
-    }
-    // v2.3.0: a person goes busy for want of a device in use
-    if let Some(r) = db::query_opt(&c, "SELECT kind FROM identities WHERE slug = $1", &[&slug]).await? {
-        hub.presence.set_person(&slug, r.get::<_, String>(0) == "person");
     }
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     let mut roster = roster(hub, &c).await?;
@@ -685,7 +671,7 @@ async fn poll_check(hub: &Hub, slugs: &[String], asked: Option<&[(String, i64)]>
     // message's thread is in this answer or was in an earlier one
     let mut news = Vec::new();
     for (slug, after) in asked.unwrap_or_default() {
-        news.push((slug.clone(), crate::threads::news(&c, slug, *after).await?));
+        news.push((slug.clone(), crate::threads::news(hub, &c, slug, *after).await?));
     }
     let receipts = owed
         .iter()
@@ -759,24 +745,17 @@ async fn poll_answer(hub: &Hub, slugs: &[String], messages: Vec<Value>, receipts
     if !blocking.is_empty() {
         out["blocking"] = Value::Object(blocking);
     }
-    // v2.7.0: for a poll that asked, each asking address's thread news, and
-    // what the other side of its open threads says of them (left out when no
-    // thread has a status). A change of status is not a wake: the next
-    // answer carries it.
+    // v2.7.0 / v2.8.0: for a poll that asked, each asking address's thread news
+    // and live per-thread active peers (`thread_active`).
     if let Some(news) = news {
-        let mut status = serde_json::Map::new();
         let mut threads = serde_json::Map::new();
+        let mut thread_active = serde_json::Map::new();
         for (slug, n) in &news {
             threads.insert(slug.clone(), n.json());
-            let view = crate::threads::status_view(hub, slug);
-            if !view.is_empty() {
-                status.insert(slug.clone(), crate::threads::view_json(&view));
-            }
+            thread_active.insert(slug.clone(), json!(hub.presence.thread_active_for(slug, &hub.lockdown)));
         }
         out["threads"] = Value::Object(threads);
-        if !status.is_empty() {
-            out["thread_status"] = Value::Object(status);
-        }
+        out["thread_active"] = Value::Object(thread_active);
     }
     ok(out)
 }
@@ -1093,11 +1072,24 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         }
         // v2.7.0: a new message reopens a closed thread (a repeat of one the
         // hub already accepted never gets here); its news goes to both sides.
-        // Written with the mail's own change log: both hold the logs' heads.
-        if let Some(t) = thread.as_ref().filter(|t| !t.open) {
-            db::execute(&tx, "UPDATE threads SET state = 'open', rev = rev + 1, state_by = $2, state_at = $3 WHERE n = $1", &[&t.n, &frm, &received]).await?;
-            crate::threads::log_changes(&tx, vec![(t.lo.clone(), t.n), (t.hi.clone(), t.n)]).await?;
-            reopened = true;
+        // v2.8.0: sending into a thread also advances the sender's per-thread
+        // `active_at` (when not Invisible) and logs thread news for the peer.
+        let mut thread_log_entries: Vec<(String, i64)> = Vec::new();
+        if let Some(t) = thread.as_ref() {
+            if !t.open {
+                db::execute(&tx, "UPDATE threads SET state = 'open', rev = rev + 1, state_by = $2, state_at = $3 WHERE n = $1", &[&t.n, &frm, &received]).await?;
+                thread_log_entries.push((t.lo.clone(), t.n));
+                thread_log_entries.push((t.hi.clone(), t.n));
+                reopened = true;
+            }
+            if let Some(peer) = crate::threads::touch_active_in_tx(&tx, &frm, t, received).await? {
+                if peer != frm {
+                    thread_log_entries.push((peer, t.n));
+                }
+            }
+        }
+        if !thread_log_entries.is_empty() {
+            crate::threads::log_changes(&tx, thread_log_entries).await?;
         }
         // G1: both sides' devices see it (last: this holds the logs' heads)
         sync::log_changes(&tx, vec![(frm.clone(), row.get(0)), (to.clone(), row.get(0))]).await?;
@@ -1110,18 +1102,17 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         l.keep();
     }
     mark_seen(hub, &c, std::slice::from_ref(&frm)).await?;
-    if let (true, Some(t)) = (reopened, &thread) {
-        // open again: the mirror, and both sides' parked calls for the news
-        hub.threads.set(&t.lo, &t.hi, &t.thread, (t.n, t.rev + 1), true);
+    if reopened {
         hub.presence.wake([frm.as_str(), to.as_str()]);
     }
     if fresh {
         hub.presence.wake([to.as_str()]);
         hub.presence.wake_sync([frm.as_str()]);
-        // v2.6.0: an agent session was last active when it last sent (the
-        // message is stored: a failure here is logged, the send stands)
-        if let Err(e) = sent_by_session(hub, &frm, received).await {
-            tracing::warn!(error = ?e, "could not keep when an agent session was last active");
+        // v2.6.0 / v2.8.0: sending a message monotonically advances `active_at`
+        // for any non-invisible kind (the message is stored: a failure here is
+        // logged, the send stands)
+        if let Err(e) = sent_active_at(hub, &frm, received).await {
+            tracing::warn!(error = ?e, "could not keep when sender was last active");
         }
     }
     if translating {
@@ -1130,22 +1121,18 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     ok(json!({ "id": mid, "received_at": clock::iso(received), "duplicate": !fresh }))
 }
 
-/// An agent session (kind `chat`) sent a message at `at`: that is when it
-/// was last active (v2.6.0). Its roster row goes out again: devices in use
-/// hear it at once, the rest with their next answer (no wake for a phone in
-/// a pocket). Anyone else's sends leave theirs alone.
-async fn sent_by_session(hub: &Hub, frm: &str, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
+/// Any non-invisible address sent a message at `at`: monotonically advance
+/// `active_at` (v2.8.0 `client_kinds`, symmetric across all kinds). Its roster
+/// row goes out again via `soft_roster_changed` (devices in use hear it at
+/// once, the rest with their next answer).
+async fn sent_active_at(hub: &Hub, frm: &str, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
     let mut c = hub.db.get().await?;
-    let kind: Option<String> = db::query_opt(&c, "SELECT kind FROM identities WHERE slug = $1", &[&frm]).await?.map(|r| r.get(0));
-    if kind.as_deref() != Some("chat") {
-        return Ok(());
-    }
     let tx = c.transaction().await?;
     sync::roster_lock(&tx).await?;
     let moved = db::execute(
         &tx,
         "UPDATE identities SET active_at = $2, roster_seq = nextval('roster_seq')
-          WHERE slug = $1 AND kind = 'chat' AND (active_at IS NULL OR active_at < $2)",
+          WHERE slug = $1 AND status <> 'invisible' AND (active_at IS NULL OR active_at < $2)",
         &[&frm, &at],
     )
     .await?;
@@ -1417,34 +1404,40 @@ pub async fn profile(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     };
     let name = field(["name", "org_name"], PROFILE_NAME_MAX, "name")?;
     let about = field(["about", "blurb"], PROFILE_ABOUT_MAX, "about")?;
-    // v2.6.1: each field's set time; `at` stands for any field without its own
+    // v2.8.0: any address can update its informational `kind` (crate::kinds)
+    let kind = match body.get("kind") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match crate::kinds::parse_kind(s) {
+            Ok(Some(k)) => Some(k),
+            Ok(None) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "kind cannot be empty"),
+            Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
+        },
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "kind must be a string"),
+    };
+    // v2.6.1 / v2.8.0: each field's set time; `at` stands for any field without its own
     let time = |key: &str| crate::profile_times::parse(body.get(key)).or_else(|why| refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("{key}: {why}")));
     let at = time("at")?;
-    let (name_at, about_at, language_at) = (time("name_at")?.or(at), time("about_at")?.or(at), time("language_at")?.or(at));
-    // v2.4.0: the language a person reads in (a BCP 47 tag; "" for none).
-    // Their own: never in the roster, the directory or anyone else's sync.
+    let (name_at, about_at, language_at, kind_at) = (time("name_at")?.or(at), time("about_at")?.or(at), time("language_at")?.or(at), time("kind_at")?.or(at));
+    // v2.4.0 / v2.8.0: the language an address reads in (a BCP 47 tag; "" for
+    // none), symmetric across all kinds
     let language = match body.get("language") {
         None | Some(Value::Null) => None,
         Some(Value::String(l)) if l.is_empty() => Some(None),
         Some(Value::String(l)) if crate::translate::valid_language(l) => Some(Some(l.clone())),
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "language must be a language tag such as en, he or pt-BR, or empty for none"),
     };
-    if name.is_none() && about.is_none() && language.is_none() {
-        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "nothing to update: give name and/or about");
+    if name.is_none() && about.is_none() && language.is_none() && kind.is_none() {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "nothing to update: give name, about, language or kind");
     }
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
-    let row = db::query_opt(&tx, "SELECT kind, org_name, blurb, language, name_at, about_at, language_at FROM identities WHERE slug = $1 FOR UPDATE", &[&slug]).await?;
+    let row = db::query_opt(&tx, "SELECT kind, org_name, blurb, language, name_at, about_at, language_at, kind_at FROM identities WHERE slug = $1 FOR UPDATE", &[&slug]).await?;
     let Some(row) = row else {
         // unregistered between the credential check and the update
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
-    let kind: String = row.get(0);
-    if language.is_some() && kind != "person" {
-        return refuse(StatusCode::FORBIDDEN, "only a person reads in a language");
-    }
-    // v2.6.1: each field takes the sent value only when it is the newest
-    // (crate::profile_times); a field that lost makes the answer `stale`
+    // v2.6.1 / v2.8.0: each field takes the sent value only when it is the
+    // newest (crate::profile_times); a field that lost makes the answer `stale`
     use crate::profile_times::{decide_edit, Outcome};
     let now_ms = crate::profile_times::now_ms();
     let mut stale = false;
@@ -1456,22 +1449,24 @@ pub async fn profile(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         }
         Outcome::Absent => (stored, stored_at),
     };
+    let stored_kind: String = row.get(0);
+    let (kind_now, kind_at_now) = field_at(stored_kind.clone(), row.get(7), kind.as_deref(), kind_at);
     let (name_now, name_at_now) = field_at(row.get(1), row.get(4), name.as_deref(), name_at);
     let (about_now, about_at_now) = field_at(row.get(2), row.get(5), about.as_deref(), about_at);
     let stored_language: Option<String> = row.get(3);
     let language_sent: Option<String> = language.clone().map(|l| l.unwrap_or_default());
     let (language_now, language_at_now) = field_at(stored_language.clone().unwrap_or_default(), row.get(6), language_sent.as_deref(), language_at);
     let language_now = Some(language_now).filter(|l| !l.is_empty());
-    // a language is on the roster too, so a change reaches everyone's next sync
-    let roster = (name_now.as_str(), about_now.as_str(), &language_now) != (row.get::<_, String>(1).as_str(), row.get::<_, String>(2).as_str(), &stored_language)
-        || (name_at_now, about_at_now, language_at_now) != (row.get::<_, Option<i64>>(4), row.get::<_, Option<i64>>(5), row.get::<_, Option<i64>>(6));
+    // every profile field is on the roster too, so a change reaches everyone's next sync
+    let roster = (kind_now.as_str(), name_now.as_str(), about_now.as_str(), &language_now) != (stored_kind.as_str(), row.get::<_, String>(1).as_str(), row.get::<_, String>(2).as_str(), &stored_language)
+        || (kind_at_now, name_at_now, about_at_now, language_at_now) != (row.get::<_, Option<i64>>(7), row.get::<_, Option<i64>>(4), row.get::<_, Option<i64>>(5), row.get::<_, Option<i64>>(6));
     if roster {
         sync::roster_lock(&tx).await?;
         db::execute(
             &tx,
-            "UPDATE identities SET org_name = $2, blurb = $3, language = $4, name_at = $5, about_at = $6, language_at = $7, roster_seq = nextval('roster_seq')
+            "UPDATE identities SET kind = $2, org_name = $3, blurb = $4, language = $5, kind_at = $6, name_at = $7, about_at = $8, language_at = $9, roster_seq = nextval('roster_seq')
               WHERE slug = $1",
-            &[&slug, &name_now, &about_now, &language_now, &name_at_now, &about_at_now, &language_at_now],
+            &[&slug, &kind_now, &name_now, &about_now, &language_now, &kind_at_now, &name_at_now, &about_at_now, &language_at_now],
         )
         .await?;
     }

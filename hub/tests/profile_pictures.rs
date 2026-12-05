@@ -55,10 +55,12 @@ async fn picture_authority_convergence_and_lifetime() {
     }
     let pa=pair("person.pic","picture-proof-secret"); let oa=pair("org.pic","picture-proof-secret");
     let initial=image(1,10);
+    let sa=pair("session.pic","picture-proof-secret");
     assert_eq!(get(&hub,"","person.pic").await.code(),401);
     assert_eq!(put(&hub,&pa,"org.pic",initial.clone()).await.code(),401);
-    assert_eq!(put(&hub,&pair("session.pic","picture-proof-secret"),"session.pic",initial.clone()).await.code(),403);
-    assert_eq!(get(&hub,&pa,"session.pic").await.code(),404);
+    // v2.8.0 (client_kinds): every kind has profile pictures symmetrically
+    assert_eq!(put(&hub,&sa,"session.pic",initial.clone()).await.json()["changed"],true);
+    assert_eq!(get(&hub,&pa,"session.pic").await.json()["picture"],initial);
     assert_eq!(put(&hub,&pa,"person.pic",initial.clone()).await.json()["changed"],true);
     assert_eq!(put(&hub,&oa,"org.pic",initial.clone()).await.code(),200);
     assert_eq!(put(&hub,&pa,"person.pic",initial.clone()).await.json()["changed"],false);
@@ -130,6 +132,6 @@ async fn picture_authority_convergence_and_lifetime() {
     let c=sql_client(&url).await;
     assert_eq!(c.query_one("SELECT count(*) FROM mailhub.messages",&[]).await.unwrap().get::<_,i64>(0),0);
     assert_eq!(c.query_one("SELECT count(*) FROM mailhub.attachments",&[]).await.unwrap().get::<_,i64>(0),0);
-    assert_eq!(mailhub::db::latest_schema(),20,"pictures add no schema: 10 is the reserved question-card message meta, 11 a person's status, 12 Invisible, 13 translation, 14 Web Push, 15 last active, 16 blocks, 17 lockdown, 18 profile times, 19 threads, 20 private read");
+    assert_eq!(mailhub::db::latest_schema(),21,"pictures add no schema: 10 is the reserved question-card message meta, 11 a person's status, 12 Invisible, 13 translation, 14 Web Push, 15 last active, 16 blocks, 17 lockdown, 18 profile times, 19 threads, 20 private read, 21 client kinds");
     drop(hub); drop(c); drop(pg); std::fs::remove_dir_all(data).unwrap();
 }

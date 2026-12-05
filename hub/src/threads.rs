@@ -8,15 +8,11 @@
 //! This module holds what the routes share: the name's grammar, the row and
 //! its wire shape, the per-address log of thread changes (ordered like
 //! `mailbox_log`, under the same head row lock), the removals (a new owner
-//! of an address, and closed empty threads the sweep takes), and a mirror in
-//! memory of the OPEN threads of each address. The database is the truth for
-//! every decision; the mirror serves only what must not touch the database:
-//! the `thread_status` a viewer is told and its part of the sync print.
+//! of an address, and closed empty threads the sweep takes), and monotonic
+//! per-thread `active_at` updates (`lo_active_at` / `hi_active_at`, v2.8.0).
 //!
 //! A thread belongs to its two owners, each an address and the fingerprint
 //! of its secret, as a block does (`crate::blocks`).
-
-use std::sync::Arc;
 
 use deadpool_postgres::GenericClient;
 use http::StatusCode;
@@ -69,8 +65,8 @@ pub fn pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
 }
 
 /// The columns of a thread row, in the order `Row::read` takes them.
-pub const COLS: &str = "t.n, t.lo, t.hi, t.lo_fp, t.hi_fp, t.thread, t.state, t.rev, t.created_by, t.created_at, t.state_by, t.state_at, t.op";
-const N_COLS: usize = 13;
+pub const COLS: &str = "t.n, t.lo, t.hi, t.lo_fp, t.hi_fp, t.thread, t.state, t.rev, t.created_by, t.created_at, t.state_by, t.state_at, t.op, t.lo_active_at, t.hi_active_at";
+const N_COLS: usize = 15;
 
 /// One thread, as stored.
 #[derive(Clone, Debug)]
@@ -88,6 +84,8 @@ pub struct Row {
     pub state_by: String,
     pub state_at: chrono::DateTime<chrono::Utc>,
     pub op: Option<String>,
+    pub lo_active_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub hi_active_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Row {
@@ -107,6 +105,8 @@ impl Row {
             state_by: r.get(at + 10),
             state_at: r.get(at + 11),
             op: r.get(at + 12),
+            lo_active_at: r.get(at + 13),
+            hi_active_at: r.get(at + 14),
         }
     }
 
@@ -126,6 +126,16 @@ impl Row {
             &self.hi
         } else {
             &self.lo
+        }
+    }
+
+    /// When the OTHER side of this thread was last active in it (or `me`'s own
+    /// for a self-thread), if known.
+    pub fn peer_active_at(&self, me: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        if self.lo == me && self.hi != me {
+            self.hi_active_at
+        } else {
+            self.lo_active_at
         }
     }
 
@@ -150,6 +160,18 @@ impl Row {
     /// under the same name has a different one. Opaque to clients.
     pub fn id(&self) -> String {
         id_of(self.n)
+    }
+
+    /// The thread object as `me` is shown it, omitting peer `active_at` when
+    /// `hide_active` is true (lockdown) or unknown.
+    pub fn json_for(&self, me: &str, hide_active: bool) -> Value {
+        let mut v = self.json(me);
+        if !hide_active {
+            if let Some(at) = self.peer_active_at(me) {
+                v["active_at"] = json!(clock::iso(at));
+            }
+        }
+        v
     }
 
     /// The thread object as `me` is shown it (docs/v2-additions.md, "The
@@ -276,20 +298,16 @@ async fn log_gone(tx: &impl GenericClient, mut entries: Vec<(String, i64, Value,
     Ok(())
 }
 
-/// What a removal did, for after its commit: the open threads to take out of
-/// the mirror and the addresses whose parked calls are owed the news.
+/// What a removal did, for after its commit: the addresses whose parked calls
+/// are owed the news.
 #[derive(Default, Debug)]
 pub struct Removed {
-    pub threads: Vec<Row>,
     pub wake: Vec<String>,
 }
 
 impl Removed {
-    /// After the commit: the mirror and the wake-ups.
+    /// After the commit: wake the addresses owed the removal news.
     pub fn done(&self, hub: &Hub) {
-        for t in &self.threads {
-            hub.threads.set(&t.lo, &t.hi, &t.thread, (t.n, REMOVED_REV), false);
-        }
         hub.presence.wake(self.wake.iter().map(String::as_str));
     }
 }
@@ -335,7 +353,7 @@ pub async fn owner_changed(tx: &impl GenericClient, slug: &str, fp: &str) -> Res
     wake.sort();
     wake.dedup();
     log_gone(tx, gone).await?;
-    Ok(Removed { threads, wake })
+    Ok(Removed { wake })
 }
 
 /// The sweep's part (docs/v2-additions.md, "Removal"): a thread's record
@@ -381,7 +399,7 @@ pub async fn sweep(hub: &Hub, cut: chrono::DateTime<chrono::Utc>) -> anyhow::Res
         tx.commit().await?;
         let batch = threads.len() as i64;
         swept += batch as u64;
-        Removed { threads, wake }.done(hub);
+        Removed { wake }.done(hub);
         if batch < SWEEP_BATCH {
             break;
         }
@@ -424,9 +442,117 @@ impl News {
     }
 }
 
-/// Every thread of `slug` that was created, closed, reopened or removed
-/// after `after`, once each, as it is now (a bounded batch of it).
-pub async fn news(c: &impl GenericClient, slug: &str, after: i64) -> Result<News, tokio_postgres::Error> {
+/// Advance `actor`'s monotonic `active_at` on open thread `(actor, with, name)`
+/// inside an existing transaction (e.g. `POST /api/threads/send`). Skipped when
+/// `actor` is Invisible. Returns `Some(peer)` if updated so the caller can log
+/// thread news for the peer.
+pub async fn touch_active_in_tx(
+    tx: &impl GenericClient,
+    actor: &str,
+    t: &Row,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    let invisible: bool = db::query_opt(tx, "SELECT status = 'invisible' FROM identities WHERE slug = $1", &[&actor])
+        .await?
+        .is_some_and(|r| r.get(0));
+    if invisible {
+        return Ok(None);
+    }
+    let col = if t.lo == actor { "lo_active_at" } else { "hi_active_at" };
+    let moved = db::execute(
+        tx,
+        &format!("UPDATE threads SET {col} = $2 WHERE n = $1 AND ({col} IS NULL OR {col} < $2)"),
+        &[&t.n, &at],
+    )
+    .await?;
+    Ok((moved > 0).then(|| t.peer(actor).to_string()))
+}
+
+/// Advance `actor`'s monotonic `active_at` on one or more threads in a single
+/// lock-ordered transaction (`ORDER BY t.n FOR UPDATE`, then `log_changes`).
+/// Skipped when `actor` is Invisible unless `allow_invisible` is true (used
+/// once when an active address turns Invisible). Returns `true` if at least
+/// one thread's `active_at` moved forward.
+pub async fn touch_active_many(
+    c: &mut deadpool_postgres::Object,
+    actor: &str,
+    items: &[(String, String, chrono::DateTime<chrono::Utc>)],
+    allow_invisible: bool,
+) -> Result<bool, tokio_postgres::Error> {
+    if items.is_empty() {
+        return Ok(false);
+    }
+    let mut best: std::collections::HashMap<(&str, &str), chrono::DateTime<chrono::Utc>> = std::collections::HashMap::new();
+    for (w, t, at) in items {
+        best.entry((w.as_str(), t.as_str()))
+            .and_modify(|cur| {
+                if *at > *cur {
+                    *cur = *at;
+                }
+            })
+            .or_insert(*at);
+    }
+    let tx = c.transaction().await?;
+    let Some(id_row) = db::query_opt(&tx, "SELECT fingerprint, status FROM identities WHERE slug = $1", &[&actor]).await? else {
+        return Ok(false);
+    };
+    let (fp, status): (String, String) = (id_row.get(0), id_row.get(1));
+    if !allow_invisible && status == "invisible" {
+        return Ok(false);
+    }
+    let mut los: Vec<&str> = Vec::with_capacity(best.len());
+    let mut his: Vec<&str> = Vec::with_capacity(best.len());
+    let mut names: Vec<&str> = Vec::with_capacity(best.len());
+    let mut ats: Vec<chrono::DateTime<chrono::Utc>> = Vec::with_capacity(best.len());
+    for ((w, t), at) in &best {
+        let (lo, hi) = pair(actor, w);
+        los.push(lo);
+        his.push(hi);
+        names.push(t);
+        ats.push(*at);
+    }
+    let locked = db::query(
+        &tx,
+        "SELECT t.n, t.lo, t.hi, t.lo_active_at, t.hi_active_at, u.at
+           FROM threads t
+           JOIN unnest($1::text[], $2::text[], $3::text[], $4::timestamptz[]) AS u(lo, hi, thread, at)
+             ON t.lo = u.lo AND t.hi = u.hi AND t.thread = u.thread
+          WHERE (t.lo = $5 AND t.lo_fp = $6) OR (t.hi = $5 AND t.hi_fp = $6)
+          ORDER BY t.n FOR UPDATE OF t",
+        &[&los, &his, &names, &ats, &actor, &fp],
+    )
+    .await?;
+    let mut to_log: Vec<(String, i64)> = Vec::new();
+    let mut any_moved = false;
+    for r in &locked {
+        let n: i64 = r.get(0);
+        let lo: String = r.get(1);
+        let hi: String = r.get(2);
+        let lo_at: Option<chrono::DateTime<chrono::Utc>> = r.get(3);
+        let hi_at: Option<chrono::DateTime<chrono::Utc>> = r.get(4);
+        let at: chrono::DateTime<chrono::Utc> = r.get(5);
+        let (is_lo, cur) = if lo == actor { (true, lo_at) } else { (false, hi_at) };
+        if cur.is_some_and(|c_at| c_at >= at) {
+            continue;
+        }
+        let col = if is_lo { "lo_active_at" } else { "hi_active_at" };
+        db::execute(&tx, &format!("UPDATE threads SET {col} = $2 WHERE n = $1"), &[&n, &at]).await?;
+        any_moved = true;
+        let peer = if is_lo { hi } else { lo };
+        if peer != actor {
+            to_log.push((peer, n));
+        }
+    }
+    if !to_log.is_empty() {
+        log_changes(&tx, to_log).await?;
+    }
+    tx.commit().await?;
+    Ok(any_moved)
+}
+
+/// Every thread of `slug` that was created, closed, reopened, removed, or had
+/// its peer's `active_at` moved after `after`, once each, as it is now.
+pub async fn news(hub: &Hub, c: &impl GenericClient, slug: &str, after: i64) -> Result<News, tokio_postgres::Error> {
     let head: i64 = db::query_one(c, "SELECT COALESCE((SELECT thread_seq FROM mailbox_heads WHERE slug = $1), 0)", &[&slug]).await?.get(0);
     // a cursor beyond what this hub has written comes from another history
     // (a restored database): start over
@@ -448,132 +574,21 @@ pub async fn news(c: &impl GenericClient, slug: &str, after: i64) -> Result<News
     let more = rows.len() > NEWS_BATCH;
     let mut cursor = from;
     let mut changes = Vec::new();
+    let viewer = [slug.to_string()];
     for r in rows.iter().take(NEWS_BATCH) {
         cursor = r.get(0);
         if let Some(mut gone) = r.get::<_, Option<Value>>(1) {
             gone["gone"] = json!(true);
             changes.push(gone);
         } else if let Some(t) = Row::read_opt(r, 2) {
-            changes.push(t.json(slug));
+            let peer = t.peer(slug);
+            let hide = peer != slug && hub.lockdown.closed_to(peer, &viewer);
+            changes.push(t.json_for(slug, hide));
         }
         // a row with neither is a thread removed between the two reads: its
         // tombstone comes with a later answer
     }
     Ok(News { cursor, changes, more, reset })
-}
-
-/// The OPEN threads of every address, in memory: `(the other address, the
-/// name)` per address, sorted. Loaded at start and changed only by this
-/// process's own writes, after they commit (one hub serves a database).
-#[derive(Default)]
-pub struct Open {
-    by_address: papaya::HashMap<String, Arc<Vec<(String, String)>>>,
-    /// What each thread NAME of a pair was last set from: the thread's
-    /// number and its revision. Every change goes through this lock, one at a
-    /// time (two changes to one address's list would otherwise lose one),
-    /// and a change older than the one already applied is dropped: writes
-    /// commit in one order and may get here in another (a close and the
-    /// send that reopens it; review 2026-12-04, MH-1).
-    applied: std::sync::Mutex<std::collections::HashMap<(String, String, String), (i64, i64)>>,
-}
-
-/// The revision a REMOVED thread is set with: after every state it had. A
-/// thread made later under the same name has a higher number.
-pub const REMOVED_REV: i64 = i64::MAX;
-
-impl Open {
-    /// Everything, at start.
-    pub async fn load(&self, c: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
-        let rows = db::query(c, "SELECT lo, hi, thread FROM threads WHERE state = 'open' ORDER BY lo, hi, thread", &[]).await?;
-        let mut all: std::collections::BTreeMap<String, Vec<(String, String)>> = Default::default();
-        for r in &rows {
-            let (lo, hi, name): (String, String, String) = (r.get(0), r.get(1), r.get(2));
-            all.entry(lo.clone()).or_default().push((hi.clone(), name.clone()));
-            if lo != hi {
-                all.entry(hi).or_default().push((lo, name));
-            }
-        }
-        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
-        applied.clear();
-        let map = self.by_address.pin();
-        map.clear();
-        for (k, mut v) in all {
-            v.sort();
-            map.insert(k, Arc::new(v));
-        }
-        Ok(())
-    }
-
-    /// The thread `name` of the pair is open now, or no longer, as of the
-    /// revision `rev` of thread number `n` ([`REMOVED_REV`] for a removed
-    /// one). An older state than the one already applied changes nothing.
-    pub fn set(&self, lo: &str, hi: &str, name: &str, (n, rev): (i64, i64), open: bool) {
-        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (lo.to_string(), hi.to_string(), name.to_string());
-        if applied.get(&key).is_some_and(|at| *at > (n, rev)) {
-            return;
-        }
-        applied.insert(key, (n, rev));
-        self.set_side(lo, hi, name, open);
-        if lo != hi {
-            self.set_side(hi, lo, name, open);
-        }
-    }
-
-    fn set_side(&self, me: &str, peer: &str, name: &str, open: bool) {
-        let map = self.by_address.pin();
-        let mut list: Vec<(String, String)> = map.get(me).map(|v| (**v).clone()).unwrap_or_default();
-        let at = list.binary_search_by(|e| (e.0.as_str(), e.1.as_str()).cmp(&(peer, name)));
-        match (at, open) {
-            (Err(i), true) => list.insert(i, (peer.to_string(), name.to_string())),
-            (Ok(i), false) => {
-                list.remove(i);
-            }
-            _ => return,
-        }
-        if list.is_empty() {
-            map.remove(me);
-        } else {
-            map.insert(me.to_string(), Arc::new(list));
-        }
-    }
-
-    /// The open threads of `address`: `(the other address, the name)`, sorted.
-    pub fn of(&self, address: &str) -> Arc<Vec<(String, String)>> {
-        self.by_address.pin().get(address).cloned().unwrap_or_default()
-    }
-}
-
-/// What `viewer` is told of the other side of each of its open threads
-/// (docs/v2-additions.md, "Who is listening"): `{with: {thread: (listening,
-/// active_now)}}`, only for the threads that have a status. From memory; a
-/// lockdown hides it as it hides presence, a block does not.
-pub fn status_view(hub: &Hub, viewer: &str) -> StatusView {
-    let mut view = StatusView::new();
-    for (peer, name) in hub.threads.of(viewer).iter() {
-        if let Some(s) = status_of(hub, viewer, peer, name) {
-            view.entry(peer.clone()).or_default().insert(name.clone(), s);
-        }
-    }
-    view
-}
-
-/// The status `viewer` is told of `peer`'s side of their OPEN thread `name`.
-pub fn status_of(hub: &Hub, viewer: &str, peer: &str, name: &str) -> Option<(bool, bool)> {
-    if peer != viewer && hub.lockdown.closed_to(peer, std::slice::from_ref(&viewer.to_string())) {
-        return None;
-    }
-    hub.presence.thread_status(peer, viewer, name)
-}
-
-pub type StatusView = std::collections::BTreeMap<String, std::collections::BTreeMap<String, (bool, bool)>>;
-
-pub fn status_json(s: (bool, bool)) -> Value {
-    json!({ "listening": s.0, "active_now": s.1 })
-}
-
-pub fn view_json(view: &StatusView) -> Value {
-    Value::Object(view.iter().map(|(peer, threads)| (peer.clone(), Value::Object(threads.iter().map(|(t, s)| (t.clone(), status_json(*s))).collect()))).collect())
 }
 
 #[cfg(test)]
@@ -605,75 +620,5 @@ mod tests {
         for bad in [json!("x"), json!("-1"), json!("+1"), json!("1.5"), json!(5), json!(true), Value::Null, json!("9".repeat(19))] {
             assert!(parse_cursor(&bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn the_mirror_keeps_both_sides_sorted() {
-        let open = Open::default();
-        open.set("a", "b", "zeta", (1, 1), true);
-        open.set("a", "b", "alpha", (2, 1), true);
-        open.set("a", "c", "mid", (3, 1), true);
-        open.set("a", "a", "notes", (4, 1), true);
-        open.set("a", "b", "alpha", (2, 1), true); // twice changes nothing
-        let pairs = |who: &str| open.of(who).iter().map(|(p, n)| format!("{p}/{n}")).collect::<Vec<_>>();
-        assert_eq!(pairs("a"), ["a/notes", "b/alpha", "b/zeta", "c/mid"]);
-        assert_eq!(pairs("b"), ["a/alpha", "a/zeta"]);
-        open.set("a", "b", "alpha", (2, 2), false);
-        open.set("a", "b", "never-there", (9, REMOVED_REV), false);
-        open.set("a", "a", "notes", (4, 2), false);
-        assert_eq!(pairs("a"), ["b/zeta", "c/mid"]);
-        assert_eq!(pairs("b"), ["a/zeta"]);
-        open.set("a", "b", "zeta", (1, 2), false);
-        assert!(open.of("b").is_empty());
-    }
-
-    /// Review 2026-12-04, MH-1: writes commit in one order and may reach the
-    /// mirror in another.
-    #[test]
-    fn the_mirror_keeps_the_newest_state_whatever_order_the_changes_arrive_in() {
-        let open = Open::default();
-        let has = |name: &str| open.of("a").iter().any(|(_, n)| n == name);
-        open.set("a", "b", "plans", (5, 1), true);
-        // closed at rev 2, reopened by a send at rev 3: the reopen gets here first
-        open.set("a", "b", "plans", (5, 3), true);
-        open.set("a", "b", "plans", (5, 2), false);
-        assert!(has("plans"), "the older close must not undo the reopen");
-        // POSITIVE CONTROL: a newer close does close it
-        open.set("a", "b", "plans", (5, 4), false);
-        assert!(!has("plans"));
-        // removed, then a state from before the removal arrives
-        open.set("a", "b", "plans", (5, 5), true);
-        open.set("a", "b", "plans", (5, REMOVED_REV), false);
-        open.set("a", "b", "plans", (5, 6), true);
-        assert!(!has("plans"), "nothing reopens a removed thread");
-        // a thread made later under the same name is another, newer one
-        open.set("a", "b", "plans", (8, 1), true);
-        assert!(has("plans"));
-    }
-
-    /// Review 2026-12-04, MH-1: two changes to one address's list at the same
-    /// moment both stay.
-    #[test]
-    fn the_mirror_loses_no_change_made_at_the_same_moment_as_another() {
-        let open = std::sync::Arc::new(Open::default());
-        let (workers, each) = (8, 200);
-        let started = std::sync::Arc::new(std::sync::Barrier::new(workers));
-        let all: Vec<_> = (0..workers)
-            .map(|w| {
-                let (open, started) = (open.clone(), started.clone());
-                std::thread::spawn(move || {
-                    started.wait();
-                    for i in 0..each {
-                        // one address ("a") in every one of them
-                        open.set("a", &format!("peer-{w}"), &format!("t-{i}"), ((w * each + i) as i64, 1), true);
-                    }
-                })
-            })
-            .collect();
-        for t in all {
-            t.join().unwrap();
-        }
-        assert_eq!(open.of("a").len(), workers * each);
-        assert!(open.of("a").windows(2).all(|p| p[0] < p[1]), "sorted, each once");
     }
 }

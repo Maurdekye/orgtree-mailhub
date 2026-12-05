@@ -391,11 +391,18 @@ async fn an_agent_session_was_last_active_when_it_last_sent() {
     w.sees_active(&hub, &bot, false).await;
     println!("  ok  it sent to anyone: active_at = that message's time; never in active");
 
-    // a person's or an org's sends don't touch theirs
+    // v2.8.0 (client_kinds): sending monotonically advances active_at for any
+    // non-invisible kind (a person too), and stays held while Invisible.
     let r = post(&hub, &wes, "/api/send", json!({ "to": other.0, "body": "hi" })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
-    assert_eq!(roster_row(&hub, &other, &wes.0).await["active_at"], Value::Null);
-    println!("  ok  a person's send leaves their active_at alone (it is their devices' use)");
+    let wes_sent = at(&r.json()["received_at"]);
+    assert_eq!(at(&roster_row(&hub, &other, &wes.0).await["active_at"]), wes_sent);
+    assert_eq!(post(&hub, &wes, "/api/status", json!({ "status": "invisible" })).await.code(), 200);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let r = post(&hub, &wes, "/api/send", json!({ "to": other.0, "body": "quiet" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    assert_eq!(at(&roster_row(&hub, &other, &wes.0).await["active_at"]), wes_sent, "Invisible holds active_at on send");
+    println!("  ok  sending monotonically advances active_at for all non-invisible kinds");
 }
 
 #[tokio::test]
@@ -518,7 +525,7 @@ async fn the_times_hold_across_a_restart() {
 }
 
 #[tokio::test]
-async fn only_an_org_says_it_and_its_clock_is_corrected() {
+async fn any_kind_says_active_and_clock_is_corrected() {
     let pg = TestPg::start();
     let url = pg.fresh_db("hubseenkinds").await;
     let data = data_dir("seen-kinds");
@@ -530,13 +537,20 @@ async fn only_an_org_says_it_and_its_clock_is_corrected() {
     let wes = register(&hub, "wes", "person").await;
     let mut w = Watcher::new(&wes);
     let (_b, _p) = (park_poll(&hub, &bot), park_poll(&hub, &pat));
+    // v2.8.0 (client_kinds): every kind can declare active / active_at symmetrically
     for who in [&bot, &pat] {
         let a = say(&hub, who, json!({ "busy": false, "active": true, "active_at": "2026-11-24T11:00:00.000Z" })).await;
-        assert_eq!(a, json!({ "slug": who.0, "busy": false, "dnd": false }), "not taken, not answered");
+        assert_eq!(
+            (a["active"].clone(), a["active_at"].clone()),
+            (json!(true), json!("2026-11-24T11:00:00.000Z")),
+            "symmetric presence report for all kinds: {a}"
+        );
+        w.sees_active(&hub, who, true).await;
+        assert_eq!(roster_row(&hub, &wes, &who.0).await["active_at"], json!("2026-11-24T11:00:00.000Z"));
+        say(&hub, who, json!({ "busy": false, "active": false })).await;
         w.sees_active(&hub, who, false).await;
-        assert_eq!(roster_row(&hub, &wes, &who.0).await["active_at"], Value::Null);
     }
-    println!("  ok  an agent session or a person saying active/active_at: ignored");
+    println!("  ok  every kind (agent, person, agent/org) can declare active/active_at symmetrically");
 
     // an hour ahead: moved back by the hour, not merely clamped to now (times
     // only move on here: an org's never goes back)
@@ -597,23 +611,26 @@ async fn the_upgrade_fills_last_active_from_what_the_hub_has() {
     drop(first);
 
     // the database as a 2.5.1 hub left it: Ivy went Invisible an hour ago and
-    // kept using the app since; schema 14, no active_at
+    // kept using the app since; schema 14, no active_at, legacy kind values
     let sql = sql_client(&url).await;
     sql.batch_execute(&format!(
         "UPDATE identities SET status_since = now() - interval '1 hour' WHERE slug = '{ivy}';
+         UPDATE identities SET kind = 'chat' WHERE slug = '{bot}';
+         UPDATE identities SET kind = 'org' WHERE slug = '{acme}';
          UPDATE devices SET active_until = now() - interval '2 minutes' WHERE slug IN ('{ivy}', '{pat}');
+         ALTER TABLE messages DROP COLUMN IF EXISTS seen_at;
          DROP TABLE thread_log;
          DROP TABLE threads;
          ALTER TABLE messages DROP COLUMN thread_n;
          ALTER TABLE mailbox_heads DROP COLUMN thread_seq;
          ALTER TABLE device_push DROP COLUMN threads;
-         ALTER TABLE identities DROP COLUMN name_at, DROP COLUMN about_at, DROP COLUMN language_at;
+         ALTER TABLE identities DROP COLUMN IF EXISTS kind_at, DROP COLUMN name_at, DROP COLUMN about_at, DROP COLUMN language_at;
          DROP TABLE lockdown_allow;
          DROP TABLE lockdowns;
          DROP TABLE blocks;
          ALTER TABLE identities DROP COLUMN active_at;
          UPDATE hub_meta SET v = to_jsonb(14) WHERE k = 'schema_version';",
-        ivy = ivy.0, pat = pat.0
+        ivy = ivy.0, pat = pat.0, bot = bot.0, acme = acme.0
     ))
     .await
     .unwrap();
@@ -630,10 +647,14 @@ async fn the_upgrade_fills_last_active_from_what_the_hub_has() {
     let ms = |a: DateTime<Utc>, b: DateTime<Utc>| (a - b).num_milliseconds().abs();
     assert!(ms(at(&row(pat.0.clone()).await["active_at"]), pat_until) <= 1, "a person: their devices' last use");
     assert!(ms(at(&row(ivy.0.clone()).await["active_at"]), ivy_since) <= 1, "an Invisible person: never later than when they chose it");
-    assert!(ms(at(&row(bot.0.clone()).await["active_at"]), sent) <= 1, "an agent session: its last message sent");
-    assert_eq!(row(acme.0.clone()).await["active_at"], Value::Null, "an org: until its engine says it");
+    let bot_row = row(bot.0.clone()).await;
+    assert!(ms(at(&bot_row["active_at"]), sent) <= 1, "an agent session: its last message sent");
+    assert_eq!(bot_row["kind"], json!("agent"), "schema 21 migrated legacy chat -> agent");
+    let acme_row = row(acme.0.clone()).await;
+    assert_eq!(acme_row["active_at"], Value::Null, "an org: until its engine says it");
+    assert_eq!(acme_row["kind"], json!("agent/org"), "schema 21 migrated legacy org -> agent/org");
     assert_eq!(row(wes.0.clone()).await["active_at"], Value::Null, "a person with no device ever in use: none");
-    println!("  ok  schema 15 fills active_at: people from their devices (Invisible held), sessions from their sends");
+    println!("  ok  schema 15 fills active_at and schema 21 migrates legacy kinds");
     let moved: Vec<String> = sql
         .query("SELECT slug FROM identities WHERE roster_seq > $1 ORDER BY slug", &[&seq])
         .await
@@ -641,8 +662,8 @@ async fn the_upgrade_fills_last_active_from_what_the_hub_has() {
         .iter()
         .map(|r| r.get(0))
         .collect();
-    let mut want = vec![pat.0.clone(), ivy.0.clone(), bot.0.clone()];
+    let mut want = vec![pat.0.clone(), ivy.0.clone(), bot.0.clone(), acme.0.clone()];
     want.sort();
-    assert_eq!(moved, want, "each row filled is sent again to devices that hold a roster cursor");
+    assert_eq!(moved, want, "each row filled or migrated is sent again to devices that hold a roster cursor");
     println!("  ok  the rows it fills move to the head of the roster's change log");
 }

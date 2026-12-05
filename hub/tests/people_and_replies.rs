@@ -42,21 +42,30 @@ async fn people_and_replies() {
     std::fs::create_dir_all(&data).unwrap();
     let hub = hub(&url, &data, &[]).await;
 
-    // ------------------------------------------------------------- G2 kinds
+    // ------------------------------------------------------------- G2 / v2.8.0 kinds
     let ann = new_id("ann");
     let r = register(&hub, &ann, json!({ "kind": "person" })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
     assert_eq!(row(&r.json()["roster"], &ann.0)["kind"], "person");
-    let again = register(&hub, &ann, json!({ "kind": "chat" })).await;
-    assert_eq!(row(&again.json()["roster"], &ann.0)["kind"], "person", "the kind changed on re-registration");
-    for (asked, stored) in [("chat", "chat"), ("PERSON", "org"), ("people", "org"), ("org", "org")] {
+    // Re-registering without `kind` keeps stored kind; non-empty `kind` updates it
+    let again = register(&hub, &ann, json!({})).await;
+    assert_eq!(row(&again.json()["roster"], &ann.0)["kind"], "person", "omitted kind changed stored kind");
+    for (asked, stored) in [
+        ("chat", "agent"),
+        ("PERSON", "person"),
+        ("people", "people"),
+        ("org", "agent/org"),
+        ("agent/org", "agent/org"),
+        ("agent/worker", "agent/worker"),
+        ("chat/sub", "agent/sub"),
+        ("org/team", "agent/org/team"),
+    ] {
         let o = new_id("k");
         let r = register(&hub, &o, json!({ "kind": asked })).await;
+        assert_eq!(r.code(), 200, "kind {asked:?}: {}", r.text());
         assert_eq!(row(&r.json()["roster"], &o.0)["kind"], stored, "kind {asked:?}");
     }
-    // the one change of kind: a chat that registers again as a person (a
-    // Hubchat person registered as a chat on a v1 hub). A device syncing
-    // elsewhere sees the change; nothing else changes kind.
+    // Kind updates on re-registration propagate to syncing devices
     let watcher = new_id("watcher");
     register(&hub, &watcher, json!({ "kind": "org" })).await;
     let sync = |cursor: Value| {
@@ -73,26 +82,24 @@ async fn people_and_replies() {
         }
     }
     let pat = new_id("pat");
-    assert_eq!(row(&register(&hub, &pat, json!({ "kind": "chat" })).await.json()["roster"], &pat.0)["kind"], "chat");
+    assert_eq!(row(&register(&hub, &pat, json!({ "kind": "chat" })).await.json()["roster"], &pat.0)["kind"], "agent");
     let s = sync(cursor.clone()).await;
     cursor = s["cursor"].clone();
     let up = register(&hub, &pat, json!({ "kind": "person" })).await;
     assert_eq!(up.code(), 200, "{}", up.text());
-    assert_eq!(row(&up.json()["roster"], &pat.0)["kind"], "person", "a chat did not become a person");
-    let seen = sync(cursor).await;
+    assert_eq!(row(&up.json()["roster"], &pat.0)["kind"], "person", "agent did not update to person");
+    let seen = sync(cursor.clone()).await;
+    cursor = seen["cursor"].clone();
     assert_eq!(row(&seen["roster"], &pat.0)["kind"], "person", "a syncing device missed the change: {seen}");
-    assert_eq!(row(&register(&hub, &pat, json!({ "kind": "chat" })).await.json()["roster"], &pat.0)["kind"], "person", "a person became a chat");
-    for (first, then) in [("org", "person"), ("org", "chat"), ("chat", "org"), ("person", "org")] {
-        let o = new_id("k2");
-        register(&hub, &o, json!({ "kind": first })).await;
-        let r = register(&hub, &o, json!({ "kind": then })).await;
-        assert_eq!(row(&r.json()["roster"], &o.0)["kind"], first, "{first} became {then}");
-    }
+    let back = register(&hub, &pat, json!({ "kind": "agent/helper" })).await;
+    assert_eq!(row(&back.json()["roster"], &pat.0)["kind"], "agent/helper");
+    let seen2 = sync(cursor).await;
+    assert_eq!(row(&seen2["roster"], &pat.0)["kind"], "agent/helper", "syncing device missed kind update");
     let ui = Call::new("GET", "/ui/data").send(&hub).await.json();
     assert_eq!(row(&ui["orgs"], &ann.0)["kind"], "person");
     let page = Call::new("GET", "/").send(&hub).await.text();
-    assert!(page.contains("k-person"), "the hub's page does not style the person kind");
-    println!("  ok  person kind: registered, fixed at the first registration but for chat -> person (seen by sync), shown in roster, /ui/data and the page");
+    assert!(page.contains("k-person") && page.contains("k-custom"), "the hub's page styles person and custom kinds");
+    println!("  ok  client kinds: canonical + aliases + custom kinds, updatable on register/profile, shown in roster, /ui/data and the page");
 
     // ----------------------------------------------------------- G2 profile
     let bob = new_id("bob");
@@ -121,8 +128,8 @@ async fn people_and_replies() {
         (json!({ "name": "n".repeat(49) }), "name is longer than 48 characters"),
         (json!({ "about": "a".repeat(201) }), "about is longer than 200 characters"),
         (json!({ "name": 5 }), "name must be a string"),
-        (json!({}), "nothing to update: give name and/or about"),
-        (json!({ "name": null }), "nothing to update: give name and/or about"),
+        (json!({}), "nothing to update: give name, about, language or kind"),
+        (json!({ "name": null }), "nothing to update: give name, about, language or kind"),
     ] {
         let r = profile(&hub, &pair(&ann.0, &ann.1), body).await;
         assert_eq!((r.code(), r.json()["detail"].clone()), (422, json!(detail)));

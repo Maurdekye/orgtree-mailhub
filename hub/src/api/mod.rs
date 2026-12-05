@@ -71,9 +71,6 @@ pub struct Hub {
     pub lockdown: crate::lockdown::Lockdowns,
     /// the open WebSocket streams (v2.5.0)
     pub streams: stream::Streams,
-    /// the open threads of each address, as the database says (v2.7.0;
-    /// `crate::threads`)
-    pub threads: crate::threads::Open,
 }
 
 pub type Resp = Response<Body>;

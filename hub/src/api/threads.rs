@@ -88,19 +88,21 @@ pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
     lock_pair(&tx, &me, &with).await?;
+    let viewer = [me.clone()];
+    let hide = with != me && hub.lockdown.closed_to(&with, &viewer);
     if let Some(existing) = threads::find(&tx, &me, &with, &name, true).await? {
         // the same create again (a lost answer): answered as the first was
         if op.is_some() && existing.op == op && existing.created_by == me {
             tx.commit().await?;
             mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
-            return ok(json!({ "thread": existing.json(&me), "created": true, "duplicate": true }));
+            return ok(json!({ "thread": existing.json_for(&me, hide), "created": true, "duplicate": true }));
         }
         refused_as_a_send(&tx, &me, &with).await?;
         // nothing is taken over silently: the caller decides what to do
         // with the thread that is there
         return Err(ApiError::Body(
             StatusCode::CONFLICT,
-            json!({ "detail": format!("a thread named '{name}' already exists with {with}"), "thread": existing.json(&me) }),
+            json!({ "detail": format!("a thread named '{name}' already exists with {with}"), "thread": existing.json_for(&me, hide) }),
         ));
     }
     refused_as_a_send(&tx, &me, &with).await?;
@@ -147,7 +149,6 @@ pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // last: this holds the two logs' heads
     threads::log_changes(&tx, vec![(lo.to_string(), made.n), (hi.to_string(), made.n)]).await?;
     tx.commit().await?;
-    hub.threads.set(lo, hi, &name, (made.n, made.rev), true);
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
     // both sides' parked calls: the other side sees it at once
     hub.presence.wake([me.as_str(), with.as_str()]);
@@ -196,17 +197,19 @@ pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if thread_ref.is_some_and(|r| r != threads::id_of(t.n)) {
         return threads::unknown(&name, &with);
     }
+    let viewer = [me.clone()];
+    let hide = with != me && hub.lockdown.closed_to(&with, &viewer);
     // already in the state asked for: nothing changes, whatever revision
     // the caller last saw
     if t.open == open {
         tx.commit().await?;
         mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
-        return ok(json!({ "thread": t.json(&me) }));
+        return ok(json!({ "thread": t.json_for(&me, hide) }));
     }
     if if_rev.is_some_and(|r| r != t.rev) {
         return Err(ApiError::Body(
             StatusCode::CONFLICT,
-            json!({ "detail": format!("the thread changed since revision {}", if_rev.unwrap_or_default()), "thread": t.json(&me) }),
+            json!({ "detail": format!("the thread changed since revision {}", if_rev.unwrap_or_default()), "thread": t.json_for(&me, hide) }),
         ));
     }
     let row = db::query_one(
@@ -222,10 +225,9 @@ pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let moved = Row::read(&row, 0);
     threads::log_changes(&tx, vec![(moved.lo.clone(), moved.n), (moved.hi.clone(), moved.n)]).await?;
     tx.commit().await?;
-    hub.threads.set(&moved.lo, &moved.hi, &moved.thread, (moved.n, moved.rev), open);
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
     hub.presence.wake([me.as_str(), with.as_str()]);
-    ok(json!({ "thread": moved.json(&me) }))
+    ok(json!({ "thread": moved.json_for(&me, hide) }))
 }
 
 /// A list position: the other address and the name of the last thread a
@@ -343,17 +345,15 @@ pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     }
     let mut list = Vec::with_capacity(page.len());
     let mut next = None;
+    let viewer = [me.clone()];
     for r in &page {
         let t = Row::read(r, 3);
         let peer: String = r.get("peer");
-        let mut v = t.json(&me);
+        let hide = peer != me && hub.lockdown.closed_to(&peer, &viewer);
+        let mut v = t.json_for(&me, hide);
+        v["active"] = json!(peer != me && !hide && hub.presence.is_thread_active(&peer, &me, &t.thread));
         v["unread"] = json!(r.get::<_, i64>("unread"));
         v["last"] = r.get::<_, Option<i64>>("last_n").and_then(|n| last.remove(&n)).unwrap_or(Value::Null);
-        // what the other side says of it; a closed thread has none
-        v["status"] = match t.open.then(|| threads::status_of(hub, &me, &peer, &t.thread)).flatten() {
-            Some(s) => threads::status_json(s),
-            None => Value::Null,
-        };
         next = Some(format!("{peer} {}", t.thread));
         list.push(v);
     }

@@ -270,9 +270,9 @@ class FakeHub:
     def route(self, method: str, path: str, q: dict, headers: dict,
               body: Any) -> Any:
         if (method, path) == ("GET", "/healthz"):
-            feats = list(_FEATURES_26) + ([] if self.old else ["threads"])
+            feats = list(_FEATURES_26) + ([] if self.old else ["threads", "client_kinds"])
             return {"ok": True, "name": self.name, "orgs": len(self.orgs),
-                    "version": "2.6.1" if self.old else "2.7.0",
+                    "version": "2.6.1" if self.old else "2.8.0",
                     "features": feats, "now": Tick.ms,
                     **({} if self.old else {"max_threads_per_pair": 500})}
         if (method, path) == ("POST", "/api/register"):
@@ -723,6 +723,7 @@ def fresh() -> None:
     os.environ.pop("MAILHUB_NAME", None)
     hubtool._THREAD_CURSORS.clear()
     hubtool._THREAD_HUBS.clear()
+    hubtool._CLIENT_KINDS_HUBS.clear()
     with hubtool._RC_LOCK:
         hubtool._RC_RETRY.clear()
     for hub in HUBS:
@@ -1790,17 +1791,11 @@ def sec_threads() -> None:
             hub.add(PAL, kind="person")
         return me
 
-    def _the_list_and_its_status_words():
+    def _the_list_and_its_rows():
         me = setup("lister")
-        for name, said in (("a-active", (True, False)),
-                           ("b-active-now", (True, True)),
-                           ("c-inactive", (False, False)),
-                           ("d-inactive-busy", (False, True)),
-                           ("e-says-nothing", None),
-                           ("f-closed", (True, True))):
+        for name in ("a-active", "b-active-now", "c-inactive", "d-inactive-busy",
+                     "e-says-nothing", "f-closed"):
             NEW.create(me, PEER, name)
-            if said:
-                NEW.report(PEER, me, name, *said)
         NEW.set_state(me, PEER, "f-closed", "closed")
         NEW.create(PAL, me, "with-a-person")
         NEW.send(PEER, me, "one", thread="a-active")
@@ -1809,14 +1804,13 @@ def sec_threads() -> None:
         NEW.requests.clear()
         out = tool("hub_threads")
         assert bare(out["threads"]) == [
-            {"with": PEER, "thread": "a-active", "state": "open", "unread": 2,
-             "status": "active"},
+            {"with": PEER, "thread": "a-active", "state": "open", "unread": 2},
             {"with": PEER, "thread": "b-active-now", "state": "open",
-             "unread": 0, "status": "active now"},
+             "unread": 0},
             {"with": PEER, "thread": "c-inactive", "state": "open",
-             "unread": 0, "status": "inactive"},
+             "unread": 0},
             {"with": PEER, "thread": "d-inactive-busy", "state": "open",
-             "unread": 0, "status": "inactive, active now"},
+             "unread": 0},
             {"with": PEER, "thread": "e-says-nothing", "state": "open",
              "unread": 0},
             {"with": PEER, "thread": "f-closed", "state": "closed",
@@ -1829,16 +1823,22 @@ def sec_threads() -> None:
             and "more" not in out, out
         assert tool("hub_threads", action="list") == out
         assert tool("hub_threads", action="LIST ") == out
-        # a closed thread has no status, whatever a hub says of it
-        found: dict = {}
-        hubtool._thread_row(found, {"with": PEER, "thread": "x", "unread": 0,
-                                    "state": "closed", "status": {
-                                        "listening": True, "active_now": True}},
-                            NEW_URL)
-        assert found[(PEER, "x")]["status"] == "", found
-    check("threads · list: with, thread, state, unread and the status in "
-          "words (active, active now, inactive, \"inactive, active now\", or "
-          "none)", _the_list_and_its_status_words)
+    check("threads · list: with, thread, state and unread (retired status "
+          "never emitted)", _the_list_and_its_rows)
+
+    def _register_kind_follows_hub_features():
+        fresh()
+        d = hubtool._ident("feature-kind")
+        d["hubs"] = [NEW.url, OLD.url]
+        hubtool._save_ident(str(d["name"]), d)
+        out = hubtool.register("feature-kind")
+        assert "error" not in out, out
+        new_reg = calls(NEW, "/api/register")[0]["json"]
+        old_reg = calls(OLD, "/api/register")[0]["json"]
+        assert new_reg["kind"] == "agent", new_reg
+        assert old_reg["kind"] == "chat", old_reg
+    check("client_kinds · hubtool registers as `agent` on client_kinds hubs "
+          "and `chat` on older hubs", _register_kind_follows_hub_features)
 
     def _the_list_narrowed():
         me = setup("narrower")
@@ -1938,7 +1938,7 @@ def sec_threads() -> None:
             {"with": PEER, "thread": "only-local", "state": "open",
              "unread": 0, "hub": LOCAL_URL},
             {"with": PEER, "thread": "shared", "state": "open", "unread": 3,
-             "status": "active", "hubs": [LOCAL_URL, NEW_URL]},
+             "hubs": [LOCAL_URL, NEW_URL]},
             {"with": PAL, "thread": "only-new", "state": "open", "unread": 0,
              "hub": NEW_URL}], out["threads"]
         closed = tool("hub_threads", state="closed")

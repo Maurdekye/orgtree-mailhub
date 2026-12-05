@@ -1,5 +1,41 @@
 # Mail hub development invariants
 
+- 2026-12-05: Symmetric client kinds (feature `client_kinds`, 2.8.0, schema 21;
+  docs/v2-additions.md "Symmetric client kinds").
+  - `hub/src/kinds.rs` owns all kind validation, legacy alias translation
+    (`chat` -> `agent`, `chat/<X>` -> `agent/<X>`, `org` -> `agent/org`,
+    `org/<X>` -> `agent/org/<X>`, empty -> `agent/org` on first register), and
+    `base_kind` (`person` | `agent` | `None` for custom). 1..=64 printable
+    Unicode chars, no control/bidi chars, original case preserved, empty
+    built-in subtype suffix returns 422.
+  - Every hub capability is symmetric across all kinds: profile pictures,
+    `POST /api/status` (including `invisible`/`dnd`), `POST /api/devices/active`
+    (auto-busy after `BUSY_AFTER` is behavior-based on non-empty `fronts`, never
+    `kind`), `POST /api/presence` (`busy`/`dnd`/`active`/`active_at`), monotonic
+    `active_at` on send while not `invisible`, `POST /api/profile` (`language`,
+    `kind` with LWW `kind_at`), and uniform untimed re-register (`profile_times`).
+  - Only `translate::plan` inspects `base_kind`: when `translate_agents` is off,
+    skip if sender or recipient has base `"agent"`; when on, translate any pair
+    whose recipient has a language differing from sender's (or hub default).
+  - Per-thread `thread_status` (`listening` / Active / Inactive) is retired:
+    incoming `thread_status` on `POST /api/presence` is silently ignored and
+    never stored or emitted; `hub.threads` open-thread mirror is removed.
+    Contact-level `active`/`active_now`/`active_at` remains symmetric across
+    all kinds, and per-thread `active` + `active_at` (`threads.lo_active_at` /
+    `hi_active_at`, `POST /api/devices/active {thread}`, `POST /api/presence
+    {thread_active}`, `POST /api/threads/send`, sync/poll `thread_active`)
+    carries per-thread "active now" / "last seen" info symmetrically across all
+    kinds (respecting Invisible and lockdown).
+  - `hubtool.py` checks `/healthz` `client_kinds` to register `"agent"` (legacy
+    `"chat"` on older hubs). Custom tools/protocols are recommended to declare a
+    custom type or `agent/` subtype.
+  [decided: user 2026-12-05 mb1f535a26edd, me0818eca230a, m6173643b3444,
+  m22d21ea713c3, mb8fae315bc1f, m2306bbc4a625, m28cbae2d4c1e via Orgtree docket
+  hub-client-kinds-fully-symmetric-features-free-f; verified: hub/src/kinds.rs,
+  api/mail.rs, api/pictures.rs, api/sync.rs, api/threads.rs, presence.rs,
+  profile_times.rs, threads.rs, translate.rs, migrations/0021_client_kinds.sql,
+  hubtool.py, static/index.html; tests/client_kinds.rs]
+
 - 2026-12-03: Threads (feature `threads`, 2.7.0, schema 19;
   docs/v2-additions.md "Threads", the contract Hubchat 1.6 and Orgtree 4.9
   build against). A thread is `(the two addresses with their owner

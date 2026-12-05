@@ -192,21 +192,27 @@ pub async fn plan(tx: &impl GenericClient, hub: &Hub, from: &str, to: &str, n: i
     if !s.enabled || from == to || body.trim().is_empty() {
         return Ok(false);
     }
-    let Some(reader) = db::query_opt(tx, "SELECT language FROM identities WHERE slug = $1 AND kind = 'person'", &[&to]).await? else {
+    let Some(reader) = db::query_opt(tx, "SELECT kind, language FROM identities WHERE slug = $1", &[&to]).await? else {
         return Ok(false);
     };
-    let Some(lang) = reader.get::<_, Option<String>>(0) else { return Ok(false) };
-    // only a person's mail, unless the owner lets agents' (org and chat
-    // addresses) be translated too; a sender without a language of their own
-    // is taken to write in the hub's default
+    let recipient_kind: String = reader.get(0);
+    let Some(lang) = reader.get::<_, Option<String>>(1).filter(|l| !l.is_empty()) else {
+        return Ok(false);
+    };
+    // v2.8.0 (client_kinds): any address can set a reading language. When
+    // `translate_agents` is off, skip if either sender or recipient has base
+    // type "agent" (agents read any language and write in their recipient's
+    // language directly); when `translate_agents` is on, translate regardless.
+    // A sender without a chosen language is taken to write in the hub's default.
     let sender = db::query_opt(tx, "SELECT kind, language FROM identities WHERE slug = $1", &[&from]).await?;
-    let person = sender.as_ref().is_some_and(|r| r.get::<_, String>(0) == "person");
-    if !person && !s.translate_agents {
+    let recipient_is_agent = crate::kinds::base_kind(&recipient_kind) == Some("agent");
+    let sender_is_agent = sender.as_ref().is_some_and(|r| crate::kinds::base_kind(&r.get::<_, String>(0)) == Some("agent"));
+    if !s.translate_agents && (sender_is_agent || recipient_is_agent) {
         return Ok(false);
     }
     let source = sender
-        .filter(|_| person)
         .and_then(|r| r.get::<_, Option<String>>(1))
+        .filter(|l| !l.is_empty())
         .unwrap_or_else(|| s.default_language.clone());
     if primary(&source) == primary(&lang) {
         return Ok(false);

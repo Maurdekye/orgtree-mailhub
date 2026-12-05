@@ -27,6 +27,7 @@ pub mod clock;
 pub mod config;
 pub mod db;
 pub mod import;
+pub mod kinds;
 pub mod log;
 pub mod presence;
 pub mod profile_times;

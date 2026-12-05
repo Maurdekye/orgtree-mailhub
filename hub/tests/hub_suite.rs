@@ -259,9 +259,19 @@ async fn sec_register(t: &mut Tally, c: &Ctx) {
 
     t.check("re-registering with the right secret refreshes the display fields", async {
         let (slug, secret) = c.new_org("Before", "old blurb").await;
+        // v2.8.0 (client_kinds): untimed re-register only fills empty org_name/blurb
+        // uniformly across all kinds (no org carveout); timed re-register refreshes them.
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let r = Call::new("POST", "/api/register")
             .auth(pair(&slug, &secret))
-            .json(json!({ "slug": slug, "org_name": "After", "username": "renamed", "blurb": "new blurb" }))
+            .json(json!({
+                "slug": slug,
+                "org_name": "After",
+                "username": "renamed",
+                "blurb": "new blurb",
+                "name_at": now_ms,
+                "about_at": now_ms
+            }))
             .send(&c.hub)
             .await;
         ensure!(r.code() == 200, "{}", r.text());

@@ -293,7 +293,7 @@ pub async fn import(db: &Db, sqlite: &Path, blob_dir: &Path, mode: Mode) -> Resu
                     cols.2.push(t.clean("org_name", r.org_name));
                     cols.3.push(t.clean("username", r.username));
                     cols.4.push(t.clean("blurb", r.blurb));
-                    cols.5.push(if r.kind.is_empty() { "org".into() } else { t.clean("kind", r.kind) });
+                    cols.5.push(crate::kinds::normalize_stored(&t.clean("kind", r.kind)));
                     reg.push(t.time("registered_at", r.registered_at).unwrap_or(now));
                     seen.push(t.time("last_seen", r.last_seen));
                 }

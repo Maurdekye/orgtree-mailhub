@@ -13,6 +13,7 @@
     --ink: #cccccc; --ink-strong: #e8e8e8; --dim: #9d9d9d;
     --line: #3c3c3c; --line-soft: #2b2b2b;
     --accent: #d97757; --ok: #6fd377; --bad: #f14c4c; --sky: #7cc0ff;
+    --custom: #c09cf7;
     --mono: Consolas, 'Cascadia Mono', 'Courier New', monospace;
   }
   * { box-sizing: border-box; }
@@ -33,17 +34,19 @@
          border-left: 3px solid transparent; }
   .org:hover { background: var(--panel-2); }
   .org.current { background: var(--panel-2); outline: 1px solid var(--line); }
-  /* FR-11: kind is the color axis — an org row wears the terracotta accent,
-     an independently connected CHAT wears sky, so the two kinds read apart
-     at a glance even inside one client's group */
+  /* kind is the color axis — agent/org wears terracotta, agent wears sky,
+     person stays neutral, and custom kinds wear violet with a dashed annotation border */
   .org.k-org { border-left-color: var(--accent); }
-  .org.k-chat { border-left-color: var(--sky); }
-  /* v2 (G2): a PERSON stays neutral, as in Hubchat */
+  .org.k-agent, .org.k-chat { border-left-color: var(--sky); }
   .org.k-person { border-left-color: var(--line); }
+  .org.k-custom { border-left: 3px dashed var(--custom); }
   .kindtag { font-size: 9.5px; border: 1px solid var(--line);
              border-radius: 8px; padding: 0 5px; color: var(--sky);
              flex: none; }
+  .kindtag.k-org { color: var(--accent); }
   .kindtag.k-person { color: var(--dim); }
+  .kindtag.k-custom { color: var(--custom); border: 1px dashed var(--custom);
+                      background: rgba(192, 156, 247, 0.12); }
   /* FR-11: one header per CLIENT (the slug's username part) — grouping is
      spatial, color is spent on org-vs-chat. The header is also a FILTER
      (user spec 2026-08-05): clicking it shows every mail touching any of
@@ -245,17 +248,31 @@ async function refresh () {
     // members in both states appears in both sections; its header filters
     // the same either way.
     const fold = (s) => String(s || '').toLowerCase().replace(/_/g, '-')
+    const parseKind = (raw) => {
+      const s = String(raw || '').trim()
+      if (!s) return { cls: 'org', tag: '' }
+      const lc = s.toLowerCase()
+      if (lc === 'org' || lc === 'agent/org') return { cls: 'org', tag: '' }
+      if (lc.startsWith('agent/org/')) return { cls: 'org', tag: s.slice(10).trim() }
+      if (lc.startsWith('org/')) return { cls: 'org', tag: s.slice(4).trim() }
+      if (lc === 'agent' || lc === 'chat') return { cls: 'agent', tag: 'agent' }
+      if (lc.startsWith('agent/')) return { cls: 'agent', tag: s.slice(6).trim() || 'agent' }
+      if (lc.startsWith('chat/')) return { cls: 'agent', tag: s.slice(5).trim() || 'agent' }
+      if (lc === 'person') return { cls: 'person', tag: 'person' }
+      if (lc.startsWith('person/')) return { cls: 'person', tag: s.slice(7).trim() || 'person' }
+      return { cls: 'custom', tag: s }
+    }
     const orgRow = (o) => {
       const parts = o.slug.split('.')
       const fp = parts.length > 2 ? parts.pop() : ''
-      const kind = o.kind === 'chat' || o.kind === 'person' ? o.kind : 'org'
-      return '<div class="org k-' + kind
+      const k = parseKind(o.kind)
+      return '<div class="org k-' + k.cls
         + (filter === o.slug ? ' current' : '')
         + '" onclick="pick(\'' + esc(o.slug) + '\')">'
         + '<span class="dot' + (o.online ? ' on' : '') + '"></span>'
         + '<span><div class="slug">' + esc(parts.join('.'))
         + ' <span class="fp">·' + esc(fp) + '</span>'
-        + (kind !== 'org' ? ' <span class="kindtag k-' + kind + '">' + kind + '</span>' : '')
+        + (k.tag ? ' <span class="kindtag k-' + k.cls + '" title="' + esc(o.kind || 'agent/org') + '">' + esc(k.tag) + '</span>' : '')
         + '</div>'
         + '<div class="last">' + (o.online ? 'online' : ago(o.last_seen))
         + (o.blurb ? ' · ' + esc(o.blurb) : '') + '</div></span>'

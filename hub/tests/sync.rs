@@ -219,7 +219,7 @@ async fn every_device_gets_everything() {
     let dee = register(&hub, "dee", "chat").await;
     let (a, woke) = t.await.unwrap();
     assert_eq!(a["roster"].as_array().unwrap().iter().map(|r| r["slug"].clone()).collect::<Vec<_>>(), [json!(dee.0)]);
-    assert_eq!(a["roster"][0]["kind"], "chat");
+    assert_eq!(a["roster"][0]["kind"], "agent");
     let join_ms = woke.duration_since(sent).as_millis();
     laptop = a["cursor"].clone();
 
