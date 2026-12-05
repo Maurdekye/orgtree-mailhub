@@ -366,3 +366,101 @@ async fn replacement_owner_never_receives_old_owners_live_thread_active() {
     alice_poll.abort();
     carol_poll.abort();
 }
+
+async fn roster_active_at(hub: &Arc<Hub>, who: &Id, target: &str) -> Value {
+    let r = Call::new("GET", "/api/roster").auth(pair(&who.0, &who.1)).send(hub).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    r.json()["roster"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["slug"] == json!(target))
+        .unwrap_or_else(|| panic!("{target} not in roster: {}", r.text()))["active_at"]
+        .clone()
+}
+
+#[tokio::test]
+async fn invisible_disconnect_never_advances_contact_or_thread_active_at() {
+    let (_pg, hub, _url) = test_hub("hubstainv").await;
+    let ann = register(&hub, "ann", "person").await;
+    let org = register(&hub, "org", "agent/org").await;
+    create(&hub, &ann, &org.0, "work").await;
+
+    let org_poll = park_poll(&hub, &org);
+    assert_eq!(
+        post(
+            &hub,
+            &org,
+            "/api/presence",
+            json!({
+                "busy": false,
+                "active": true,
+                "thread_active": { &ann.0: { "work": { "active": true } } }
+            }),
+        )
+        .await
+        .code(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // Go Invisible while declaring contact + thread active: frozen at T1
+    assert_eq!(post(&hub, &org, "/api/status", json!({ "status": "invisible" })).await.code(), 200);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let frozen_contact = roster_active_at(&hub, &ann, &org.0).await;
+    let frozen_thread = list_row(&hub, &ann, &org.0, "work").await["active_at"].clone();
+    assert!(frozen_contact.is_string(), "going invisible while active should stamp contact active_at: {frozen_contact}");
+    assert!(frozen_thread.is_string(), "going invisible while active should stamp thread active_at: {frozen_thread}");
+
+    // Sleep so wall clock advances measurably, then go offline while still Invisible
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    org_poll.abort();
+    let _ = org_poll.await;
+    hub.presence.advance(HANG_UP_GRACE + PRESENCE_WINDOW + Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(
+        roster_active_at(&hub, &ann, &org.0).await,
+        frozen_contact,
+        "offline while Invisible leaked disconnect time into contact active_at"
+    );
+    assert_eq!(
+        list_row(&hub, &ann, &org.0, "work").await["active_at"],
+        frozen_thread,
+        "offline while Invisible leaked disconnect time into thread active_at"
+    );
+
+    // Reconnect while still Invisible, declare active again, then disconnect again: must still stay frozen
+    let org_poll2 = park_poll(&hub, &org);
+    assert_eq!(
+        post(
+            &hub,
+            &org,
+            "/api/presence",
+            json!({
+                "busy": false,
+                "active": true,
+                "thread_active": { &ann.0: { "work": { "active": true } } }
+            }),
+        )
+        .await
+        .code(),
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    org_poll2.abort();
+    let _ = org_poll2.await;
+    hub.presence.advance(HANG_UP_GRACE + PRESENCE_WINDOW + Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(
+        roster_active_at(&hub, &ann, &org.0).await,
+        frozen_contact,
+        "activity while already Invisible leaked disconnect time into contact active_at"
+    );
+    assert_eq!(
+        list_row(&hub, &ann, &org.0, "work").await["active_at"],
+        frozen_thread,
+        "activity while already Invisible leaked disconnect time into thread active_at"
+    );
+}
