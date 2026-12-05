@@ -721,3 +721,314 @@ async fn self_threads_omit_activity_consistently_across_list_and_sync() {
     let news = sync["threads"]["changes"].as_array().unwrap().iter().find(|c| c["thread"] == json!("notes")).unwrap();
     assert!(news.get("active_at").is_none(), "self-thread sync row must omit active_at: {news}");
 }
+
+#[tokio::test]
+async fn parked_poll_and_sync_never_leak_after_address_turnover() {
+    let (_pg, hub, _url) = test_hub("hubstaturnover").await;
+    let alice = register(&hub, "alice", "agent/org").await;
+    let dan = register(&hub, "dan", "agent/org").await;
+    let alice_poll = park_poll(&hub, &alice);
+
+    // 1. Single-slug parked poll: bob_old parks, unregisters, bob_new registers
+    //    and creates a live thread with alice. bob_old's parked poll must be
+    //    discarded (401) and never receive bob_new's thread names.
+    let bob_slug = format!("bob.turn.{}", token_hex3());
+    let bob_old = (bob_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob_old.0, &bob_old.1))
+        .json(json!({ "slug": bob_old.0, "org_name": "bob-old", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+
+    let h_poll = hub.clone();
+    let bob_old_clone = bob_old.clone();
+    let parked_single = tokio::spawn(async move {
+        Call::new("POST", "/api/poll?wait=5")
+            .auth(pair(&bob_old_clone.0, &bob_old_clone.1))
+            .json(json!({ "threads": { &bob_old_clone.0: "" } }))
+            .send(&h_poll)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    assert_eq!(post(&hub, &bob_old, "/api/unregister", json!({})).await.code(), 200);
+    let bob_new = (bob_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob_new.0, &bob_new.1))
+        .json(json!({ "slug": bob_new.0, "org_name": "bob-new", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    create(&hub, &alice, &bob_new.0, "secret-turnover").await;
+    assert_eq!(
+        post(&hub, &alice, "/api/presence", json!({ "busy": false, "thread_active": { &bob_new.0: { "secret-turnover": { "active": true } } } })).await.code(),
+        200
+    );
+
+    let resp = tokio::time::timeout(Duration::from_secs(6), parked_single)
+        .await
+        .expect("parked single-slug poll timed out")
+        .unwrap();
+    assert_eq!(
+        resp.code(),
+        401,
+        "parked poll for turned-over owner must be discarded (401), got {}: {}",
+        resp.code(),
+        resp.text()
+    );
+    assert!(
+        !resp.text().contains("secret-turnover"),
+        "parked poll leaked replacement owner's thread name: {}",
+        resp.text()
+    );
+
+    // 2. Multiplexed parked poll (bob_old2 + dan): bob_old2 turns over to bob_new2
+    //    while dan stays valid. The poll must drop bob and answer only for dan.
+    let bob2_slug = format!("bob2.turn.{}", token_hex3());
+    let bob2_old = (bob2_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob2_old.0, &bob2_old.1))
+        .json(json!({ "slug": bob2_old.0, "org_name": "bob2-old", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+
+    let h_mux = hub.clone();
+    let mux_auth = format!("{} {}", pair(&bob2_old.0, &bob2_old.1), pair(&dan.0, &dan.1));
+    let bob2_slug_clone = bob2_slug.clone();
+    let dan_slug_clone = dan.0.clone();
+    let parked_mux = tokio::spawn(async move {
+        Call::new("POST", "/api/poll?wait=5")
+            .auth(mux_auth)
+            .json(json!({ "threads": { &bob2_slug_clone: "", &dan_slug_clone: "" } }))
+            .send(&h_mux)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    assert_eq!(post(&hub, &bob2_old, "/api/unregister", json!({})).await.code(), 200);
+    let bob2_new = (bob2_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob2_new.0, &bob2_new.1))
+        .json(json!({ "slug": bob2_new.0, "org_name": "bob2-new", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    create(&hub, &alice, &bob2_new.0, "secret-mux").await;
+    assert_eq!(
+        post(&hub, &alice, "/api/presence", json!({ "busy": false, "thread_active": { &bob2_new.0: { "secret-mux": { "active": true } } } })).await.code(),
+        200
+    );
+    assert_eq!(
+        post(&hub, &alice, "/api/send", json!({ "to": &dan.0, "body": "wake dan" })).await.code(),
+        200
+    );
+
+    let mux_resp = tokio::time::timeout(Duration::from_secs(6), parked_mux)
+        .await
+        .expect("parked mux poll timed out")
+        .unwrap();
+    assert_eq!(mux_resp.code(), 200, "{}", mux_resp.text());
+    let mux_json = mux_resp.json();
+    assert!(
+        mux_json["threads"].get(&bob2_slug).is_none() && mux_json["thread_active"].get(&bob2_slug).is_none(),
+        "multiplexed poll must drop turned-over owner: {mux_json}"
+    );
+    assert!(
+        !mux_resp.text().contains("secret-mux"),
+        "multiplexed poll leaked replacement owner's thread name: {}",
+        mux_resp.text()
+    );
+    assert!(mux_json["threads"].get(&dan.0).is_some(), "valid sibling slug must still be served: {mux_json}");
+
+    // 3. Parked sync: bob3_old parks with cursor + thread cursor, unregisters,
+    //    bob3_new registers and creates a live thread with alice. bob3_old's
+    //    parked sync must be discarded (401) and never leak bob3_new's threads.
+    let bob3_slug = format!("bob3.turn.{}", token_hex3());
+    let bob3_old = (bob3_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob3_old.0, &bob3_old.1))
+        .json(json!({ "slug": bob3_old.0, "org_name": "bob3-old", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let s0 = post(&hub, &bob3_old, "/api/sync", json!({ "device_id": "b3old", "wait": 0, "threads": "" })).await.json();
+    let cur0 = s0["cursor"].clone();
+    let tcur0 = s0["threads"]["cursor"].clone();
+
+    let h_sync = hub.clone();
+    let bob3_old_clone = bob3_old.clone();
+    let parked_sync = tokio::spawn(async move {
+        Call::new("POST", "/api/sync")
+            .auth(pair(&bob3_old_clone.0, &bob3_old_clone.1))
+            .json(json!({ "device_id": "b3old", "cursor": cur0, "threads": tcur0, "wait": 5 }))
+            .send(&h_sync)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    assert_eq!(post(&hub, &bob3_old, "/api/unregister", json!({})).await.code(), 200);
+    let bob3_new = (bob3_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob3_new.0, &bob3_new.1))
+        .json(json!({ "slug": bob3_new.0, "org_name": "bob3-new", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    create(&hub, &alice, &bob3_new.0, "secret-sync-turnover").await;
+    assert_eq!(
+        post(&hub, &alice, "/api/presence", json!({ "busy": false, "thread_active": { &bob3_new.0: { "secret-sync-turnover": { "active": true } } } })).await.code(),
+        200
+    );
+
+    let sync_resp = tokio::time::timeout(Duration::from_secs(6), parked_sync)
+        .await
+        .expect("parked sync timed out")
+        .unwrap();
+    assert_eq!(
+        sync_resp.code(),
+        401,
+        "parked sync for turned-over owner must be discarded (401), got {}: {}",
+        sync_resp.code(),
+        sync_resp.text()
+    );
+    assert!(
+        !sync_resp.text().contains("secret-sync-turnover"),
+        "parked sync leaked replacement owner's thread name: {}",
+        sync_resp.text()
+    );
+
+    alice_poll.abort();
+}
+
+#[tokio::test]
+async fn delayed_thread_active_report_with_stale_thread_ref_dropped_on_recreated_name() {
+    let (_pg, hub, _url) = test_hub("hubstagen").await;
+    let alice = register(&hub, "alice", "agent/org").await;
+    let carol = register(&hub, "carol", "person").await;
+    let bob_slug = format!("bob.gen.{}", token_hex3());
+    let bob_old = (bob_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob_old.0, &bob_old.1))
+        .json(json!({ "slug": bob_old.0, "org_name": "bob-old", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+
+    let r1 = post(&hub, &alice, "/api/threads", json!({ "with": &bob_old.0, "thread": "reused-name" })).await;
+    assert_eq!(r1.code(), 200, "{}", r1.text());
+    let old_alice_id = r1.json()["thread"]["id"].as_str().unwrap().to_string();
+
+    let r2 = post(&hub, &carol, "/api/threads", json!({ "with": &bob_old.0, "thread": "reused-device" })).await;
+    assert_eq!(r2.code(), 200, "{}", r2.text());
+    let old_carol_id = r2.json()["thread"]["id"].as_str().unwrap().to_string();
+
+    // Turnover: bob_old leaves, bob_new claims the same slug and recreates the same thread names
+    assert_eq!(post(&hub, &bob_old, "/api/unregister", json!({})).await.code(), 200);
+    let bob_new = (bob_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob_new.0, &bob_new.1))
+        .json(json!({ "slug": bob_new.0, "org_name": "bob-new", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+
+    let n1 = post(&hub, &alice, "/api/threads", json!({ "with": &bob_new.0, "thread": "reused-name" })).await;
+    assert_eq!(n1.code(), 200, "{}", n1.text());
+    let new_alice_id = n1.json()["thread"]["id"].as_str().unwrap().to_string();
+    assert_ne!(old_alice_id, new_alice_id);
+
+    let n2 = post(&hub, &carol, "/api/threads", json!({ "with": &bob_new.0, "thread": "reused-device" })).await;
+    assert_eq!(n2.code(), 200, "{}", n2.text());
+    let new_carol_id = n2.json()["thread"]["id"].as_str().unwrap().to_string();
+    assert_ne!(old_carol_id, new_carol_id);
+
+    let alice_poll = park_poll(&hub, &alice);
+    let carol_poll = park_poll(&hub, &carol);
+
+    // Delayed POST /api/presence report carrying the old thread generation must be dropped
+    // (neither live thread_active nor active_at may touch the recreated thread).
+    let stale_pres = post(
+        &hub,
+        &alice,
+        "/api/presence",
+        json!({
+            "busy": false,
+            "thread_active": {
+                &bob_new.0: {
+                    "reused-name": {
+                        "active": true,
+                        "active_at": "2026-12-05T12:00:00.000Z",
+                        "thread_ref": old_alice_id
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(stale_pres.code(), 200, "{}", stale_pres.text());
+    assert_eq!(stale_pres.json()["thread_active"]["active"], json!(0), "{}", stale_pres.text());
+
+    // Delayed POST /api/devices/active carrying the old thread generation must be dropped.
+    let stale_dev = post(
+        &hub,
+        &carol,
+        "/api/devices/active",
+        json!({
+            "device_id": "c1",
+            "active": true,
+            "thread": { "with": &bob_new.0, "thread": "reused-device", "thread_ref": old_carol_id }
+        }),
+    )
+    .await;
+    assert_eq!(stale_dev.code(), 200, "{}", stale_dev.text());
+
+    let s = post(&hub, &bob_new, "/api/sync", json!({ "device_id": "bnew", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(s["thread_active"], json!({}), "delayed stale-generation report touched recreated thread: {s}");
+    assert!(
+        list_row(&hub, &bob_new, &alice.0, "reused-name").await.get("active_at").is_none(),
+        "delayed presence active_at with stale thread_ref touched recreated thread"
+    );
+    assert!(
+        list_row(&hub, &bob_new, &carol.0, "reused-device").await.get("active_at").is_none(),
+        "delayed device active with stale thread_ref touched recreated thread"
+    );
+
+    // Non-string thread_ref is 422 on both endpoints
+    assert_eq!(
+        post(&hub, &alice, "/api/presence", json!({ "busy": false, "thread_active": { &bob_new.0: { "reused-name": { "active": true, "thread_ref": 7 } } } })).await.code(),
+        422
+    );
+    assert_eq!(
+        post(&hub, &carol, "/api/devices/active", json!({ "device_id": "c1", "active": true, "thread": { "with": &bob_new.0, "thread": "reused-device", "thread_ref": 7 } })).await.code(),
+        422
+    );
+
+    // Positive control: matching new thread_ref is applied on both endpoints
+    let ok_pres = post(
+        &hub,
+        &alice,
+        "/api/presence",
+        json!({ "busy": false, "thread_active": { &bob_new.0: { "reused-name": { "active": true, "thread_ref": new_alice_id } } } }),
+    )
+    .await;
+    assert_eq!(ok_pres.code(), 200, "{}", ok_pres.text());
+    assert_eq!(ok_pres.json()["thread_active"]["active"], json!(1), "{}", ok_pres.text());
+
+    let ok_dev = post(
+        &hub,
+        &carol,
+        "/api/devices/active",
+        json!({ "device_id": "c1", "active": true, "thread": { "with": &bob_new.0, "thread": "reused-device", "thread_ref": new_carol_id } }),
+    )
+    .await;
+    assert_eq!(ok_dev.code(), 200, "{}", ok_dev.text());
+
+    let s2 = post(&hub, &bob_new, "/api/sync", json!({ "device_id": "bnew", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(s2["thread_active"][&alice.0], json!(["reused-name"]), "{s2}");
+    assert_eq!(s2["thread_active"][&carol.0], json!(["reused-device"]), "{s2}");
+
+    alice_poll.abort();
+    carol_poll.abort();
+}
