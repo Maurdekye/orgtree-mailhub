@@ -1859,10 +1859,10 @@ def sec_threads() -> None:
         hubtool._save_ident(str(d2["name"]), d2)
         tripped = [False]
 
-        def fail_and_downgrade() -> None:
+        def fail_and_downgrade(h: FakeHub) -> None:
             if not tripped[0]:
                 tripped[0] = True
-                NEW.old = True
+                h.old = True
                 raise Refuse(503, {"detail": "hub restored to 2.6"})
 
         NEW.script = [fail_and_downgrade]

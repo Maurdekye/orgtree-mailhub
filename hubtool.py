@@ -599,15 +599,12 @@ def register(name: str | None = None) -> dict[str, Any]:
     # address is identical on all of them (the fingerprint derives from the
     # uid, not the hub). Per-hub failures are reported, not fatal: one dark
     # hub must not block the others.
-    payload_base = {"slug": d["slug"], "org_name": d["name"],
-                    "username": getpass.getuser(), "blurb": _BLURB}
     hubs = _hubs(d)
     per_hub: dict[str, Any] = {}
     first_out: dict[str, Any] = {}
     for h in hubs:
         try:
-            payload = dict(payload_base, kind=_register_kind(h))
-            out = _call("/api/register", payload, hub=h)
+            out = _register_on_hub(d, h)
             per_hub[h] = {"hub": out.get("name")}
             if not first_out:
                 first_out = out
@@ -968,15 +965,13 @@ def listen(name: str | None = None) -> None:
 
     def pump(h: str) -> None:
         registered = False
+        reconnecting = False
         while not stop.is_set() and h in _hubs(_load_ident(str(d["name"]))):
             try:
                 if not registered:
-                    _call("/api/register", {
-                        "slug": d["slug"], "org_name": d["name"],
-                        "username": getpass.getuser(),
-                        "kind": _register_kind(h),
-                        "blurb": _BLURB}, hub=h)
+                    _register_on_hub(d, h, fresh_probe=reconnecting)
                     registered = True
+                    reconnecting = False
                 many = len(_hubs(_load_ident(str(d["name"])))) > 1
                 # SURFACE FIRST, COMMIT AFTER (the 2026-08-05 missed-mail
                 # class fix): nothing is ring-marked or acked until the
@@ -1005,6 +1000,8 @@ def listen(name: str | None = None) -> None:
                 _receipts(fresh, "delivered", hub=h)
             except Exception:                                    # noqa: BLE001
                 registered = False   # re-register on reconnect
+                reconnecting = True
+                _forget_client_kinds(h)
                 stop.wait(5.0)
 
     try:
@@ -1071,7 +1068,7 @@ def _hubs_reaching(d: dict[str, Any], to: str,
     for h in _local_first(hubs):
         searched.append(h)
         try:
-            out = _call("/api/roster", None, method="GET", hub=h)
+            out = _call("/api/roster?client_kinds=1", None, method="GET", hub=h)
         except Exception:                                        # noqa: BLE001
             continue
         if any(str(r.get("slug")) == to for r in
@@ -1788,7 +1785,7 @@ def _merged_roster(d: dict[str, Any]) -> list[dict[str, Any]]:
     many = len(_hubs(d)) > 1
     for h in _hubs(d):
         try:
-            out = _call("/api/roster", None, method="GET", hub=h)
+            out = _call("/api/roster?client_kinds=1", None, method="GET", hub=h)
         except Exception:                                        # noqa: BLE001
             continue
         for r in cast("list[dict[str, Any]]", out.get("roster") or []):
@@ -1819,10 +1816,7 @@ def _hubs_edit(name: str, add: str = "",
         if a and a not in hubs:
             hubs.append(a)
             try:
-                _call("/api/register", {
-                    "slug": d["slug"], "org_name": d["name"],
-                    "username": getpass.getuser(), "kind": "chat",
-                    "blurb": _BLURB}, hub=a)
+                _register_on_hub(d, a)
                 res["registered"] = a
             except Exception as e:                               # noqa: BLE001
                 res["warning"] = (f"{a} added but unreachable ({e}) — the "
@@ -1945,29 +1939,63 @@ _NO_THREADS_FOR = 60.0      # seconds a hub's "no threads" is believed
 _THREAD_HUBS: dict[str, tuple[bool, float]] = {}
 # hub: (it has client_kinds, when it said so)
 _CLIENT_KINDS_HUBS: dict[str, tuple[bool, float]] = {}
+_CLIENT_KINDS_TTL = 60.0    # seconds before re-probing /healthz (never carried across reconnect)
 
 
-def _has_client_kinds(hub: str) -> bool:
+def _forget_client_kinds(hub: str) -> None:
+    """Drop any cached `client_kinds` capability for `hub` (called on reconnect)."""
+    _CLIENT_KINDS_HUBS.pop(hub.rstrip("/"), None)
+
+
+def _has_client_kinds(hub: str, *, force: bool = False) -> bool:
     """Whether `hub` supports Mail hub 2.8.0 `client_kinds`: its /healthz lists
-    the feature `client_kinds`. Caches yes for the process and rechecks no
-    after `_NO_THREADS_FOR`, matching `_has_threads`."""
+    the feature `client_kinds`. Both positive and negative answers expire after
+    `_CLIENT_KINDS_TTL`, and `force=True` always re-probes fresh so a restored
+    older hub at the same URL is never sent `agent`."""
     key = hub.rstrip("/")
-    known = _CLIENT_KINDS_HUBS.get(key)
-    if known and (known[0] or time.monotonic() - known[1] < _NO_THREADS_FOR):
-        return known[0]
-    listed: Any = _healthz(key).get("features")
+    if not force:
+        known = _CLIENT_KINDS_HUBS.get(key)
+        if known and time.monotonic() - known[1] < _CLIENT_KINDS_TTL:
+            return known[0]
+    try:
+        listed: Any = _healthz(key).get("features")
+    except Exception:
+        _CLIENT_KINDS_HUBS.pop(key, None)
+        raise
     has = isinstance(listed, list) and "client_kinds" in cast("list[Any]", listed)
     _CLIENT_KINDS_HUBS[key] = (has, time.monotonic())
     return has
 
 
-def _register_kind(hub: str) -> str:
+def _register_kind(hub: str, *, fresh_probe: bool = False) -> str:
     """Kind hubtool presents to `hub`: `agent` on hubs listing `client_kinds`,
     falling back to legacy `chat` on older hubs."""
     try:
-        return "agent" if _has_client_kinds(hub) else "chat"
+        return "agent" if _has_client_kinds(hub, force=fresh_probe) else "chat"
     except Exception:                                            # noqa: BLE001
         return "chat"
+
+
+def _register_on_hub(d: dict[str, Any], hub: str, *,
+                     fresh_probe: bool = False) -> dict[str, Any]:
+    """Shared registration helper used by `register`, `listen` (`pump`), and
+    `addhub`: probes `/healthz` for `client_kinds` (re-probing fresh on
+    reconnect) and sends canonical `kind: "agent"` + `client_kinds: true` on
+    2.8+ hubs, or legacy `kind: "chat"` on older hubs."""
+    try:
+        has_ck = _has_client_kinds(hub, force=fresh_probe)
+    except Exception:                                            # noqa: BLE001
+        has_ck = False
+    payload: dict[str, Any] = {
+        "slug": d["slug"],
+        "org_name": d["name"],
+        "username": getpass.getuser(),
+        "kind": "agent" if has_ck else "chat",
+        "blurb": _BLURB,
+    }
+    if has_ck:
+        payload["client_kinds"] = True
+    return _call("/api/register", payload, hub=hub)
 
 
 def _has_threads(hub: str) -> bool:
