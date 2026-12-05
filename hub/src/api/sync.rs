@@ -450,10 +450,14 @@ impl Batch {
 }
 
 /// Everything after `cur` (a bounded batch of it), and for a caller that
-/// asked (`threads_after`: its thread cursor) the thread news after that.
-#[tracing::instrument(level = "debug", skip(hub))]
-async fn sync_check(hub: &Hub, slug: &str, cur: Cursor, threads_after: Option<i64>, client_kinds: bool) -> ApiResult<Batch> {
+/// asked (`threads_after`: its thread cursor) the thread news after that,
+/// verified against the owner fingerprint established at authentication.
+#[tracing::instrument(level = "debug", skip(hub, viewer_fp))]
+async fn sync_check(hub: &Hub, slug: &str, viewer_fp: &str, cur: Cursor, threads_after: Option<i64>, client_kinds: bool) -> ApiResult<Batch> {
     let c = hub.db.get().await?;
+    if !super::mail::owner_matches(&c, slug, viewer_fp).await? {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
     let heads = db::query_one(
         &c,
         "SELECT COALESCE((SELECT seq FROM mailbox_heads WHERE slug = $1), 0),
@@ -565,7 +569,7 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor, threads_after: Option<i6
     // v2.7.0: the mail is read first and the thread news after it, so the
     // news of a message's thread is in this answer or was in an earlier one
     let threads = match threads_after {
-        Some(after) => Some(crate::threads::news(hub, &c, slug, after).await?),
+        Some(after) => Some(crate::threads::news(hub, &c, slug, viewer_fp, after).await?),
         None => None,
     };
     Ok(Batch { changes, roster, removed, to, more: more_mail || more_roster, reset, key_version, threads })
@@ -574,6 +578,9 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor, threads_after: Option<i6
 #[tracing::instrument(level = "debug", skip_all)]
 async fn sync_answer(hub: &Hub, slug: &str, viewer_fp: &str, device: &str, cur: Cursor, b: Batch, start_now: bool, typing: Option<u64>) -> ApiResult {
     let c = hub.db.get().await?;
+    if !super::mail::owner_matches(&c, slug, viewer_fp).await? {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
     mark_seen(hub, &c, std::slice::from_ref(&slug.to_string())).await?;
     let sets = hub.presence.now_sets();
     let status = hub.presence.status(slug);
@@ -759,11 +766,14 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
     };
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
-    let viewer_fp: String = {
+    let Some(viewer_fp) = callers.iter().find(|c| c.slug == slug).map(|c| c.fingerprint.clone()) else {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    };
+    {
         let c = hub.db.get().await?;
-        let Some(fp_row) = db::query_opt(&c, "SELECT fingerprint FROM identities WHERE slug = $1", &[&slug]).await? else {
+        if !super::mail::owner_matches(&c, &slug, &viewer_fp).await? {
             return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
-        };
+        }
         if signed_out(&c, &slug, &device).await? {
             return refuse(StatusCode::UNAUTHORIZED, "this device was signed out");
         }
@@ -777,17 +787,24 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
         }
         let senders = take_custody(&c, &slug, cur.mail, cur.base.unwrap_or(0)).await?;
         hub.presence.wake(senders.iter().map(String::as_str));
-        fp_row.get(0)
     };
     let parked = hub.presence.park(std::slice::from_ref(&slug));
-    let slot = hub.presence.slot_of(&slug);
     let answer = async {
         let mut stop = false;
         loop {
+            // Re-verify owner before taking a presence slot so an unregistered
+            // or turned-over sync exits with 401 and never recreates a slot.
+            {
+                let c = hub.db.get().await?;
+                if !super::mail::owner_matches(&c, &slug, &viewer_fp).await? {
+                    return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+                }
+            }
+            let slot = hub.presence.slot_of(&slug);
             let mut listener = hub.presence.sync_listener(&slot);
             // v2.6.0: soft roster changes so far (read before the check)
             let soft = hub.presence.soft_roster();
-            let batch = sync_check(hub, &slug, cur, threads_after, client_kinds).await?;
+            let batch = sync_check(hub, &slug, &viewer_fp, cur, threads_after, client_kinds).await?;
             let in_use = {
                 let c = hub.db.get().await?;
                 // signed out while parked: refused from now on
@@ -821,8 +838,8 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
             if batch.news() || start_now || stop || online_news() || Instant::now() >= deadline {
                 return sync_answer(hub, &slug, &viewer_fp, &device, cur, batch, start_now, typing).await;
             }
-            // nothing but a heartbeat: answered from memory
-            if let (true, Some(seen)) = (typing_news(), typing) {
+            // nothing but a heartbeat: answered from memory unless the slot retired
+            if let (false, true, Some(seen)) = (slot.is_retired(), typing_news(), typing) {
                 return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after);
             }
             loop {
@@ -837,7 +854,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
                 // a presence wake needs no database check unless it answers;
                 // then the batch is read again, for the roster entries the
                 // presence tick marked (their last_seen as it stands, v2.0.3)
-                if woke == Woke::Changed || online_news() {
+                if slot.is_retired() || woke == Woke::Changed || online_news() {
                     break;
                 }
                 if let (true, Some(seen)) = (typing_news(), typing) {
@@ -1114,11 +1131,22 @@ pub async fn active(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                 Some(Value::String(s)) if crate::threads::valid_name(s) => s.clone(),
                 _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, crate::threads::NAME_RULE),
             };
-            Some((w, t))
+            let thread_ref = match o.get("thread_ref") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(r)) => Some(r.clone()),
+                Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
+            };
+            Some((w, t, thread_ref))
         }
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread must be an object with with and thread"),
     };
+    let Some(actor_fp) = callers.iter().find(|c| c.slug == slug).map(|c| c.fingerprint.clone()) else {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    };
     let mut c = hub.db.get().await?;
+    if !super::mail::owner_matches(&c, &slug, &actor_fp).await? {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
     if signed_out(&c, &slug, &device).await? {
         return refuse(StatusCode::UNAUTHORIZED, "this device was signed out");
     }
@@ -1138,23 +1166,23 @@ pub async fn active(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if on || was_in_use {
         db::execute(&c, "UPDATE identities SET active_at = $2 WHERE slug = $1 AND status <> 'invisible' AND (active_at IS NULL OR active_at < $2)", &[&slug, &now]).await?;
     }
-    let Some(fp_row) = db::query_opt(&c, "SELECT fingerprint FROM identities WHERE slug = $1", &[&slug]).await? else {
-        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
-    };
-    let actor_fp: String = fp_row.get(0);
     // v2.8.0: per-thread active lease & monotonic `active_at`, bound to exact
-    // thread ID and current owners so address turnover / thread replacement
-    // cannot disclose old thread names or update newer threads
+    // thread ID (and optional `thread_ref` generation) and authenticated owner
+    // so address turnover or recreated thread names drop delayed reports.
     let resolved_thread = match (on, &thread) {
-        (true, Some((w, t))) if w != &slug => crate::threads::find(&c, &slug, w, t, false).await?.map(|row| {
-            crate::presence::LiveThread {
+        (true, Some((w, t, thread_ref))) if w != &slug => crate::threads::find(&c, &slug, w, t, false)
+            .await?
+            .filter(|row| {
+                row.fp_of(&slug) == actor_fp
+                    && thread_ref.as_deref().is_none_or(|r| r == crate::threads::id_of(row.n))
+            })
+            .map(|row| crate::presence::LiveThread {
                 n: row.n,
                 with: w.clone(),
                 thread: t.clone(),
                 reporter_fp: actor_fp.clone(),
                 peer_fp: row.peer_fp(&slug).to_string(),
-            }
-        }),
+            }),
         _ => None,
     };
     let (prev_thread, thread_changed) = hub.presence.set_device_thread(
@@ -1198,11 +1226,19 @@ const THREAD_ACTIVE_MAX: usize = 2000;
 /// Parse `thread_active` from `POST /api/presence`:
 /// - omitted -> `Ok(None)` (keep previous declared thread active set)
 /// - `null` -> `Ok(Some(None))` (clear declared thread active set)
-/// - `{<with>: {<thread>: {active: bool, active_at?: RFC3339|null}}}` -> `Ok(Some(Some((active_set, times, total))))`
+/// - `{<with>: {<thread>: {active: bool, active_at?: RFC3339|null, thread_ref?: string|null}}}` -> `Ok(Some(Some((active_set, times, total))))`
 fn parse_thread_active(
     v: Option<&Value>,
     skew: chrono::Duration,
-) -> ApiResult<Option<Option<(HashSet<(String, String)>, Vec<(String, String, chrono::DateTime<chrono::Utc>)>, usize)>>> {
+) -> ApiResult<
+    Option<
+        Option<(
+            HashSet<(String, String, Option<String>)>,
+            Vec<(String, String, Option<String>, chrono::DateTime<chrono::Utc>)>,
+            usize,
+        )>,
+    >,
+> {
     let Some(v) = v else { return Ok(None) };
     if v.is_null() {
         return Ok(Some(None));
@@ -1239,13 +1275,18 @@ fn parse_thread_active(
                 Some(Value::Bool(b)) => *b,
                 _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_active entry requires active: true or false"),
             };
+            let thread_ref = match obj.get("thread_ref") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(r)) => Some(r.clone()),
+                Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
+            };
             if on {
-                active_set.insert((with.clone(), thread.clone()));
+                active_set.insert((with.clone(), thread.clone(), thread_ref.clone()));
             }
             match obj.get("active_at") {
                 None | Some(Value::Null) => {}
                 Some(Value::String(s)) => match clock::parse(s) {
-                    Some(t) => times.push((with.clone(), thread.clone(), (t + skew).min(now))),
+                    Some(t) => times.push((with.clone(), thread.clone(), thread_ref, (t + skew).min(now))),
                     None => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_active active_at must be a time (RFC 3339) or null"),
                 },
                 Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_active active_at must be a time (RFC 3339) or null"),
@@ -1260,11 +1301,15 @@ fn parse_thread_active(
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let body = req.json_object_strict().await?;
-    let slugs = authed(hub, req).await?;
-    if slugs.is_empty() {
+    let callers = authed_callers(hub, req).await?;
+    if callers.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
+    let slugs: Vec<String> = callers.iter().map(|c| c.slug.clone()).collect();
     let slug = one_address(&slugs, body.get("slug"))?;
+    let Some(actor_fp) = callers.iter().find(|c| c.slug == slug).map(|c| c.fingerprint.clone()) else {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    };
     let busy = match body.get("busy") {
         Some(Value::Bool(b)) => *b,
         None | Some(Value::Null) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "busy is required: true or false"),
@@ -1312,14 +1357,13 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // `thread_status` is silently ignored so older clients do not error.
     let thread_active = parse_thread_active(body.get("thread_active"), skew)?;
     let mut c = hub.db.get().await?;
-    // An address whose registration went between the credential check and
-    // here is nobody's: it says nothing, and is not marked seen (that
-    // would make a presence slot for an address no one holds; review
-    // 2026-12-04).
-    let Some(fp_row) = db::query_opt(&c, "SELECT fingerprint FROM identities WHERE slug = $1", &[&slug]).await? else {
+    // An address whose registration went or changed owner between the
+    // credential check and here is nobody's: it says nothing, and is not
+    // marked seen (that would make a presence slot for an address no one
+    // holds; review 2026-12-04).
+    if !super::mail::owner_matches(&c, &slug, &actor_fp).await? {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
-    };
-    let actor_fp: String = fp_row.get(0);
+    }
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     if let Some(at) = active_at {
         // a later time sends its roster row again, and wakes the syncs for
@@ -1361,7 +1405,7 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         }
         Some(Some((active_set, times, total))) => {
             if !times.is_empty() {
-                let logged = crate::threads::touch_active_many(&mut c, &slug, &times, false).await?;
+                let logged = crate::threads::touch_active_many(&mut c, &slug, &actor_fp, &times, false).await?;
                 if !logged.is_empty() {
                     hub.presence.wake(logged.iter().map(String::as_str));
                 }

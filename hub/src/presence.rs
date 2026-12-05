@@ -197,6 +197,9 @@ pub struct Slot {
     /// clock (`POST /api/devices/active {active: true, thread}`), bound to
     /// exact thread ID and owner fingerprints
     device_thread_fronts: Mutex<HashMap<String, (LiveThread, i64)>>,
+    /// set when `Presence::forget` removes this slot (unregister or prune) so
+    /// parked calls never serve a memory-only answer after address departure
+    retired: AtomicBool,
 }
 
 impl Slot {
@@ -215,7 +218,12 @@ impl Slot {
             fronts: Mutex::new(HashMap::new()),
             declared_thread_active: Mutex::new(HashSet::new()),
             device_thread_fronts: Mutex::new(HashMap::new()),
+            retired: AtomicBool::new(false),
         }
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 }
 
@@ -742,6 +750,7 @@ impl Presence {
     pub fn forget(&self, slug: &str) {
         let map = self.slots.pin();
         if let Some(slot) = map.remove(slug) {
+            slot.retired.store(true, Ordering::Release);
             slot.notify.notify_waiters();
             slot.sync.notify_waiters();
         }

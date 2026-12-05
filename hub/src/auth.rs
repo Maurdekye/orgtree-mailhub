@@ -60,12 +60,14 @@ pub async fn authenticate(c: &impl GenericClient, pairs: &[Pair]) -> Result<Vec<
     Ok(authenticate_callers(c, pairs).await?.into_iter().map(|c| c.slug).collect())
 }
 
-/// Who a credential proved to be: the address, and the device when the call
-/// was signed with that device's own key (G5).
+/// Who a credential proved to be: the address, its authenticated owner
+/// fingerprint, and the device when the call was signed with that device's own
+/// key (G5).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Caller {
     pub slug: String,
     pub device: Option<String>,
+    pub fingerprint: String,
 }
 
 /// How far a device-signed call's time may be from the hub's.
@@ -152,13 +154,13 @@ pub async fn authenticate_callers(c: &impl GenericClient, pairs: &[Pair]) -> Res
     for (p, t) in pairs.iter().zip(&tokens) {
         let Some((fp, shared)) = stored.get(&p.slug) else { continue };
         if *shared && ct_eq(fp.as_bytes(), fingerprint(&p.secret).as_bytes()) {
-            out.push(Caller { slug: p.slug.clone(), device: None });
+            out.push(Caller { slug: p.slug.clone(), device: None, fingerprint: fp.clone() });
             continue;
         }
         let Some((device, ms, sig)) = t else { continue };
         let Some(key) = keys.get(&(p.slug.clone(), device.to_string())).and_then(|k| verifying_key(k)) else { continue };
         if (now - ms).abs() <= CALL_SKEW_MS && key.verify_strict(call_message(&p.slug, device, *ms).as_bytes(), sig).is_ok() {
-            out.push(Caller { slug: p.slug.clone(), device: Some(device.to_string()) });
+            out.push(Caller { slug: p.slug.clone(), device: Some(device.to_string()), fingerprint: fp.clone() });
         }
     }
     Ok(out)

@@ -632,33 +632,87 @@ fn poll_threads(slugs: &[String], threads: Option<Value>) -> ApiResult<Option<Ve
     }
 }
 
+/// Whether `slug` is still registered under the authenticated owner fingerprint
+/// `expected_fp`. Used before continuing or answering parked calls so address
+/// turnover can never deliver another owner's data or touch their presence.
+pub(crate) async fn owner_matches(c: &impl GenericClient, slug: &str, expected_fp: &str) -> Result<bool, tokio_postgres::Error> {
+    Ok(db::query_opt(c, "SELECT fingerprint FROM identities WHERE slug = $1", &[&slug])
+        .await?
+        .is_some_and(|r| auth::ct_eq(r.get::<_, String>(0).as_bytes(), expected_fp.as_bytes())))
+}
+
+/// The subset of `slugs` still registered under their authenticated owner
+/// fingerprints (`owner_fps`). Any address that unregistered or changed owner
+/// since authentication drops out.
+async fn still_owned(
+    c: &impl GenericClient,
+    slugs: &[String],
+    owner_fps: &std::collections::HashMap<String, String>,
+) -> Result<std::collections::HashSet<String>, tokio_postgres::Error> {
+    if slugs.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let rows = db::query(c, "SELECT slug, fingerprint FROM identities WHERE slug = ANY($1)", &[&slugs]).await?;
+    let mut live = std::collections::HashSet::with_capacity(rows.len());
+    for r in rows {
+        let slug: String = r.get(0);
+        let current_fp: String = r.get(1);
+        if owner_fps.get(&slug).is_some_and(|authed_fp| auth::ct_eq(current_fp.as_bytes(), authed_fp.as_bytes())) {
+            live.insert(slug);
+        }
+    }
+    Ok(live)
+}
+
 /// `POST /api/poll` without its HTTP shell: the credentials, the wait and
 /// (v2.7.0) the thread cursors, answered as the route answers (the stream
 /// calls this too, v2.5.0).
 pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64, threads: Option<Value>, client_kinds: bool) -> ApiResult {
-    let slugs = authed_pairs(hub, pairs).await?;
-    if slugs.is_empty() {
+    let callers = authed_callers_of(hub, pairs).await?;
+    if callers.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
     }
-    let asked = poll_threads(&slugs, threads)?;
+    let mut slugs: Vec<String> = Vec::with_capacity(callers.len());
+    let mut owner_fps: std::collections::HashMap<String, String> = std::collections::HashMap::with_capacity(callers.len());
+    for caller in callers {
+        owner_fps.entry(caller.slug.clone()).or_insert(caller.fingerprint);
+        slugs.push(caller.slug);
+    }
+    let mut asked = poll_threads(&slugs, threads)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
     let parked = hub.presence.park(&slugs);
     // dropped before it answers, the client hung up (v2.0.2: gone soon)
     let answer = async {
         loop {
+            // Re-verify every authenticated owner before touching presence
+            // slots or reading data: if an address unregistered or changed
+            // owner while parked, drop it (or 401 if none remain) so a
+            // former owner never receives a replacement owner's threads/mail
+            // and never recreates a presence slot for an unregistered slug.
+            {
+                let c = hub.db.get().await?;
+                let live = still_owned(&c, &slugs, &owner_fps).await?;
+                slugs.retain(|s| live.contains(s));
+                if let Some(a) = asked.as_mut() {
+                    a.retain(|(s, _)| live.contains(s));
+                }
+                if slugs.is_empty() {
+                    return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
+                }
+            }
             let slots = hub.presence.slots_for(&slugs);
             let listener = Listener::new(&slots);
-            let (messages, receipts, news) = poll_check(hub, &slugs, asked.as_deref()).await?;
+            let (messages, receipts, news) = poll_check(hub, &slugs, &owner_fps, asked.as_deref()).await?;
             let news = asked.is_some().then_some(news);
             let thread_news = news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
             if !messages.is_empty() || !receipts.is_empty() || thread_news || Instant::now() >= deadline {
-                return poll_answer(hub, &slugs, messages, receipts, news, client_kinds).await;
+                return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, client_kinds).await;
             }
             tokio::select! {
                 _ = listener.wait() => {}
-                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, Vec::new(), Vec::new(), news, client_kinds).await,
-                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, Vec::new(), Vec::new(), news, client_kinds).await,
+                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, client_kinds).await,
+                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, client_kinds).await,
             }
         }
     }
@@ -670,8 +724,13 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64,
 /// What is waiting for these addresses: their queued mail, the receipts
 /// their senders are owed, and (v2.7.0) for a poll that asked, each asking
 /// address's thread news after its cursor.
-#[tracing::instrument(level = "debug", skip(hub))]
-async fn poll_check(hub: &Hub, slugs: &[String], asked: Option<&[(String, i64)]>) -> ApiResult<(Vec<Value>, Vec<Value>, Vec<(String, crate::threads::News)>)> {
+#[tracing::instrument(level = "debug", skip(hub, owner_fps))]
+async fn poll_check(
+    hub: &Hub,
+    slugs: &[String],
+    owner_fps: &std::collections::HashMap<String, String>,
+    asked: Option<&[(String, i64)]>,
+) -> ApiResult<(Vec<Value>, Vec<(String, Value)>, Vec<(String, crate::threads::News)>)> {
     let c = hub.db.get().await?;
     // v2.7.0: `thread` in the envelope, for a poll that asked
     let thread_col = if asked.is_some() { format!(", {}", thread_name("messages")) } else { String::new() };
@@ -693,7 +752,7 @@ async fn poll_check(hub: &Hub, slugs: &[String], asked: Option<&[(String, i64)]>
             UPDATE messages SET receipts_pushed = true
              WHERE NOT receipts_pushed AND from_slug = ANY($1)
              RETURNING n, id, from_slug, fetched_at, delivered_at, read_at)
-         SELECT id, fetched_at, delivered_at, read_at FROM owed ORDER BY from_slug, n",
+         SELECT from_slug, id, fetched_at, delivered_at, read_at FROM owed ORDER BY from_slug, n",
         &[&slugs],
     )
     .await?;
@@ -709,14 +768,17 @@ async fn poll_check(hub: &Hub, slugs: &[String], asked: Option<&[(String, i64)]>
     // message's thread is in this answer or was in an earlier one
     let mut news = Vec::new();
     for (slug, after) in asked.unwrap_or_default() {
-        news.push((slug.clone(), crate::threads::news(hub, &c, slug, *after).await?));
+        if let Some(fp) = owner_fps.get(slug) {
+            news.push((slug.clone(), crate::threads::news(hub, &c, slug, fp, *after).await?));
+        }
     }
     let receipts = owed
         .iter()
         .map(|r| {
-            let fetched: Option<chrono::DateTime<chrono::Utc>> = r.get(1);
-            let delivered: Option<String> = r.get(2);
-            let read: Option<String> = r.get(3);
+            let from_slug: String = r.get(0);
+            let fetched: Option<chrono::DateTime<chrono::Utc>> = r.get(2);
+            let delivered: Option<String> = r.get(3);
+            let read: Option<String> = r.get(4);
             let state = if read.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
                 "read"
             } else if delivered.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
@@ -726,13 +788,16 @@ async fn poll_check(hub: &Hub, slugs: &[String], asked: Option<&[(String, i64)]>
             } else {
                 "received"
             };
-            json!({
-                "id": r.get::<_, String>(0),
-                "state": state,
-                "fetched_at": fetched.map(clock::iso),
-                "delivered_at": delivered,
-                "read_at": read,
-            })
+            (
+                from_slug,
+                json!({
+                    "id": r.get::<_, String>(1),
+                    "state": state,
+                    "fetched_at": fetched.map(clock::iso),
+                    "delivered_at": delivered,
+                    "read_at": read,
+                }),
+            )
         })
         .collect();
     Ok((messages, receipts, news))
@@ -742,18 +807,37 @@ async fn poll_check(hub: &Hub, slugs: &[String], asked: Option<&[(String, i64)]>
 async fn poll_answer(
     hub: &Hub,
     slugs: &[String],
+    owner_fps: &std::collections::HashMap<String, String>,
     messages: Vec<Value>,
-    receipts: Vec<Value>,
+    receipts: Vec<(String, Value)>,
     news: Option<Vec<(String, crate::threads::News)>>,
     client_kinds: bool,
 ) -> ApiResult {
     let c = hub.db.get().await?;
-    mark_seen(hub, &c, slugs).await?;
+    // Discard any address whose owner changed or unregistered while this poll
+    // was pending; if none remain, discard the reply (401) before marking seen
+    // or building thread/presence output.
+    let live = still_owned(&c, slugs, owner_fps).await?;
+    let active_slugs: Vec<String> = slugs.iter().filter(|s| live.contains(s.as_str())).cloned().collect();
+    if active_slugs.is_empty() {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
+    }
+    let messages: Vec<Value> = messages
+        .into_iter()
+        .filter(|m| m.get("to").and_then(Value::as_str).is_some_and(|s| live.contains(s)))
+        .collect();
+    let receipts: Vec<Value> = receipts
+        .into_iter()
+        .filter(|(from, _)| live.contains(from.as_str()))
+        .map(|(_, v)| v)
+        .collect();
+    let news = news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
+    mark_seen(hub, &c, &active_slugs).await?;
     let mut roster = roster(hub, &c, client_kinds).await?;
     // v2.6.0 (lockdown review 5): one roster serves every polling address,
     // so an address in lockdown shows its presence only when it lists them
     // all
-    hub.lockdown.mask_all_strict(&mut roster, slugs);
+    hub.lockdown.mask_all_strict(&mut roster, &active_slugs);
     let mut out = json!({
         "name": hub.cfg.hub_name,
         "version": crate::VERSION,
@@ -769,12 +853,12 @@ async fn poll_answer(
     // means no address is in lockdown (an answer with none stays as 2.5's)
     if hub.lockdown.any() {
         let mut per = serde_json::Map::new();
-        for s in slugs {
+        for s in &active_slugs {
             per.insert(s.clone(), Value::Object(hub.lockdown.view(std::slice::from_ref(s))));
         }
         out["locked"] = Value::Object(per);
         let mut own = serde_json::Map::new();
-        for s in slugs {
+        for s in &active_slugs {
             if let Some(l) = hub.lockdown.of(s) {
                 own.insert(s.clone(), crate::lockdown::own(Some(&l)));
             }
@@ -788,7 +872,7 @@ async fn poll_answer(
     // "Show it in their DM" holds for orgs too). Left out when there is
     // none, so such an answer is as before.
     let mut blocking = serde_json::Map::new();
-    for s in slugs {
+    for s in &active_slugs {
         let (mine, by) = (hub.blocks.of(s), hub.blocks.by(s));
         if !mine.is_empty() || !by.is_empty() {
             blocking.insert(s.clone(), json!({ "blocks": *mine, "blocked_by": *by }));
@@ -798,31 +882,22 @@ async fn poll_answer(
         out["blocking"] = Value::Object(blocking);
     }
     // v2.7.0 / v2.8.0: for a poll that asked, each asking address's thread news
-    // and live per-thread active peers (`thread_active`), scoped to the
-    // address's current owner fingerprint and actual hub threads.
+    // and live per-thread active peers (`thread_active`), scoped strictly to
+    // the owner fingerprint established at authentication (never re-read from a
+    // replacement owner).
     if let Some(news) = news {
-        let asked_slugs: Vec<String> = news.iter().map(|(s, _)| s.clone()).collect();
-        let fps: std::collections::HashMap<String, String> = db::query(
-            &c,
-            "SELECT slug, fingerprint FROM identities WHERE slug = ANY($1)",
-            &[&asked_slugs],
-        )
-        .await?
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
         let mut threads = serde_json::Map::new();
         let mut thread_active = serde_json::Map::new();
         for (slug, n) in &news {
             threads.insert(slug.clone(), n.json());
-            let live = match fps.get(slug) {
+            let live_threads = match owner_fps.get(slug) {
                 Some(fp) => {
                     let cand = hub.presence.thread_active_entries_for(slug, fp, &hub.lockdown);
                     crate::threads::filter_live_for_viewer(&c, slug, fp, cand).await?
                 }
                 None => std::collections::BTreeMap::new(),
             };
-            thread_active.insert(slug.clone(), json!(live));
+            thread_active.insert(slug.clone(), json!(live_threads));
         }
         out["threads"] = Value::Object(threads);
         out["thread_active"] = Value::Object(thread_active);

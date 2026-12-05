@@ -579,25 +579,29 @@ pub async fn touch_active_in_tx(
 /// Advance `actor`'s monotonic `active_at` on one or more threads in a single
 /// lock-ordered transaction (`ORDER BY t.n FOR UPDATE`, then `log_changes`).
 /// Skipped when `actor` is Invisible unless `allow_invisible` is true (used
-/// once when an active address turns Invisible). Suppresses `thread_log`
-/// entries for peers outside `actor`'s lockdown allow list while still updating
-/// the stored timestamp. Returns sorted, deduplicated peers whose `thread_log`
-/// received entries so callers can wake only those peers.
+/// once when an active address turns Invisible), or if `actor` no longer has
+/// authenticated owner fingerprint `actor_fp`. When an item carries
+/// `thread_ref`, only the exact thread generation (`t.n::text = thread_ref`)
+/// matches so delayed reports for a reused thread name are dropped. Suppresses
+/// `thread_log` entries for peers outside `actor`'s lockdown allow list while
+/// still updating the stored timestamp. Returns sorted, deduplicated peers
+/// whose `thread_log` received entries so callers can wake only those peers.
 pub async fn touch_active_many(
     c: &mut deadpool_postgres::Object,
     actor: &str,
-    items: &[(String, String, chrono::DateTime<chrono::Utc>)],
+    actor_fp: &str,
+    items: &[(String, String, Option<String>, chrono::DateTime<chrono::Utc>)],
     allow_invisible: bool,
 ) -> Result<Vec<String>, tokio_postgres::Error> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let mut best: std::collections::HashMap<(&str, &str), chrono::DateTime<chrono::Utc>> = std::collections::HashMap::new();
-    for (w, t, at) in items {
+    let mut best: std::collections::HashMap<(&str, &str, Option<&str>), chrono::DateTime<chrono::Utc>> = std::collections::HashMap::new();
+    for (w, t, tref, at) in items {
         if w == actor {
             continue;
         }
-        best.entry((w.as_str(), t.as_str()))
+        best.entry((w.as_str(), t.as_str(), tref.as_deref()))
             .and_modify(|cur| {
                 if *at > *cur {
                     *cur = *at;
@@ -613,6 +617,9 @@ pub async fn touch_active_many(
         return Ok(Vec::new());
     };
     let (fp, status): (String, String) = (id_row.get(0), id_row.get(1));
+    if !crate::auth::ct_eq(fp.as_bytes(), actor_fp.as_bytes()) {
+        return Ok(Vec::new());
+    }
     if !allow_invisible && status == "invisible" {
         return Ok(Vec::new());
     }
@@ -620,23 +627,27 @@ pub async fn touch_active_many(
     let mut los: Vec<&str> = Vec::with_capacity(best.len());
     let mut his: Vec<&str> = Vec::with_capacity(best.len());
     let mut names: Vec<&str> = Vec::with_capacity(best.len());
+    let mut refs: Vec<Option<&str>> = Vec::with_capacity(best.len());
     let mut ats: Vec<chrono::DateTime<chrono::Utc>> = Vec::with_capacity(best.len());
-    for ((w, t), at) in &best {
+    for ((w, t, tref), at) in &best {
         let (lo, hi) = pair(actor, w);
         los.push(lo);
         his.push(hi);
         names.push(t);
+        refs.push(*tref);
         ats.push(*at);
     }
     let locked = db::query(
         &tx,
         "SELECT t.n, t.lo, t.hi, t.lo_active_at, t.hi_active_at, u.at
            FROM threads t
-           JOIN unnest($1::text[], $2::text[], $3::text[], $4::timestamptz[]) AS u(lo, hi, thread, at)
+           JOIN unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::timestamptz[]) AS u(lo, hi, thread, thread_ref, at)
              ON t.lo = u.lo AND t.hi = u.hi AND t.thread = u.thread
-          WHERE (t.lo = $5 AND t.lo_fp = $6) OR (t.hi = $5 AND t.hi_fp = $6)
+          WHERE ((t.lo = $6 AND t.lo_fp = $7) OR (t.hi = $6 AND t.hi_fp = $7))
+            AND (u.thread_ref IS NULL OR t.n::text = u.thread_ref)
+            AND t.lo <> t.hi
           ORDER BY t.n FOR UPDATE OF t",
-        &[&los, &his, &names, &ats, &actor, &fp],
+        &[&los, &his, &names, &refs, &ats, &actor, &fp],
     )
     .await?;
     let mut to_log: Vec<(String, i64)> = Vec::new();
@@ -669,22 +680,24 @@ pub async fn touch_active_many(
     Ok(logged_peers)
 }
 
-/// Resolve reported `(with, thread)` pairs into live hub thread entries bound
-/// to the exact thread ID and both current owner fingerprints. Non-existent,
-/// self-, or former-owner threads are dropped so they never enter live memory.
+/// Resolve reported `(with, thread, thread_ref?)` entries into live hub thread
+/// entries bound to the exact thread ID and both current owner fingerprints.
+/// Non-existent, self-, former-owner, or stale-`thread_ref` (reused name)
+/// threads are dropped so they never enter live memory.
 pub async fn resolve_live(
     c: &impl GenericClient,
     actor: &str,
     actor_fp: &str,
-    pairs: &std::collections::HashSet<(String, String)>,
+    entries: &std::collections::HashSet<(String, String, Option<String>)>,
 ) -> Result<std::collections::HashSet<crate::presence::LiveThread>, tokio_postgres::Error> {
-    if pairs.is_empty() {
+    if entries.is_empty() {
         return Ok(std::collections::HashSet::new());
     }
-    let mut los: Vec<&str> = Vec::with_capacity(pairs.len());
-    let mut his: Vec<&str> = Vec::with_capacity(pairs.len());
-    let mut names: Vec<&str> = Vec::with_capacity(pairs.len());
-    for (w, t) in pairs {
+    let mut los: Vec<&str> = Vec::with_capacity(entries.len());
+    let mut his: Vec<&str> = Vec::with_capacity(entries.len());
+    let mut names: Vec<&str> = Vec::with_capacity(entries.len());
+    let mut refs: Vec<Option<&str>> = Vec::with_capacity(entries.len());
+    for (w, t, tref) in entries {
         if w == actor {
             continue;
         }
@@ -692,6 +705,7 @@ pub async fn resolve_live(
         los.push(lo);
         his.push(hi);
         names.push(t);
+        refs.push(tref.as_deref());
     }
     if los.is_empty() {
         return Ok(std::collections::HashSet::new());
@@ -700,11 +714,12 @@ pub async fn resolve_live(
         c,
         "SELECT t.n, t.lo, t.hi, t.lo_fp, t.hi_fp, t.thread
            FROM threads t
-           JOIN unnest($1::text[], $2::text[], $3::text[]) AS u(lo, hi, thread)
+           JOIN unnest($1::text[], $2::text[], $3::text[], $4::text[]) AS u(lo, hi, thread, thread_ref)
              ON t.lo = u.lo AND t.hi = u.hi AND t.thread = u.thread
-          WHERE ((t.lo = $4 AND t.lo_fp = $5) OR (t.hi = $4 AND t.hi_fp = $5))
+          WHERE ((t.lo = $5 AND t.lo_fp = $6) OR (t.hi = $5 AND t.hi_fp = $6))
+            AND (u.thread_ref IS NULL OR t.n::text = u.thread_ref)
             AND t.lo <> t.hi",
-        &[&los, &his, &names, &actor, &actor_fp],
+        &[&los, &his, &names, &refs, &actor, &actor_fp],
     )
     .await?;
     let mut out = std::collections::HashSet::with_capacity(rows.len());
@@ -853,9 +868,11 @@ pub async fn touch_active_by_id(
     Ok(logged_peers)
 }
 
-/// Every thread of `slug` that was created, closed, reopened, removed, or had
-/// its peer's `active_at` moved after `after`, once each, as it is now.
-pub async fn news(hub: &Hub, c: &impl GenericClient, slug: &str, after: i64) -> Result<News, tokio_postgres::Error> {
+/// Every thread of `(slug, viewer_fp)` that was created, closed, reopened,
+/// removed, or had its peer's `active_at` moved after `after`, once each, as it
+/// is now. Scoped to the authenticated `viewer_fp` so address turnover during a
+/// parked poll or sync can never return another owner's thread changes.
+pub async fn news(hub: &Hub, c: &impl GenericClient, slug: &str, viewer_fp: &str, after: i64) -> Result<News, tokio_postgres::Error> {
     let head: i64 = db::query_one(c, "SELECT COALESCE((SELECT thread_seq FROM mailbox_heads WHERE slug = $1), 0)", &[&slug]).await?.get(0);
     // a cursor beyond what this hub has written comes from another history
     // (a restored database): start over
@@ -866,12 +883,13 @@ pub async fn news(hub: &Hub, c: &impl GenericClient, slug: &str, after: i64) -> 
         &format!(
             "SELECT l.seq, l.gone, {COLS} FROM thread_log l LEFT JOIN threads t ON t.n = l.thread_n
               WHERE l.slug = $1 AND l.seq > $2
-                -- an entry is its owner's: never another owner's of the same address
-                AND l.owner_fp = (SELECT i.fingerprint FROM identities i WHERE i.slug = $1)
+                -- an entry is its authenticated owner's: never another owner's of the same address
+                AND l.owner_fp = $3
+                AND (t.n IS NULL OR (t.lo = $1 AND t.lo_fp = $3) OR (t.hi = $1 AND t.hi_fp = $3))
               ORDER BY l.seq LIMIT {}",
             NEWS_BATCH + 1
         ),
-        &[&slug, &from],
+        &[&slug, &from, &viewer_fp],
     )
     .await?;
     let more = rows.len() > NEWS_BATCH;

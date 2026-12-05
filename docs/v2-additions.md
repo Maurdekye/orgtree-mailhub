@@ -1335,16 +1335,18 @@ symmetrically across all client kinds:
   `threads.hi_active_at` (monotonic; frozen while the actor's status is
   `invisible`). Updated on:
   - `POST /api/threads/send` (sender's side set to `received_at`),
-  - `POST /api/devices/active {device_id, active, thread?: {"with", "thread"}}`
+  - `POST /api/devices/active {device_id, active, thread?: {"with", "thread", "thread_ref"?: "<id>"}}`
     (device viewing a thread in foreground sets a live lease for `ACTIVE_FOR`
     and advances `active_at` when entering, switching away, ending, or on lease
-    expiry),
-  - `POST /api/presence {..., thread_active?: {<with>: {<thread>: {"active": bool, "active_at"?: "<RFC 3339>"|null}}} | null}`
+    expiry; optional `thread_ref` matches the thread's catalog `id` so delayed
+    reports for a removed/recreated thread name are dropped),
+  - `POST /api/presence {..., thread_active?: {<with>: {<thread>: {"active": bool, "active_at"?: "<RFC 3339>"|null, "thread_ref"?: "<id>"|null}}} | null}`
     (replaces the address's declared live active threads, and monotonically
-    advances `active_at` with the same `now` clock-skew handling; up to 2,000
-    entries; omitted leaves the previous declared set unchanged, `null` clears
-    it; going offline or turning `invisible` while declaring a thread active
-    stamps `active_at = now` once).
+    advances `active_at` with the same `now` clock-skew handling; optional
+    `thread_ref` drops delayed reports whose `id` does not match the current
+    thread; up to 2,000 entries; omitted leaves the previous declared set
+    unchanged, `null` clears it; going offline or turning `invisible` while
+    declaring a thread active stamps `active_at = now` once).
 - **Wire delivery** (only to callers that ask for threads):
   - Thread objects in `threads.changes` (on `/api/sync` and `/api/poll`) and
     `GET /api/threads` carry `"active_at"` (peer's last active time in that
