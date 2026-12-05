@@ -695,11 +695,13 @@ X-Org-Auth: <slug>:<secret>
 - **Everyone else** sees only its effect: `online`, `busy` and `dnd` in sync
   answers and roster rows, as for any address. The choice itself (`auto`
   against `online`, say) is told to no one else.
-- People only: anyone else is refused, 403 `only a person chooses a status;
-  an org says busy and Do not disturb with POST /api/presence`. Other
-  refusals: 401 without credentials; 422 `status is required: auto, online,
-  busy, dnd or invisible` and `status must be auto, online, busy, dnd or
-  invisible`.
+- Pre-2.8.0 hubs only: non-`person` addresses were refused with 403 `only a
+  person chooses a status; an org says busy and Do not disturb with POST
+  /api/presence`. Starting in Mail hub 2.8.0 (feature `client_kinds`, schema
+  21), every client kind may choose a status via `POST /api/status` (see
+  "Client kinds" below). Other refusals: 401 without credentials; 422
+  `status is required: auto, online, busy, dnd or invisible` and `status must
+  be auto, online, busy, dnd or invisible`.
 - ⚠ Schemas 11 and 12 are one-way steps: once a database has them, a hub
   without them refuses that database (docs/OPERATIONS.md).
 - `/healthz` lists the feature `status`, and `invisible` where Invisible is
@@ -1432,16 +1434,30 @@ is informational to people and clients on either end.
   a subtype of `agent/` (e.g. `agent/support-bot`).
 - **Validation and legacy translation.**
   - 1 to 64 Unicode scalar characters after trimming; single-line printable
-    only (no control or bidi characters); malformed values return `422`.
+    only (no control, bidi, or U+2028/U+2029 line/paragraph separator
+    characters); malformed values return `422`.
   - Original case is preserved for display; built-in bases and prefixes match
     case-insensitively on the first `/`.
   - Empty subtype suffixes (`person/`, `agent/`, `agent/org/`, `chat/`,
-    `org/`) return `422`.
+    `chat/org/`, `org/`) return `422`.
   - Legacy API aliases are translated on write: `chat` -> `agent`,
-    `chat/<X>` -> `agent/<X>`, `org` -> `agent/org`,
+    `chat/<X>` -> `agent/<X>` (including `chat/org` -> `agent/org` and
+    `chat/org/<X>` -> `agent/org/<X>`), `org` -> `agent/org`,
     `org/<X>` -> `agent/org/<X>`. Omitted or empty `kind` defaults to
     `agent/org` on first registration and leaves the stored kind unchanged on
     re-registration.
+  - **Legacy read compatibility.** Clients opt in to canonical kinds on read by
+    sending `"client_kinds": true` in the JSON body (`POST /api/register`,
+    `POST /api/sync`, `POST /api/poll`, `POST /api/profile`, and WebSocket
+    stream `sync`/`poll` frames) or `?client_kinds=1` / `?client_kinds=true` on
+    `GET /api/roster`, `GET /api/directory`, and `POST /api/poll`. Clients that
+    do not opt in receive the pre-2.8.0 words (`agent/org` and `agent/org/*` ->
+    `"org"`, `agent` and `agent/*` -> `"chat"`, `person` and `person/*` ->
+    `"person"`, custom strings verbatim), so pre-2.8.0 clients keep recognizing
+    orgs and chats regardless of upgrade order. The built-in `/ui/data` page
+    always receives canonical kinds. `POST /api/poll` also returns `"now"`
+    (hub unix ms) alongside `roster` so polling clients can compute hub clock
+    offsets for cross-hub last-seen merging.
 - **Updating `kind`.** Any address may update its `kind` via `POST /api/register`
   (when non-empty) or `POST /api/profile` (`kind`, optional `kind_at` / `at`
   timestamp in unix ms, LWW like `name_at` and `about_at`; exposed on roster
@@ -1451,10 +1467,18 @@ is informational to people and clients on either end.
   including `invisible` and `dnd`), device activity (`POST /api/devices/active`,
   with 1-hour idle-busy applying behaviorally only to addresses that report
   device activity), declared presence (`POST /api/presence` `busy`, `dnd`,
-  `active`, `active_at`), monotonic `active_at` updates on message send while
-  not `invisible`, reading language (`POST /api/profile {language}`, exposed on
-  roster rows), and uniform untimed re-registration (fills empty display fields
-  only).
+  `active`, `active_at`, `thread_active`), monotonic `active_at` updates on
+  message send while not `invisible`, reading language
+  (`POST /api/profile {language}`, exposed on roster rows), and uniform untimed
+  re-registration (fills empty display fields only).
+  - Going `invisible` snapshots any shown contact/thread activity once at the
+    transition moment and freezes `active_at` while Invisible even across later
+    disconnects or lease expiries.
+  - Per-thread activity (`active` / `active_at`) is bound to exact hub thread
+    IDs and both current owner fingerprints, cleared when an address is observed
+    offline, omitted consistently for self-threads across list/sync/poll, and
+    suppressed from `thread_log` and wakes for peers outside an active lockdown
+    allow list (refreshed automatically when lockdown lifts or adds that peer).
 - **Translation (`translate_agents`).** A message is translated when hub
   translation is enabled, the recipient has a chosen reading `language`,
   `primary(recipient.language) != primary(sender_lang)`, and either

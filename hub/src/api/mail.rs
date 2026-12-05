@@ -1449,10 +1449,10 @@ pub async fn directory(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 
 // ------------------------------------------------------------------- profile
 
-/// G2: the owner edits the display name (`name`, up to 48 characters) and
-/// the about line (`about`, up to 200) after registration; the roster's
-/// `org_name` and `blurb` carry them, so every directory shows the change at
-/// its next poll. The address, the username and the kind never change.
+/// G2 / v2.8.0: the owner edits the display name (`name`, up to 48 characters),
+/// the about line (`about`, up to 200), reading `language`, and informational
+/// `kind` after registration; the roster carries them so every directory shows
+/// the change at its next poll/sync. The address and username never change.
 /// `org_name`/`blurb` are accepted as the same fields' roster spellings.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn profile(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {

@@ -1340,20 +1340,18 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 /// 2026-11-24 13:16Z): less is the request's latency.
 pub const SKEW_IGNORED: chrono::Duration = chrono::Duration::seconds(2);
 
-/// `POST /api/status {status, slug?}` (v2.3.0): a person chooses how they
-/// show: `auto` (the hub's rules: online, and busy an hour after their last
-/// device in use), `online` (whatever those say), `busy` or `dnd` (Do not
-/// disturb, a part of busy), or `invisible` (schema 12: offline to everyone
-/// else, their roster rows' `last_seen` held at the moment they chose it in
-/// `identities.status_since`, kept while they stay Invisible). Kept in `identities.status` until they choose
-/// again, across a restart and while they are offline; it shows only while
-/// they are online (offline wins, user 2026-10-31 09:03Z, "Offline for
-/// both"). Every sync answer of theirs says it (`status`), and their parked
-/// syncs are woken for it: a device in use answers at once (it is in the
-/// cursor's print), so each of their devices knows it (Hubchat shows no
-/// notifications on any of them on Do not disturb). People only: an org says
-/// busy and Do not disturb with `POST /api/presence`. The credentials and
-/// `slug` of a poll; no device.
+/// `POST /api/status {status, slug?}` (v2.3.0; all client kinds since v2.8.0
+/// `client_kinds`): any registered address chooses how it shows: `auto` (the
+/// hub's rules: online, and busy an hour after its last device in use if it
+/// reports device activity), `online` (whatever those say), `busy` or `dnd`
+/// (Do not disturb, a part of busy), or `invisible` (schema 12: offline to
+/// everyone else, its roster rows' `last_seen` held in `identities.status_since`
+/// and its contact/thread `active_at` stamped once at the visible-to-invisible
+/// transition and frozen while Invisible). Kept in `identities.status` until
+/// changed again, across restarts and offline periods; shows only while online
+/// (offline wins, user 2026-10-31 09:03Z, "Offline for both"). Every sync
+/// answer of the address says it (`status`), and its parked syncs are woken for
+/// it (in the cursor's print). The credentials and `slug` of a poll; no device.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn status(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let body = req.json_object_strict().await?;
