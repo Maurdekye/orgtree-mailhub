@@ -1032,3 +1032,220 @@ async fn delayed_thread_active_report_with_stale_thread_ref_dropped_on_recreated
     alice_poll.abort();
     carol_poll.abort();
 }
+
+/// Follow-up #1b: when a replacement thread under a reused name ALREADY has an
+/// active lease, a delayed report carrying the old thread_ref (on either
+/// POST /api/devices/active or POST /api/presence) must leave the replacement
+/// lease and its active_at completely untouched (no lease clear, no arrival-time stamp).
+#[tokio::test]
+async fn stale_thread_ref_preserves_existing_replacement_lease_and_timestamp() {
+    let (_pg, hub, _url) = test_hub("hubstastalepres").await;
+    let alice = register(&hub, "alice", "agent/org").await;
+    let carol = register(&hub, "carol", "person").await;
+    let bob = register(&hub, "bob", "person").await;
+
+    // Create, remove, and recreate threads under the same names for the same contact pairs
+    let o1 = post(&hub, &alice, "/api/threads", json!({ "with": &bob.0, "thread": "reused-pres" })).await;
+    assert_eq!(o1.code(), 200, "{}", o1.text());
+    let old_pres_id = o1.json()["thread"]["id"].as_str().unwrap().to_string();
+
+    let o2 = post(&hub, &carol, "/api/threads", json!({ "with": &bob.0, "thread": "reused-dev" })).await;
+    assert_eq!(o2.code(), 200, "{}", o2.text());
+    let old_dev_id = o2.json()["thread"]["id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        post(&hub, &alice, "/api/threads/state", json!({ "with": &bob.0, "thread": "reused-pres", "state": "closed" })).await.code(),
+        200
+    );
+    assert_eq!(
+        post(&hub, &carol, "/api/threads/state", json!({ "with": &bob.0, "thread": "reused-dev", "state": "closed" })).await.code(),
+        200
+    );
+    {
+        let c = hub.db.get().await.unwrap();
+        c.execute(
+            "UPDATE threads SET state_at = now() - interval '31 days', created_at = now() - interval '40 days'",
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+    mailhub::sweep::run_once(&hub).await.expect("sweep old closed empty threads");
+
+    let n1 = post(&hub, &alice, "/api/threads", json!({ "with": &bob.0, "thread": "reused-pres" })).await;
+    assert_eq!(n1.code(), 200, "{}", n1.text());
+    let new_pres_id = n1.json()["thread"]["id"].as_str().unwrap().to_string();
+    assert_ne!(old_pres_id, new_pres_id);
+
+    let n2 = post(&hub, &carol, "/api/threads", json!({ "with": &bob.0, "thread": "reused-dev" })).await;
+    assert_eq!(n2.code(), 200, "{}", n2.text());
+    let new_dev_id = n2.json()["thread"]["id"].as_str().unwrap().to_string();
+    assert_ne!(old_dev_id, new_dev_id);
+
+    let alice_poll = park_poll(&hub, &alice);
+    let carol_poll = park_poll(&hub, &carol);
+
+    // Establish replacement leases FIRST (before any stale report arrives)
+    let alice_mark = "2026-12-05T11:00:00.000Z";
+    let ok_pres = post(
+        &hub,
+        &alice,
+        "/api/presence",
+        json!({
+            "busy": false,
+            "thread_active": {
+                &bob.0: {
+                    "reused-pres": { "active": true, "active_at": alice_mark, "thread_ref": new_pres_id }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ok_pres.code(), 200, "{}", ok_pres.text());
+    assert_eq!(ok_pres.json()["thread_active"]["active"], json!(1), "{}", ok_pres.text());
+
+    let ok_dev = post(
+        &hub,
+        &carol,
+        "/api/devices/active",
+        json!({
+            "device_id": "c1",
+            "active": true,
+            "thread": { "with": &bob.0, "thread": "reused-dev", "thread_ref": new_dev_id }
+        }),
+    )
+    .await;
+    assert_eq!(ok_dev.code(), 200, "{}", ok_dev.text());
+
+    let s0 = post(&hub, &bob, "/api/sync", json!({ "device_id": "b1", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(s0["thread_active"][&alice.0], json!(["reused-pres"]), "{s0}");
+    assert_eq!(s0["thread_active"][&carol.0], json!(["reused-dev"]), "{s0}");
+
+    let alice_initial = list_row(&hub, &bob, &alice.0, "reused-pres").await["active_at"].clone();
+    assert_eq!(at(&alice_initial), at(&json!(alice_mark)));
+    let carol_initial = list_row(&hub, &bob, &carol.0, "reused-dev").await["active_at"].clone();
+    assert!(carol_initial.is_string(), "expected initial active_at on replacement device lease: {carol_initial}");
+
+    // Ensure arrival wall clock strictly exceeds carol_initial
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Stale POST /api/devices/active (active: true with old_dev_id) must NOT clear
+    // the active replacement lease and must NOT stamp it with arrival time.
+    let stale_dev_on = post(
+        &hub,
+        &carol,
+        "/api/devices/active",
+        json!({
+            "device_id": "c1",
+            "active": true,
+            "thread": { "with": &bob.0, "thread": "reused-dev", "thread_ref": old_dev_id }
+        }),
+    )
+    .await;
+    assert_eq!(stale_dev_on.code(), 200, "{}", stale_dev_on.text());
+
+    let s1 = post(&hub, &bob, "/api/sync", json!({ "device_id": "b1", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(
+        s1["thread_active"][&carol.0],
+        json!(["reused-dev"]),
+        "stale devices/active(true) cleared replacement thread lease: {s1}"
+    );
+    let carol_after_on = list_row(&hub, &bob, &carol.0, "reused-dev").await["active_at"].clone();
+    assert_eq!(
+        carol_after_on, carol_initial,
+        "stale devices/active(true) stamped replacement thread with arrival time"
+    );
+
+    // Stale POST /api/devices/active (active: false with old_dev_id) must also leave
+    // the replacement lease and its timestamp untouched.
+    let stale_dev_off = post(
+        &hub,
+        &carol,
+        "/api/devices/active",
+        json!({
+            "device_id": "c1",
+            "active": false,
+            "thread": { "with": &bob.0, "thread": "reused-dev", "thread_ref": old_dev_id }
+        }),
+    )
+    .await;
+    assert_eq!(stale_dev_off.code(), 200, "{}", stale_dev_off.text());
+
+    let s2 = post(&hub, &bob, "/api/sync", json!({ "device_id": "b1", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(
+        s2["thread_active"][&carol.0],
+        json!(["reused-dev"]),
+        "stale devices/active(false) cleared replacement thread lease: {s2}"
+    );
+    assert_eq!(
+        list_row(&hub, &bob, &carol.0, "reused-dev").await["active_at"],
+        carol_initial,
+        "stale devices/active(false) stamped replacement thread with arrival time"
+    );
+
+    // Stale POST /api/presence (both active: true and active: false with old_pres_id)
+    // must NOT clear alice's live replacement lease or change its active_at.
+    for stale_active in [true, false] {
+        let stale_pres = post(
+            &hub,
+            &alice,
+            "/api/presence",
+            json!({
+                "busy": false,
+                "thread_active": {
+                    &bob.0: {
+                        "reused-pres": {
+                            "active": stale_active,
+                            "active_at": "2026-12-05T12:30:00.000Z",
+                            "thread_ref": old_pres_id
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(stale_pres.code(), 200, "{}", stale_pres.text());
+        assert_eq!(stale_pres.json()["thread_active"]["active"], json!(0), "{}", stale_pres.text());
+
+        let sp = post(&hub, &bob, "/api/sync", json!({ "device_id": "b1", "wait": 0, "threads": "" })).await.json();
+        assert_eq!(
+            sp["thread_active"][&alice.0],
+            json!(["reused-pres"]),
+            "stale presence(active={stale_active}) cleared replacement thread lease: {sp}"
+        );
+        assert_eq!(
+            list_row(&hub, &bob, &alice.0, "reused-pres").await["active_at"],
+            alice_initial,
+            "stale presence(active={stale_active}) modified replacement active_at"
+        );
+    }
+
+    // Positive controls: matching new_pres_id / threadless active:false still clear cleanly
+    let clear_pres = post(
+        &hub,
+        &alice,
+        "/api/presence",
+        json!({
+            "busy": false,
+            "thread_active": {
+                &bob.0: { "reused-pres": { "active": false, "thread_ref": new_pres_id } }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(clear_pres.code(), 200, "{}", clear_pres.text());
+
+    let clear_dev = post(&hub, &carol, "/api/devices/active", json!({ "device_id": "c1", "active": false })).await;
+    assert_eq!(clear_dev.code(), 200, "{}", clear_dev.text());
+
+    let s3 = post(&hub, &bob, "/api/sync", json!({ "device_id": "b1", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(s3["thread_active"], json!({}), "positive controls failed to clear leases: {s3}");
+    let carol_final = list_row(&hub, &bob, &carol.0, "reused-dev").await["active_at"].clone();
+    assert!(
+        at(&carol_final) > at(&carol_initial),
+        "positive control active:false should advance active_at: initial={carol_initial} final={carol_final}"
+    );
+
+    alice_poll.abort();
+    carol_poll.abort();
+}
