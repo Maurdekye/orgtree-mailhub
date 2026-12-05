@@ -1030,11 +1030,27 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
     // the recipient's row is locked for the length of this short
-    // transaction: per recipient, commit order is received_at order
-    let known = !to.contains('\0')
-        && db::query_opt(&tx, "SELECT 1 FROM identities WHERE slug = $1 FOR UPDATE", &[&to]).await?.is_some();
-    if !known {
+    // transaction: per recipient, commit order is received_at order.
+    // For thread sends, lock both sender and recipient in address order
+    // (same order as `api/threads.rs::lock_pair`) so `touch_active_in_tx`
+    // serializes its lockdown check with the sender's concurrent lockdown edits.
+    if to.contains('\0') {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("no org registered as {}", py_repr_str(&to)));
+    }
+    if into_thread.is_some() && frm != to {
+        let both: &[&str] = &[frm.as_str(), to.as_str()];
+        let rows = db::query(&tx, "SELECT slug FROM identities WHERE slug = ANY($1) ORDER BY slug FOR UPDATE", &[&both]).await?;
+        if !rows.iter().any(|r| r.get::<_, String>(0) == frm) {
+            return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+        }
+        if !rows.iter().any(|r| r.get::<_, String>(0) == to) {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("no org registered as {}", py_repr_str(&to)));
+        }
+    } else {
+        let known = db::query_opt(&tx, "SELECT 1 FROM identities WHERE slug = $1 FOR UPDATE", &[&to]).await?.is_some();
+        if !known {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("no org registered as {}", py_repr_str(&to)));
+        }
     }
     // v2.7.0: the thread's row, held until commit: a close, a removal and
     // this send are each ordered before or after one another

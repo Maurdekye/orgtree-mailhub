@@ -613,7 +613,11 @@ pub async fn touch_active_many(
         return Ok(Vec::new());
     }
     let tx = c.transaction().await?;
-    let Some(id_row) = db::query_opt(&tx, "SELECT fingerprint, status FROM identities WHERE slug = $1", &[&actor]).await? else {
+    // Lock `actor`'s identity row FOR SHARE before reading lockdown policy so
+    // activity writes and `api/lockdown.rs::set` (`identities FOR UPDATE` ->
+    // `lockdowns` -> `refresh_active_for_peers` -> `mailbox_heads`) strictly
+    // serialize without changing global lock order (`identities` -> `threads` -> `mailbox_heads`).
+    let Some(id_row) = db::query_opt(&tx, "SELECT fingerprint, status FROM identities WHERE slug = $1 FOR SHARE", &[&actor]).await? else {
         return Ok(Vec::new());
     };
     let (fp, status): (String, String) = (id_row.get(0), id_row.get(1));
@@ -865,7 +869,11 @@ pub async fn touch_active_by_id(
             .or_insert((lt, *at));
     }
     let tx = c.transaction().await?;
-    let Some(id_row) = db::query_opt(&tx, "SELECT fingerprint, status FROM identities WHERE slug = $1", &[&actor]).await? else {
+    // Lock `actor`'s identity row FOR SHARE before reading lockdown policy so
+    // activity writes and `api/lockdown.rs::set` (`identities FOR UPDATE` ->
+    // `lockdowns` -> `refresh_active_for_peers` -> `mailbox_heads`) strictly
+    // serialize without changing global lock order (`identities` -> `threads` -> `mailbox_heads`).
+    let Some(id_row) = db::query_opt(&tx, "SELECT fingerprint, status FROM identities WHERE slug = $1 FOR SHARE", &[&actor]).await? else {
         return Ok(Vec::new());
     };
     let (fp, status): (String, String) = (id_row.get(0), id_row.get(1));
