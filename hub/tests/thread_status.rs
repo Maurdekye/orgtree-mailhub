@@ -676,3 +676,48 @@ async fn offline_clears_foreground_device_thread_leases_on_reconnect() {
     let org_sync = post(&hub, &org, "/api/sync", json!({ "device_id": "o1", "wait": 0, "threads": "" })).await.json();
     assert_eq!(org_sync["thread_active"], json!({}), "old thread lease leaked into thread_active: {org_sync}");
 }
+
+#[tokio::test]
+async fn self_threads_omit_activity_consistently_across_list_and_sync() {
+    let (_pg, hub, _url) = test_hub("hubstaself").await;
+    let ann = register(&hub, "ann", "person").await;
+    create(&hub, &ann, &ann.0, "notes").await;
+
+    // Send into self-thread, report presence and foreground device on it
+    assert_eq!(
+        post(&hub, &ann, "/api/threads/send", json!({ "to": &ann.0, "thread_id": "notes", "body": "memo" })).await.code(),
+        200
+    );
+    assert_eq!(
+        post(
+            &hub,
+            &ann,
+            "/api/presence",
+            json!({ "busy": false, "thread_active": { &ann.0: { "notes": { "active": true, "active_at": "2026-12-01T10:00:00.000Z" } } } }),
+        )
+        .await
+        .code(),
+        200
+    );
+    assert_eq!(
+        post(
+            &hub,
+            &ann,
+            "/api/devices/active",
+            json!({ "device_id": "a1", "active": true, "thread": { "with": &ann.0, "thread": "notes" } }),
+        )
+        .await
+        .code(),
+        200
+    );
+
+    // GET /api/threads and POST /api/sync must agree: no active_at and active == false on self-threads
+    let row = list_row(&hub, &ann, &ann.0, "notes").await;
+    assert_eq!(row["active"], json!(false), "self-thread must not be active: {row}");
+    assert!(row.get("active_at").is_none(), "self-thread must omit active_at consistently across list and sync: {row}");
+
+    let sync = post(&hub, &ann, "/api/sync", json!({ "device_id": "a2", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(sync["thread_active"], json!({}), "{sync}");
+    let news = sync["threads"]["changes"].as_array().unwrap().iter().find(|c| c["thread"] == json!("notes")).unwrap();
+    assert!(news.get("active_at").is_none(), "self-thread sync row must omit active_at: {news}");
+}
