@@ -1249,3 +1249,173 @@ async fn stale_thread_ref_preserves_existing_replacement_lease_and_timestamp() {
     alice_poll.abort();
     carol_poll.abort();
 }
+
+/// Follow-up #3: activity logging (touch_active_many, touch_active_by_id,
+/// touch_active_in_tx) must serialize against a concurrent lockdown edit
+/// holding `identities FOR UPDATE` so:
+/// (A) on a lockdown grant/lift, an overlapping first activity write cannot
+///     commit under the stale denial after refresh_active_for_peers ran;
+/// (B) on a lockdown close, an overlapping activity write cannot append a
+///     named thread_log entry using stale pre-close permission.
+#[tokio::test]
+async fn lockdown_edit_serializes_with_concurrent_thread_activity_logging() {
+    let (_pg, hub, _url) = test_hub("hubstalockrace").await;
+    let org = register(&hub, "org", "agent/org").await;
+    let bob = register(&hub, "bob", "person").await;
+
+    let r_grant = post(&hub, &org, "/api/threads", json!({ "with": &bob.0, "thread": "grant-race" })).await;
+    assert_eq!(r_grant.code(), 200, "{}", r_grant.text());
+    let r_pres = post(&hub, &org, "/api/threads", json!({ "with": &bob.0, "thread": "close-pres" })).await;
+    assert_eq!(r_pres.code(), 200, "{}", r_pres.text());
+    let r_dev = post(&hub, &org, "/api/threads", json!({ "with": &bob.0, "thread": "close-dev" })).await;
+    assert_eq!(r_dev.code(), 200, "{}", r_dev.text());
+    let close_dev_n: i64 = r_dev.json()["thread"]["id"].as_str().unwrap().parse().unwrap();
+    let r_send = post(&hub, &org, "/api/threads", json!({ "with": &bob.0, "thread": "close-send" })).await;
+    assert_eq!(r_send.code(), 200, "{}", r_send.text());
+
+    // Read owner fingerprints for direct LiveThread construction (presence_loop path)
+    let (org_fp, bob_fp): (String, String) = {
+        let c = hub.db.get().await.unwrap();
+        let ofp: String = c.query_one("SELECT fingerprint FROM identities WHERE slug = $1", &[&org.0]).await.unwrap().get(0);
+        let bfp: String = c.query_one("SELECT fingerprint FROM identities WHERE slug = $1", &[&bob.0]).await.unwrap().get(0);
+        (ofp, bfp)
+    };
+
+    // --- Part A: Grant race (lockdown lift overlaps first activity write) ---
+    assert_eq!(post(&hub, &org, "/api/lockdown", json!({ "on": true, "allow": [] })).await.code(), 200);
+    let bob_s0 = post(&hub, &bob, "/api/sync", json!({ "device_id": "b1", "wait": 0, "threads": "" })).await.json();
+    let bob_tcur0 = bob_s0["threads"]["cursor"].as_str().unwrap().to_string();
+
+    // Hold org's identity row lock FOR UPDATE, lift lockdown, and run catch-up
+    // BEFORE committing — the exact critical section of api/lockdown.rs::set.
+    let mut c_lock = hub.db.get().await.unwrap();
+    let tx_grant = c_lock.transaction().await.unwrap();
+    let _ = tx_grant
+        .query_one("SELECT fingerprint FROM identities WHERE slug = $1 FOR UPDATE", &[&org.0])
+        .await
+        .unwrap();
+    tx_grant
+        .execute("UPDATE lockdowns SET on_ = false, rev = rev + 1, since = NULL WHERE address = $1", &[&org.0])
+        .await
+        .unwrap();
+    tx_grant.execute("DELETE FROM lockdown_allow WHERE address = $1", &[&org.0]).await.unwrap();
+    let empty_excl = std::collections::HashSet::new();
+    let refreshed = mailhub::threads::refresh_active_for_peers(&tx_grant, &org.0, &org_fp, None, &empty_excl).await.unwrap();
+    assert!(refreshed.is_empty(), "expected no activity before overlapping writer: {refreshed:?}");
+
+    let grant_mark = "2026-12-05T11:30:00.000Z";
+    let hub_a = hub.clone();
+    let org_a = org.clone();
+    let bob_slug_a = bob.0.clone();
+    let grant_writer = tokio::spawn(async move {
+        post(
+            &hub_a,
+            &org_a,
+            "/api/presence",
+            json!({
+                "busy": false,
+                "thread_active": {
+                    &bob_slug_a: { "grant-race": { "active": false, "active_at": grant_mark } }
+                }
+            }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    tx_grant.commit().await.unwrap();
+    hub.lockdown.reload(&c_lock, &org.0).await.unwrap();
+
+    let grant_resp = grant_writer.await.unwrap();
+    assert_eq!(grant_resp.code(), 200, "{}", grant_resp.text());
+
+    // Newly allowed bob MUST see the activity update in thread_log (not dropped by stale denial)
+    let bob_s1 = post(&hub, &bob, "/api/sync", json!({ "device_id": "b1", "wait": 0, "threads": &bob_tcur0 })).await.json();
+    let grant_changes = bob_s1["threads"]["changes"].as_array().unwrap();
+    assert!(
+        grant_changes.iter().any(|ch| ch["thread"] == json!("grant-race") && ch.get("active_at").is_some()),
+        "grant race dropped thread_log entry for newly allowed peer: {bob_s1}"
+    );
+    let bob_tcur1 = bob_s1["threads"]["cursor"].as_str().unwrap().to_string();
+
+    // --- Part B: Close race (lockdown close overlaps touch_active_many, touch_active_by_id, touch_active_in_tx) ---
+    let tx_close = c_lock.transaction().await.unwrap();
+    let _ = tx_close
+        .query_one("SELECT fingerprint FROM identities WHERE slug = $1 FOR UPDATE", &[&org.0])
+        .await
+        .unwrap();
+    tx_close
+        .execute("UPDATE lockdowns SET on_ = true, rev = rev + 1, since = now() WHERE address = $1", &[&org.0])
+        .await
+        .unwrap();
+    tx_close.execute("DELETE FROM lockdown_allow WHERE address = $1", &[&org.0]).await.unwrap();
+
+    // 1. touch_active_many via POST /api/presence
+    let hub_b1 = hub.clone();
+    let org_b1 = org.clone();
+    let bob_slug_b1 = bob.0.clone();
+    let pres_writer = tokio::spawn(async move {
+        post(
+            &hub_b1,
+            &org_b1,
+            "/api/presence",
+            json!({
+                "busy": false,
+                "thread_active": {
+                    &bob_slug_b1: { "close-pres": { "active": false, "active_at": "2026-12-05T11:35:00.000Z" } }
+                }
+            }),
+        )
+        .await
+    });
+
+    // 2. touch_active_by_id directly (as presence_loop / lease expiry runs)
+    let hub_b2 = hub.clone();
+    let org_slug_b2 = org.0.clone();
+    let bob_slug_b2 = bob.0.clone();
+    let org_fp_b2 = org_fp.clone();
+    let bob_fp_b2 = bob_fp.clone();
+    let by_id_writer = tokio::spawn(async move {
+        let mut c = hub_b2.db.get().await.unwrap();
+        let lt = mailhub::presence::LiveThread {
+            n: close_dev_n,
+            with: bob_slug_b2,
+            thread: "close-dev".to_string(),
+            reporter_fp: org_fp_b2,
+            peer_fp: bob_fp_b2,
+        };
+        let t = DateTime::parse_from_rfc3339("2026-12-05T11:36:00.000Z").unwrap().with_timezone(&Utc);
+        mailhub::threads::touch_active_by_id(&mut c, &org_slug_b2, &[(lt, t)], false).await.unwrap()
+    });
+
+    // 3. touch_active_in_tx via POST /api/threads/send on an already-open thread
+    let hub_b3 = hub.clone();
+    let org_b3 = org.clone();
+    let bob_slug_b3 = bob.0.clone();
+    let send_writer = tokio::spawn(async move {
+        post(
+            &hub_b3,
+            &org_b3,
+            "/api/threads/send",
+            json!({ "to": &bob_slug_b3, "thread_id": "close-send", "body": "racing close" }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    tx_close.commit().await.unwrap();
+    hub.lockdown.reload(&c_lock, &org.0).await.unwrap();
+
+    assert_eq!(pres_writer.await.unwrap().code(), 200);
+    let by_id_logged = by_id_writer.await.unwrap();
+    assert!(by_id_logged.is_empty(), "touch_active_by_id logged peer despite concurrent lockdown close: {by_id_logged:?}");
+    assert_eq!(send_writer.await.unwrap().code(), 200);
+
+    // Bob MUST NOT receive any named thread_log change from the three writes serialized after lockdown closed
+    let bob_s2 = post(&hub, &bob, "/api/sync", json!({ "device_id": "b1", "wait": 0, "threads": &bob_tcur1 })).await.json();
+    assert_eq!(
+        bob_s2["threads"]["changes"],
+        json!([]),
+        "close race appended named thread_log changes after lockdown closed: {bob_s2}"
+    );
+}
