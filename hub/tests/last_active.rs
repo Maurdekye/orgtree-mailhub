@@ -649,10 +649,14 @@ async fn the_upgrade_fills_last_active_from_what_the_hub_has() {
     assert!(ms(at(&row(ivy.0.clone()).await["active_at"]), ivy_since) <= 1, "an Invisible person: never later than when they chose it");
     let bot_row = row(bot.0.clone()).await;
     assert!(ms(at(&bot_row["active_at"]), sent) <= 1, "an agent session: its last message sent");
-    assert_eq!(bot_row["kind"], json!("agent"), "schema 21 migrated legacy chat -> agent");
+    assert_eq!(bot_row["kind"], json!("chat"), "legacy roster read without client_kinds stays chat");
     let acme_row = row(acme.0.clone()).await;
     assert_eq!(acme_row["active_at"], Value::Null, "an org: until its engine says it");
-    assert_eq!(acme_row["kind"], json!("agent/org"), "schema 21 migrated legacy org -> agent/org");
+    assert_eq!(acme_row["kind"], json!("org"), "legacy roster read without client_kinds stays org");
+    let ck_roster = Call::new("GET", "/api/roster?client_kinds=1").auth(pair(&wes.0, &wes.1)).send(&hub).await.json();
+    let ck_row = |slug: &str| ck_roster["roster"].as_array().unwrap().iter().find(|r| r["slug"] == json!(slug)).unwrap().clone();
+    assert_eq!(ck_row(&bot.0)["kind"], json!("agent"), "schema 21 migrated legacy chat -> agent");
+    assert_eq!(ck_row(&acme.0)["kind"], json!("agent/org"), "schema 21 migrated legacy org -> agent/org");
     assert_eq!(row(wes.0.clone()).await["active_at"], Value::Null, "a person with no device ever in use: none");
     println!("  ok  schema 15 fills active_at and schema 21 migrates legacy kinds");
     let moved: Vec<String> = sql

@@ -903,11 +903,22 @@ pub async fn presence_loop(hub: Arc<Hub>) {
         ended_threads.sort_unstable();
         ended_threads.dedup();
 
-        if now != last || !dropped.is_empty() || !ended_threads.is_empty() {
+        // One-shot snapshots captured when a visible active address switched to
+        // Invisible (`POST /api/status`): stamped once on this next tick so
+        // `active_at` matches normal offline timing (no exact millisecond tie
+        // with `status_since`) and stays frozen across later disconnects.
+        let mut inv_ended = hub.presence.take_invisible_active();
+        inv_ended.sort_unstable();
+        inv_ended.dedup();
+        let mut inv_threads = hub.presence.take_invisible_threads();
+        inv_threads.sort_unstable();
+        inv_threads.dedup();
+
+        if now != last || !dropped.is_empty() || !ended_threads.is_empty() || !inv_ended.is_empty() || !inv_threads.is_empty() {
             let gone: Vec<String> = last.sets.online.iter().filter(|s| now.sets.online.binary_search(s).is_err()).cloned().collect();
             let idle_all: Vec<String> = last.sets.active.iter().filter(|s| now.sets.active.binary_search(s).is_err()).cloned().collect();
             // behavioral: only addresses whose active came from a device lease
-            // (`last.device_active`) or that went offline/invisible while
+            // (`last.device_active`) or that went offline while visible and
             // declared-active (`dropped`) get `active_at = now`. An explicit
             // `POST /api/presence {active: false, active_at}` keeps the time
             // it declared.
@@ -920,14 +931,25 @@ pub async fn presence_loop(hub: Arc<Hub>) {
                     tracing::warn!(error = %format!("{e:#}"), "could not keep when addresses were last active");
                 }
             }
+            if !inv_ended.is_empty() {
+                if let Err(e) = active_ended_invisible(&hub, &inv_ended).await {
+                    tracing::warn!(error = %format!("{e:#}"), "could not keep when newly-invisible addresses were last active");
+                }
+            }
             if !ended_threads.is_empty() {
-                if let Err(e) = thread_active_ended(&hub, &ended_threads).await {
+                if let Err(e) = thread_active_ended(&hub, &ended_threads, false).await {
                     tracing::warn!(error = %format!("{e:#}"), "could not keep when threads were last active");
+                }
+            }
+            if !inv_threads.is_empty() {
+                if let Err(e) = thread_active_ended(&hub, &inv_threads, true).await {
+                    tracing::warn!(error = %format!("{e:#}"), "could not keep when newly-invisible threads were last active");
                 }
             }
             let mut touch = gone;
             touch.extend(idle_all);
             touch.extend(dropped);
+            touch.extend(inv_ended);
             touch.sort_unstable();
             touch.dedup();
             if !touch.is_empty() {
@@ -942,10 +964,13 @@ pub async fn presence_loop(hub: Arc<Hub>) {
 }
 
 /// Stamp monotonic `active_at = now` on threads whose active lease or declared
-/// turn ended via timeout or going offline while visible (v2.8.0). Transitioning
-/// into Invisible is stamped synchronously inside `POST /api/status` so later
-/// offline/timeout sweeps never overwrite an Invisible identity's `active_at`.
-async fn thread_active_ended(hub: &Hub, ended: &[(String, crate::presence::LiveThread)]) -> anyhow::Result<()> {
+/// turn ended via timeout, going offline while visible (`allow_invisible=false`),
+/// or one-shot visible-to-Invisible transition (`allow_invisible=true`).
+async fn thread_active_ended(
+    hub: &Hub,
+    ended: &[(String, crate::presence::LiveThread)],
+    allow_invisible: bool,
+) -> anyhow::Result<()> {
     let mut by_actor: BTreeMap<&str, Vec<(crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)>> = BTreeMap::new();
     let now = clock::now();
     for (actor, lt) in ended {
@@ -954,7 +979,7 @@ async fn thread_active_ended(hub: &Hub, ended: &[(String, crate::presence::LiveT
     let mut c = hub.db.get().await?;
     let mut logged: Vec<String> = Vec::new();
     for (actor, items) in by_actor {
-        logged.extend(crate::threads::touch_active_by_id(&mut c, actor, &items, false).await?);
+        logged.extend(crate::threads::touch_active_by_id(&mut c, actor, &items, allow_invisible).await?);
     }
     if !logged.is_empty() {
         logged.sort_unstable();
@@ -966,15 +991,32 @@ async fn thread_active_ended(hub: &Hub, ended: &[(String, crate::presence::LiveT
 
 /// These addresses stopped being active now (v2.6.0; behavior-based for all
 /// kinds since v2.8.0 `client_kinds`): device lease ran out or went offline
-/// while visible and declaring `active: true`. Transitioning into Invisible is
-/// stamped synchronously inside `POST /api/status`, so this query refuses to
-/// move `active_at` while `status = 'invisible'`.
+/// while visible and declaring `active: true`. Refuses to move `active_at`
+/// while `status = 'invisible'`.
 async fn active_ended(hub: &Hub, ended: &[String]) -> anyhow::Result<()> {
     let c = hub.db.get().await?;
     db::execute(
         &c,
         "UPDATE identities SET active_at = $2
           WHERE slug = ANY($1) AND status <> 'invisible' AND (active_at IS NULL OR active_at < $2)",
+        &[&ended, &clock::now()],
+    )
+    .await?;
+    Ok(())
+}
+
+/// One-shot `active_at` stamp on the tick after a visible active address
+/// switched to Invisible: avoids an exact-millisecond tie with `status_since`
+/// (which would distinguish Invisible from going offline) and runs once only.
+async fn active_ended_invisible(hub: &Hub, ended: &[String]) -> anyhow::Result<()> {
+    let c = hub.db.get().await?;
+    db::execute(
+        &c,
+        "UPDATE identities
+            SET active_at = GREATEST($2, COALESCE(status_since + interval '1 millisecond', $2))
+          WHERE slug = ANY($1)
+            AND status = 'invisible'
+            AND (active_at IS NULL OR active_at < GREATEST($2, COALESCE(status_since + interval '1 millisecond', $2)))",
         &[&ended, &clock::now()],
     )
     .await?;
@@ -1370,14 +1412,12 @@ pub async fn status(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     };
     let mut c = hub.db.get().await?;
     let now = clock::now();
-    // Invisible holds the `last_seen` (`status_since`) and `active_at`
-    // (contact + per-thread) others see at this exact transition moment, and
-    // keeps them frozen while Invisible even if the client later disconnects
-    // or a lease expires. Lock order: `roster_lock` before `identities`.
+    // Invisible holds `last_seen` (`status_since`) at this moment, and any
+    // shown contact/thread activity is snapshotted once so `presence_loop`'s
+    // next tick stamps `active_at` (matching normal offline timing without an
+    // exact-millisecond tie to `status_since`) and leaves it frozen while
+    // Invisible even across later disconnects.
     let tx = c.transaction().await?;
-    if status == Status::Invisible {
-        roster_lock(&tx).await?;
-    }
     let Some(row) = db::query_opt(&tx, "SELECT status FROM identities WHERE slug = $1 FOR UPDATE", &[&slug]).await? else {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
@@ -1388,36 +1428,19 @@ pub async fn status(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     } else {
         (false, Vec::new())
     };
-    if going_invisible && was_shown_active {
-        db::execute(
-            &tx,
-            "UPDATE identities SET status = $2, status_since = $3,
-                    active_at = CASE WHEN active_at IS NULL OR active_at < $3 THEN $3 ELSE active_at END,
-                    roster_seq = nextval('roster_seq')
-              WHERE slug = $1",
-            &[&slug, &status.as_str(), &now],
-        )
-        .await?;
-    } else {
-        db::execute(
-            &tx,
-            "UPDATE identities SET status = $2,
-                    status_since = CASE WHEN $2 <> 'invisible' THEN NULL WHEN status = 'invisible' THEN status_since ELSE $3 END
-              WHERE slug = $1",
-            &[&slug, &status.as_str(), &now],
-        )
-        .await?;
-    }
+    db::execute(
+        &tx,
+        "UPDATE identities SET status = $2,
+                status_since = CASE WHEN $2 <> 'invisible' THEN NULL WHEN status = 'invisible' THEN status_since ELSE $3 END
+          WHERE slug = $1",
+        &[&slug, &status.as_str(), &now],
+    )
+    .await?;
     tx.commit().await?;
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     hub.presence.set_status(&slug, status);
-    if going_invisible && !shown_threads.is_empty() {
-        let items: Vec<(crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)> =
-            shown_threads.into_iter().map(|lt| (lt, now)).collect();
-        let logged = crate::threads::touch_active_by_id(&mut c, &slug, &items, true).await?;
-        if !logged.is_empty() {
-            hub.presence.wake(logged.iter().map(String::as_str));
-        }
+    if going_invisible {
+        hub.presence.note_invisible_transition(&slug, was_shown_active, shown_threads);
     }
     // their parked syncs read it again: one in use answers with it at once
     // (it is in the cursor's print); a change in the sets everyone sees

@@ -235,6 +235,14 @@ pub struct Presence {
     /// `(reporter, thread)` entries seen offline while `reporter`
     /// declared them active (v2.8.0): `presence_loop` stamps their `active_at`
     gone_thread_active: Mutex<Vec<(String, LiveThread)>>,
+    /// One-shot contact-level active entries snapshotted at a visible -> Invisible
+    /// transition in `POST /api/status`: stamped once on the next `presence_loop`
+    /// tick (avoiding an exact-millisecond tie with `status_since`), then held
+    /// frozen while Invisible even across later disconnects.
+    became_invisible_active: Mutex<Vec<String>>,
+    /// One-shot per-thread active entries snapshotted at a visible -> Invisible
+    /// transition in `POST /api/status`, stamped once on the next `presence_loop` tick.
+    became_invisible_threads: Mutex<Vec<(String, LiveThread)>>,
     /// roster rows marked changed with no wake of their own (v2.6.0: a last
     /// active time moved): counted, so a parked sync of a device in use
     /// answers for it (`soft_roster_changed`) and a phone in a pocket is not
@@ -252,6 +260,8 @@ impl Default for Presence {
             link: Notify::new(),
             gone_active: Mutex::new(Vec::new()),
             gone_thread_active: Mutex::new(Vec::new()),
+            became_invisible_active: Mutex::new(Vec::new()),
+            became_invisible_threads: Mutex::new(Vec::new()),
             soft_roster: AtomicU64::new(0),
         }
     }
@@ -540,6 +550,7 @@ impl Presence {
             changed |= dev.len() != before;
         }
         self.gone_thread_active.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, lt)| !ns.contains(&lt.n));
+        self.became_invisible_threads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, lt)| !ns.contains(&lt.n));
         if changed {
             self.online_changed();
         }
@@ -567,6 +578,10 @@ impl Presence {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(reporter, lt)| !stale(reporter, lt));
+        self.became_invisible_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(reporter, lt)| !stale(reporter, lt));
         if changed {
             self.online_changed();
         }
@@ -576,6 +591,30 @@ impl Presence {
     /// declared them active, since the last call (v2.8.0).
     pub fn take_gone_thread_active(&self) -> Vec<(String, LiveThread)> {
         std::mem::take(&mut *self.gone_thread_active.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Record the one-shot snapshot of contact/thread activity held when `slug`
+    /// transitioned from a visible status into Invisible. Drained once by
+    /// `presence_loop` on its next tick so `active_at` matches normal offline
+    /// timing (no exact tie with `status_since`) and stays frozen afterward.
+    pub fn note_invisible_transition(&self, slug: &str, contact_active: bool, threads: Vec<LiveThread>) {
+        if contact_active {
+            self.became_invisible_active.lock().unwrap_or_else(|e| e.into_inner()).push(slug.to_string());
+        }
+        if !threads.is_empty() {
+            let mut guard = self.became_invisible_threads.lock().unwrap_or_else(|e| e.into_inner());
+            for lt in threads {
+                guard.push((slug.to_string(), lt));
+            }
+        }
+    }
+
+    pub fn take_invisible_active(&self) -> Vec<String> {
+        std::mem::take(&mut *self.became_invisible_active.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn take_invisible_threads(&self) -> Vec<(String, LiveThread)> {
+        std::mem::take(&mut *self.became_invisible_threads.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// The address's chosen status (`POST /api/status`, and at start from
