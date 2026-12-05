@@ -170,6 +170,8 @@ mod tests {
         assert_eq!(parse_kind("PERSON/ops").unwrap(), Some("person/ops".into()));
         assert_eq!(parse_kind("agent/Claude/Opus").unwrap(), Some("agent/Claude/Opus".into()));
         assert_eq!(parse_kind("chat/Claude Code").unwrap(), Some("agent/Claude Code".into()));
+        assert_eq!(parse_kind("chat/org").unwrap(), Some("agent/org".into()));
+        assert_eq!(parse_kind("chat/ORG/Support").unwrap(), Some("agent/org/Support".into()));
         assert_eq!(parse_kind("org/Support Team").unwrap(), Some("agent/org/Support Team".into()));
         assert_eq!(parse_kind("Agent/Org/Support Team").unwrap(), Some("agent/org/Support Team".into()));
         assert_eq!(parse_kind("  Weather-Bot  ").unwrap(), Some("Weather-Bot".into()));
@@ -186,11 +188,15 @@ mod tests {
             "agent/org/",
             "AGENT/ORG/  ",
             "chat/",
+            "chat/org/",
+            "chat/ORG/  ",
             "org/",
             "foo\nbar",
             "foo\tbar",
             "foo\rbar",
             "foo\0bar",
+            "foo\u{2028}bar",
+            "foo\u{2029}bar",
             "foo\u{202E}bar",
             "foo\u{2066}bar",
             "foo\u{FEFF}bar",
