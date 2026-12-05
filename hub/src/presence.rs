@@ -411,8 +411,28 @@ impl Presence {
     /// (`POST /api/presence {thread_active}`, v2.8.0). Returns true if the set
     /// changed.
     pub fn declare_thread_active(&self, slug: &str, active: HashSet<LiveThread>) -> bool {
+        self.declare_thread_active_preserving_stale(slug, active, &HashSet::new())
+    }
+
+    /// Replace the set of threads this address declares active while preserving
+    /// any existing live thread whose `(with, thread)` appeared in the report
+    /// with a stale `thread_ref` (so a delayed report for an older generation
+    /// cannot clear an active lease on the replacement thread).
+    pub fn declare_thread_active_preserving_stale(
+        &self,
+        slug: &str,
+        mut active: HashSet<LiveThread>,
+        preserve_pairs: &HashSet<(String, String)>,
+    ) -> bool {
         let slot = self.slot(slug);
         let mut guard = slot.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner());
+        if !preserve_pairs.is_empty() {
+            for existing in guard.iter() {
+                if preserve_pairs.contains(&(existing.with.clone(), existing.thread.clone())) {
+                    active.insert(existing.clone());
+                }
+            }
+        }
         if *guard == active {
             false
         } else {

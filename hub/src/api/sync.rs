@@ -1169,49 +1169,72 @@ pub async fn active(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // v2.8.0: per-thread active lease & monotonic `active_at`, bound to exact
     // thread ID (and optional `thread_ref` generation) and authenticated owner
     // so address turnover or recreated thread names drop delayed reports.
-    let resolved_thread = match (on, &thread) {
-        (true, Some((w, t, thread_ref))) if w != &slug => crate::threads::find(&c, &slug, w, t, false)
-            .await?
-            .filter(|row| {
-                row.fp_of(&slug) == actor_fp
-                    && thread_ref.as_deref().is_none_or(|r| r == crate::threads::id_of(row.n))
-            })
-            .map(|row| crate::presence::LiveThread {
-                n: row.n,
-                with: w.clone(),
-                thread: t.clone(),
-                reporter_fp: actor_fp.clone(),
-                peer_fp: row.peer_fp(&slug).to_string(),
-            }),
-        _ => None,
-    };
-    let (prev_thread, thread_changed) = hub.presence.set_device_thread(
-        &slug,
-        &device,
-        resolved_thread.clone(),
-        if on && resolved_thread.is_some() { ACTIVE_FOR.as_millis() as i64 } else { 0 },
-    );
-    let mut touch_threads: Vec<(crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)> = Vec::new();
-    if on {
-        if let Some(lt) = &resolved_thread {
-            touch_threads.push((lt.clone(), now));
-        }
-        if let Some(prev) = &prev_thread {
-            if Some(prev) != resolved_thread.as_ref() {
-                touch_threads.push((prev.clone(), now));
+    // When a supplied `thread_ref` does not match the current live thread ID,
+    // leave the device's existing thread lease and timestamps completely
+    // untouched (no lease clear, no arrival-time stamp).
+    let mut stale_thread_ref = false;
+    let resolved_thread = match &thread {
+        Some((w, t, thread_ref)) if w != &slug => {
+            let row = crate::threads::find(&c, &slug, w, t, false)
+                .await?
+                .filter(|row| row.fp_of(&slug) == actor_fp);
+            if let Some(r) = thread_ref.as_deref() {
+                match row {
+                    Some(row) if crate::threads::id_of(row.n) == r => on.then(|| crate::presence::LiveThread {
+                        n: row.n,
+                        with: w.clone(),
+                        thread: t.clone(),
+                        reporter_fp: actor_fp.clone(),
+                        peer_fp: row.peer_fp(&slug).to_string(),
+                    }),
+                    _ => {
+                        stale_thread_ref = true;
+                        None
+                    }
+                }
+            } else if on {
+                row.map(|row| crate::presence::LiveThread {
+                    n: row.n,
+                    with: w.clone(),
+                    thread: t.clone(),
+                    reporter_fp: actor_fp.clone(),
+                    peer_fp: row.peer_fp(&slug).to_string(),
+                })
+            } else {
+                None
             }
         }
-    } else if let Some(prev) = &prev_thread {
-        touch_threads.push((prev.clone(), now));
-    }
-    if !touch_threads.is_empty() {
-        let logged = crate::threads::touch_active_by_id(&mut c, &slug, &touch_threads, false).await?;
-        if !logged.is_empty() {
-            hub.presence.wake(logged.iter().map(String::as_str));
+        _ => None,
+    };
+    if !stale_thread_ref {
+        let (prev_thread, thread_changed) = hub.presence.set_device_thread(
+            &slug,
+            &device,
+            resolved_thread.clone(),
+            if on && resolved_thread.is_some() { ACTIVE_FOR.as_millis() as i64 } else { 0 },
+        );
+        let mut touch_threads: Vec<(crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)> = Vec::new();
+        if on {
+            if let Some(lt) = &resolved_thread {
+                touch_threads.push((lt.clone(), now));
+            }
+            if let Some(prev) = &prev_thread {
+                if Some(prev) != resolved_thread.as_ref() {
+                    touch_threads.push((prev.clone(), now));
+                }
+            }
+        } else if let Some(prev) = &prev_thread {
+            touch_threads.push((prev.clone(), now));
         }
-    }
-    if thread_changed {
-        hub.presence.online_changed();
+        if !touch_threads.is_empty() {
+            let logged = crate::threads::touch_active_by_id(&mut c, &slug, &touch_threads, false).await?;
+            if !logged.is_empty() {
+                hub.presence.wake(logged.iter().map(String::as_str));
+            }
+        }
+        if thread_changed {
+            hub.presence.online_changed();
+        }
     }
     // its parked sync, if any, reads again whether it is in use: in use, it
     // answers for a change in the set online it was not woken for (v2.0.2);
@@ -1226,7 +1249,7 @@ const THREAD_ACTIVE_MAX: usize = 2000;
 /// Parse `thread_active` from `POST /api/presence`:
 /// - omitted -> `Ok(None)` (keep previous declared thread active set)
 /// - `null` -> `Ok(Some(None))` (clear declared thread active set)
-/// - `{<with>: {<thread>: {active: bool, active_at?: RFC3339|null, thread_ref?: string|null}}}` -> `Ok(Some(Some((active_set, times, total))))`
+/// - `{<with>: {<thread>: {active: bool, active_at?: RFC3339|null, thread_ref?: string|null}}}` -> `Ok(Some(Some((active_set, times, all_refs, total))))`
 fn parse_thread_active(
     v: Option<&Value>,
     skew: chrono::Duration,
@@ -1235,6 +1258,7 @@ fn parse_thread_active(
         Option<(
             HashSet<(String, String, Option<String>)>,
             Vec<(String, String, Option<String>, chrono::DateTime<chrono::Utc>)>,
+            Vec<(String, String, String)>,
             usize,
         )>,
     >,
@@ -1248,6 +1272,7 @@ fn parse_thread_active(
     };
     let mut active_set = HashSet::new();
     let mut times = Vec::new();
+    let mut all_refs = Vec::new();
     let mut total = 0usize;
     let now = clock::now();
     for (with, per_thread) in by_peer {
@@ -1280,6 +1305,9 @@ fn parse_thread_active(
                 Some(Value::String(r)) => Some(r.clone()),
                 Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
             };
+            if let Some(r) = &thread_ref {
+                all_refs.push((with.clone(), thread.clone(), r.clone()));
+            }
             if on {
                 active_set.insert((with.clone(), thread.clone(), thread_ref.clone()));
             }
@@ -1293,7 +1321,7 @@ fn parse_thread_active(
             }
         }
     }
-    Ok(Some(Some((active_set, times, total))))
+    Ok(Some(Some((active_set, times, all_refs, total))))
 }
 
 /// `POST /api/presence {busy, dnd?, active?, active_at?, thread_active?, now?, slug?}` (v2.3.0 / v2.6.0 / v2.8.0):
@@ -1403,7 +1431,7 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             }
             out["thread_active"] = Value::Null;
         }
-        Some(Some((active_set, times, total))) => {
+        Some(Some((active_set, times, all_refs, total))) => {
             if !times.is_empty() {
                 let logged = crate::threads::touch_active_many(&mut c, &slug, &actor_fp, &times, false).await?;
                 if !logged.is_empty() {
@@ -1411,8 +1439,9 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                 }
             }
             let resolved = crate::threads::resolve_live(&c, &slug, &actor_fp, &active_set).await?;
+            let stale_pairs = crate::threads::stale_thread_refs(&c, &slug, &actor_fp, &all_refs).await?;
             let active_count = resolved.len();
-            if hub.presence.declare_thread_active(&slug, resolved) {
+            if hub.presence.declare_thread_active_preserving_stale(&slug, resolved, &stale_pairs) {
                 hub.presence.online_changed();
             }
             out["thread_active"] = json!({ "active": active_count, "threads": total });

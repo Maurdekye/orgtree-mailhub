@@ -1339,14 +1339,16 @@ symmetrically across all client kinds:
     (device viewing a thread in foreground sets a live lease for `ACTIVE_FOR`
     and advances `active_at` when entering, switching away, ending, or on lease
     expiry; optional `thread_ref` matches the thread's catalog `id` so delayed
-    reports for a removed/recreated thread name are dropped),
+    reports for a removed/recreated thread name leave any existing thread lease
+    and `active_at` untouched),
   - `POST /api/presence {..., thread_active?: {<with>: {<thread>: {"active": bool, "active_at"?: "<RFC 3339>"|null, "thread_ref"?: "<id>"|null}}} | null}`
     (replaces the address's declared live active threads, and monotonically
     advances `active_at` with the same `now` clock-skew handling; optional
     `thread_ref` drops delayed reports whose `id` does not match the current
-    thread; up to 2,000 entries; omitted leaves the previous declared set
-    unchanged, `null` clears it; going offline or turning `invisible` while
-    declaring a thread active stamps `active_at = now` once).
+    thread without clearing an active lease on the replacement thread; up to
+    2,000 entries; omitted leaves the previous declared set unchanged, `null`
+    clears it; going offline or turning `invisible` while declaring a thread
+    active stamps `active_at = now` once).
 - **Wire delivery** (only to callers that ask for threads):
   - Thread objects in `threads.changes` (on `/api/sync` and `/api/poll`) and
     `GET /api/threads` carry `"active_at"` (peer's last active time in that

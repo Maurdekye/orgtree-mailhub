@@ -742,6 +742,67 @@ pub async fn resolve_live(
     Ok(out)
 }
 
+/// Return `(with, thread)` pairs from `refs` whose supplied `thread_ref` does
+/// not match the current live thread ID for `(actor, actor_fp)` (either the
+/// thread was removed or recreated under a newer ID). Used so delayed
+/// `POST /api/presence {thread_active}` reports carrying a stale `thread_ref`
+/// leave any active lease on a replacement thread untouched.
+pub async fn stale_thread_refs(
+    c: &impl GenericClient,
+    actor: &str,
+    actor_fp: &str,
+    refs: &[(String, String, String)],
+) -> Result<std::collections::HashSet<(String, String)>, tokio_postgres::Error> {
+    if refs.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let mut los: Vec<&str> = Vec::with_capacity(refs.len());
+    let mut his: Vec<&str> = Vec::with_capacity(refs.len());
+    let mut names: Vec<&str> = Vec::with_capacity(refs.len());
+    for (w, t, _) in refs {
+        if w == actor {
+            continue;
+        }
+        let (lo, hi) = pair(actor, w);
+        los.push(lo);
+        his.push(hi);
+        names.push(t);
+    }
+    if los.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let rows = db::query(
+        c,
+        "SELECT t.lo, t.hi, t.thread, t.n::text
+           FROM threads t
+           JOIN unnest($1::text[], $2::text[], $3::text[]) AS u(lo, hi, thread)
+             ON t.lo = u.lo AND t.hi = u.hi AND t.thread = u.thread
+          WHERE ((t.lo = $4 AND t.lo_fp = $5) OR (t.hi = $4 AND t.hi_fp = $5))
+            AND t.lo <> t.hi",
+        &[&los, &his, &names, &actor, &actor_fp],
+    )
+    .await?;
+    let mut current_ids: std::collections::HashMap<(String, String), String> = std::collections::HashMap::with_capacity(rows.len());
+    for r in &rows {
+        let lo: String = r.get(0);
+        let hi: String = r.get(1);
+        let thread: String = r.get(2);
+        let id: String = r.get(3);
+        let with = if lo == actor { hi } else { lo };
+        current_ids.insert((with, thread), id);
+    }
+    let mut stale = std::collections::HashSet::new();
+    for (w, t, r) in refs {
+        if w == actor {
+            continue;
+        }
+        if current_ids.get(&(w.clone(), t.clone())).map(String::as_str) != Some(r.as_str()) {
+            stale.insert((w.clone(), t.clone()));
+        }
+    }
+    Ok(stale)
+}
+
 /// Filter candidate live `(peer -> [(thread_n, name)])` entries against the
 /// viewer's actual current threads in PostgreSQL so a race with removal or
 /// address turnover can never leak a thread name.
