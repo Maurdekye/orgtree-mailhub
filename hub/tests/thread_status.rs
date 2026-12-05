@@ -464,3 +464,119 @@ async fn invisible_disconnect_never_advances_contact_or_thread_active_at() {
         "activity while already Invisible leaked disconnect time into thread active_at"
     );
 }
+
+#[tokio::test]
+async fn lockdown_suppresses_activity_only_thread_news_and_refreshes_on_allow() {
+    let (_pg, hub, _url) = test_hub("hubstalock").await;
+    let org = register(&hub, "org", "agent/org").await;
+    let allowed = register(&hub, "allow", "person").await;
+    let outsider = register(&hub, "out", "person").await;
+    let outsider2 = register(&hub, "out2", "person").await;
+    create(&hub, &org, &allowed.0, "vip").await;
+    create(&hub, &org, &outsider.0, "work").await;
+    create(&hub, &org, &outsider2.0, "side").await;
+
+    // Org locks down allowing only `allowed`
+    assert_eq!(post(&hub, &org, "/api/lockdown", json!({ "on": true, "allow": [&allowed.0] })).await.code(), 200);
+
+    // Baseline cursors for outsider (with in-use device), outsider2, and allowed
+    assert_eq!(post(&hub, &outsider, "/api/devices/active", json!({ "device_id": "o1", "active": true })).await.code(), 200);
+    let out_s0 = post(&hub, &outsider, "/api/sync", json!({ "device_id": "o1", "wait": 0, "threads": "" })).await.json();
+    let out_cur = out_s0["cursor"].as_str().unwrap().to_string();
+    let out_tcur = out_s0["threads"]["cursor"].as_str().unwrap().to_string();
+    let out_p0 = post(&hub, &outsider, "/api/poll?wait=0", json!({ "threads": { &outsider.0: "" } })).await.json();
+    let out_pcur = out_p0["threads"][&outsider.0]["cursor"].as_str().unwrap().to_string();
+    let out2_s0 = post(&hub, &outsider2, "/api/sync", json!({ "device_id": "o2", "wait": 0, "threads": "" })).await.json();
+    let out2_tcur = out2_s0["threads"]["cursor"].as_str().unwrap().to_string();
+    let allow_s0 = post(&hub, &allowed, "/api/sync", json!({ "device_id": "a1", "wait": 0, "threads": "" })).await.json();
+    let allow_tcur = allow_s0["threads"]["cursor"].as_str().unwrap().to_string();
+
+    // Activity-only updates on locked-out threads + allowed thread
+    let t_mark = "2026-12-01T12:00:00.000Z";
+    let t_mark2 = "2026-12-01T12:05:00.000Z";
+    assert_eq!(
+        post(
+            &hub,
+            &org,
+            "/api/presence",
+            json!({
+                "busy": false,
+                "thread_active": {
+                    &allowed.0: { "vip": { "active": true, "active_at": t_mark } },
+                    &outsider.0: { "work": { "active": true, "active_at": t_mark } },
+                    &outsider2.0: { "side": { "active": false, "active_at": t_mark2 } }
+                }
+            }),
+        )
+        .await
+        .code(),
+        200
+    );
+    assert_eq!(
+        post(
+            &hub,
+            &org,
+            "/api/devices/active",
+            json!({ "device_id": "org1", "active": true, "thread": { "with": &outsider.0, "thread": "work" } }),
+        )
+        .await
+        .code(),
+        200
+    );
+
+    // Allowed peer sees org's thread activity update
+    let allow_s1 = post(&hub, &allowed, "/api/sync", json!({ "device_id": "a1", "wait": 0, "threads": allow_tcur })).await.json();
+    assert_eq!(allow_s1["threads"]["changes"].as_array().unwrap().len(), 1, "allowed peer should receive activity news: {allow_s1}");
+    assert_eq!(allow_s1["threads"]["changes"][0]["active_at"], json!(t_mark), "{allow_s1}");
+
+    // Outsider MUST receive NO thread news and NO cursor advance in sync or poll
+    let out_s1 = post(&hub, &outsider, "/api/sync", json!({ "device_id": "o1", "cursor": out_cur, "wait": 0, "threads": out_tcur })).await.json();
+    assert_eq!(out_s1["threads"]["changes"], json!([]), "lockdown leaked activity-only thread news via sync: {out_s1}");
+    assert_eq!(out_s1["threads"]["cursor"], json!(out_tcur), "lockdown leaked activity via thread cursor advance: {out_s1}");
+    let out_p1 = post(&hub, &outsider, "/api/poll?wait=0", json!({ "threads": { &outsider.0: out_pcur } })).await.json();
+    assert_eq!(out_p1["threads"][&outsider.0]["changes"], json!([]), "lockdown leaked activity-only thread news via poll: {out_p1}");
+    assert_eq!(out_p1["threads"][&outsider.0]["cursor"], json!(out_pcur), "lockdown leaked activity via poll thread cursor: {out_p1}");
+
+    // Parked sync for in-use outsider must NOT wake early for hidden activity
+    let hub_c = hub.clone();
+    let out_c = outsider.clone();
+    let cur_c = out_s1["cursor"].as_str().unwrap().to_string();
+    let tcur_c = out_tcur.clone();
+    let parked = tokio::spawn(async move {
+        let start = Instant::now();
+        let resp = post(&hub_c, &out_c, "/api/sync", json!({ "device_id": "o1", "cursor": cur_c, "wait": 1, "threads": tcur_c })).await.json();
+        (start.elapsed(), resp)
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        post(&hub, &org, "/api/devices/active", json!({ "device_id": "org1", "active": false })).await.code(),
+        200
+    );
+    let (elapsed, woke_resp) = parked.await.unwrap();
+    assert!(elapsed >= Duration::from_millis(700), "in-use locked-out device woke early ({elapsed:?}) on hidden thread activity: {woke_resp}");
+    assert_eq!(woke_resp["threads"]["changes"], json!([]), "{woke_resp}");
+    assert_eq!(woke_resp["threads"]["cursor"], json!(out_tcur), "{woke_resp}");
+
+    // Genuine lifecycle change (close) DOES arrive for outsider, without active_at
+    assert_eq!(post(&hub, &org, "/api/threads/close", json!({ "with": &outsider.0, "thread": "work" })).await.code(), 200);
+    let out_s2 = post(&hub, &outsider, "/api/sync", json!({ "device_id": "o1", "wait": 0, "threads": out_tcur })).await.json();
+    let changes2 = out_s2["threads"]["changes"].as_array().unwrap();
+    assert_eq!(changes2.len(), 1, "genuine lifecycle change must arrive: {out_s2}");
+    assert_eq!(changes2[0]["state"], json!("closed"), "{out_s2}");
+    assert!(changes2[0].get("active_at").is_none(), "closed row must still mask active_at under lockdown: {out_s2}");
+    let out_tcur2 = out_s2["threads"]["cursor"].as_str().unwrap().to_string();
+
+    // Adding outsider to allow list refreshes its thread news with org's real active_at
+    assert_eq!(post(&hub, &org, "/api/lockdown", json!({ "on": true, "allow": [&allowed.0, &outsider.0] })).await.code(), 200);
+    let out_s3 = post(&hub, &outsider, "/api/sync", json!({ "device_id": "o1", "wait": 0, "threads": out_tcur2 })).await.json();
+    let changes3 = out_s3["threads"]["changes"].as_array().unwrap();
+    assert_eq!(changes3.len(), 1, "allowing outsider must refresh thread active_at: {out_s3}");
+    assert!(changes3[0]["active_at"].is_string(), "refreshed row must carry active_at: {out_s3}");
+
+    // Lifting lockdown refreshes outsider2's thread news with org's stored active_at
+    assert_eq!(post(&hub, &org, "/api/lockdown", json!({ "on": false })).await.code(), 200);
+    let out2_s1 = post(&hub, &outsider2, "/api/sync", json!({ "device_id": "o2", "wait": 0, "threads": out2_tcur })).await.json();
+    let changes_u2 = out2_s1["threads"]["changes"].as_array().unwrap();
+    assert_eq!(changes_u2.len(), 1, "lifting lockdown must refresh outsider2 thread active_at: {out2_s1}");
+    assert_eq!(changes_u2[0]["active_at"], json!(t_mark2), "{out2_s1}");
+}
