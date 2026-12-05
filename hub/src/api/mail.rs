@@ -32,7 +32,19 @@ pub const POLL_CEILING: f64 = 55.0;
 pub const POLL_BATCH: i64 = 500;
 
 pub const ENVELOPE_COLS: &str = "n, id, from_slug, to_slug, body, kind, thread_id, sent_at, received_at, state, fetched_at, delivered_at, \
-                                 read_at, attachments, reply_to, body_bytes, body_part, meta";
+                                 read_at, seen_at, attachments, reply_to, body_bytes, body_part, meta";
+
+/// `seen_at` in an envelope (v2.8.0, feature `private_read`): when its
+/// addressee marked it read on its own devices only. Told only to that
+/// addressee (`asker`), never to the sender, and only once it is set.
+pub fn put_seen(m: &mut serde_json::Map<String, Value>, r: &tokio_postgres::Row, asker: &str) {
+    if r.get::<_, String>("to_slug") != asker {
+        return;
+    }
+    if let Some(at) = r.try_get::<_, Option<String>>("seen_at").ok().flatten() {
+        m.insert("seen_at".into(), json!(at));
+    }
+}
 
 /// The name of the thread a message is filed in (v2.7.0), as the column
 /// `thread_name` that `put_thread` reads. Selected only for a caller that
@@ -1230,7 +1242,10 @@ impl LongBody {
 
 /// `delivered` and `read` from the recipient's side. Each is written only
 /// while unset (the ladder never moves backwards) and only by the addressee;
-/// other states are ignored, not refused.
+/// other states are ignored, not refused. v2.8.0 (`private_read`): `seen`,
+/// read on the addressee's own devices only. It is written while neither
+/// `seen_at` nor `read_at` is set, and only the addressee's devices hear of
+/// it: no change for the sender, no wake, no receipt to push.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let body = req.json_object().await?;
@@ -1245,14 +1260,15 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let mut senders: Vec<String> = Vec::new();
     let mut recipients: Vec<String> = Vec::new();
     let mut changed: Vec<(String, i64)> = Vec::new();
-    let mut todo: Vec<(String, &str, String)> = Vec::new();
+    let mut todo: Vec<(String, &str, String, bool)> = Vec::new();
     for r in &items {
         let Value::Object(r) = r else { return crash("receipts: an entry is not an object") };
         let mid = str_field(r, "id");
         if mid.contains('\0') {
             continue; // matches no stored message
         }
-        let sql = match str_field(r, "state").as_str() {
+        let state = str_field(r, "state");
+        let sql = match state.as_str() {
             "delivered" => {
                 "UPDATE messages SET delivered_at = $1, receipts_pushed = false
                   WHERE id = $2 AND delivered_at IS NULL AND to_slug = ANY($3)
@@ -1263,17 +1279,23 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                   WHERE id = $2 AND read_at IS NULL AND to_slug = ANY($3)
                   RETURNING from_slug, to_slug, n, sender_deleted_at IS NULL, recipient_deleted_at IS NULL"
             }
+            // the sender is not told: its change is never logged (`false`)
+            "seen" => {
+                "UPDATE messages SET seen_at = $1
+                  WHERE id = $2 AND seen_at IS NULL AND read_at IS NULL AND to_slug = ANY($3)
+                  RETURNING from_slug, to_slug, n, false, recipient_deleted_at IS NULL"
+            }
             _ => continue,
         };
         let at = pg_text(get_or(r, "at").map(py_str).unwrap_or_else(clock::now_iso));
-        todo.push((mid, sql, at));
+        todo.push((mid, sql, at, state == "seen"));
     }
     // every row these receipts can touch is locked first, in message order
     // (the order every writer of message rows takes them in), so two devices
     // of one reader, or a receipt and a delete, cannot deadlock
     let ids: Vec<&str> = todo.iter().map(|t| t.0.as_str()).collect();
     db::query(&tx, "SELECT n FROM messages WHERE id = ANY($1) AND to_slug = ANY($2) ORDER BY n FOR UPDATE", &[&ids, &slugs]).await?;
-    for (mid, sql, at) in &todo {
+    for (mid, sql, at, private) in &todo {
         let rows = db::query(&tx, sql, &[at, mid, &slugs]).await?;
         recorded += rows.len();
         for row in &rows {
@@ -1285,7 +1307,10 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             if row.get::<_, bool>(4) {
                 changed.push((to.clone(), n));
             }
-            senders.push(from);
+            // nothing wakes the sender for a private mark
+            if !private {
+                senders.push(from);
+            }
             recipients.push(to);
         }
     }

@@ -1395,6 +1395,33 @@ POST /api/presence {"busy": ..., "thread_status": {
 - hubtool takes `thread` on send, read and history and lists, creates,
   closes and reopens threads (`hub_threads`).
 
+## Read on your own devices only (feature `private_read`, v2.8.0, schema 20)
+
+A reader who does not send read receipts (an app's "Read receipts" off) still
+wants its own devices to agree on what it has read. The receipt state `seen`
+does that and tells the sender nothing.
+
+- **Marking.** `POST /api/receipts` with `{"id", "state": "seen", "at"?}`
+  sets `messages.seen_at`, only by the message's addressee and only while
+  neither `seen_at` nor `read_at` is set (`recorded` counts it as for
+  `read`). A later `read` still works and reaches the sender as before; a
+  `seen` after a `read` adds nothing.
+- **Who hears of it.** Only the addressee's own devices: its sync gets the
+  message again with `seen_at` (and `read_at` still null). The sender's sync
+  gets no change, its history, chat list and thread list show nothing, its
+  v1 poll gets no receipt, and nothing wakes it.
+- **`seen_at` in envelopes** (sync, history, `GET /api/conversations` and
+  `GET /api/threads` `last`): only for the caller that is the message's
+  addressee, and only once set. Everyone else's envelopes are unchanged.
+- **Counting.** The addressee's unread counts treat it as read: the chat
+  list (`unread`), the thread list and the browser/UnifiedPush badge.
+- **Older hubs and apps.** A hub without `private_read` ignores `seen` as an
+  unknown state ("ignored, not refused"), so an app asks for it only where
+  `/healthz` lists the feature and otherwise behaves as before. An app that
+  does not know `seen_at` ignores the field: such messages stay unread there.
+- Schema 20 adds the column `messages.seen_at`. It is one-way: a hub without
+  it refuses the database (docs/OPERATIONS.md).
+
 ## Telling what a hub supports
 
 `/healthz` also reports `"version"` (`"2.2.0-alpha.0"` in the local alpha), `"features"` and `"now"`
@@ -1402,7 +1429,7 @@ POST /api/presence {"busy": ..., "thread_status": {
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), and `threads` (2.7.0). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), and `private_read` (2.8.0). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 

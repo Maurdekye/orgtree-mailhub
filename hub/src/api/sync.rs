@@ -20,7 +20,7 @@ use deadpool_postgres::GenericClient;
 use http::StatusCode;
 use serde_json::{json, Value};
 
-use super::mail::{authed, authed_callers, envelope_v2, mark_seen, one_address, put_thread, roster_json, thread_name, ENVELOPE_COLS, POLL_CEILING, SHOWN_ACTIVE, SHOWN_SEEN};
+use super::mail::{authed, authed_callers, envelope_v2, mark_seen, one_address, put_seen, put_thread, roster_json, thread_name, ENVELOPE_COLS, POLL_CEILING, SHOWN_ACTIVE, SHOWN_SEEN};
 use super::{ok, refuse, ApiResult, Hub, Req};
 use crate::clock;
 use crate::db;
@@ -484,6 +484,8 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor, threads_after: Option<i6
         put_thread(&mut m, r);
         m.insert("delivered_at".into(), json!(r.get::<_, Option<String>>("delivered_at")));
         m.insert("read_at".into(), json!(r.get::<_, Option<String>>("read_at")));
+        // v2.8.0: read on its reader's own devices only, for its reader only
+        put_seen(&mut m, r, slug);
         // v2.4.0: its translation, for its reader only
         if r.get::<_, String>("to_slug") == slug {
             if let Some(t) = crate::translate::envelope_translation(r) {

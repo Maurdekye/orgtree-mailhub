@@ -19,7 +19,7 @@ use deadpool_postgres::GenericClient;
 use http::StatusCode;
 use serde_json::{json, Map, Value};
 
-use super::mail::{caller, envelope_v2, mark_seen, put_thread, thread_name, ENVELOPE_COLS};
+use super::mail::{caller, envelope_v2, mark_seen, put_seen, put_thread, thread_name, ENVELOPE_COLS};
 use super::{ok, refuse, sync, ApiResult, Hub, Req};
 use crate::blobs::blob_path;
 use crate::clock;
@@ -198,7 +198,7 @@ pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                    FROM peers)
              SELECT latest.p AS peer,
                     (SELECT count(*) FROM messages u
-                      WHERE u.to_slug = $1 AND u.from_slug = latest.p AND u.read_at IS NULL AND u.recipient_deleted_at IS NULL{narrowed}) AS unread,
+                      WHERE u.to_slug = $1 AND u.from_slug = latest.p AND u.read_at IS NULL AND u.seen_at IS NULL AND u.recipient_deleted_at IS NULL{narrowed}) AS unread,
                     {shown} AS shown_n
                FROM latest JOIN messages m ON m.n = latest.last_n{joined}
               ORDER BY m.received_at DESC, m.n DESC
@@ -216,6 +216,7 @@ pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .map(|r| {
             let mut m = with_ladder(r);
             put_thread(&mut m, r);
+            put_seen(&mut m, r, &me);
             (r.get::<_, i64>("n"), Value::Object(m))
         })
         .collect();
@@ -316,6 +317,7 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .map(|r| {
             let mut m = with_ladder(r);
             put_thread(&mut m, r);
+            put_seen(&mut m, r, &me);
             // v2.4.0: its translation, for its reader only
             if r.get::<_, String>("to_slug") == me {
                 if let Some(t) = crate::translate::envelope_translation(r) {

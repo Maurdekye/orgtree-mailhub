@@ -283,7 +283,7 @@ pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             "SELECT x.peer,
                     (SELECT count(*) FROM messages u
                       WHERE u.to_slug = $1 AND u.from_slug = x.peer AND u.thread_n = t.n
-                        AND u.read_at IS NULL AND u.recipient_deleted_at IS NULL) AS unread,
+                        AND u.read_at IS NULL AND u.seen_at IS NULL AND u.recipient_deleted_at IS NULL) AS unread,
                     (SELECT b.n FROM (
                         (SELECT n, received_at FROM messages
                           WHERE from_slug = $1 AND to_slug = x.peer AND thread_n = t.n AND sender_deleted_at IS NULL
@@ -331,6 +331,7 @@ pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         for r in &found {
             let mut m = super::history::with_ladder(r);
             super::mail::put_thread(&mut m, r);
+            super::mail::put_seen(&mut m, r, &me);
             // its translation, for its reader only (v2.4.0)
             if r.get::<_, String>("to_slug") == me {
                 if let Some(t) = crate::translate::envelope_translation(r) {

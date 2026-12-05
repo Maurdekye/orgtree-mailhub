@@ -252,6 +252,14 @@ understands"): going back means restoring a backup taken before the
 upgrade, losing what arrived since. Take the two-volume backup above
 before its first start.
 
+⚠ **Mail hub 2.8.0 adds schema 20 (private read), another one-way step.**
+Its first start on an older database adds the column `messages.seen_at`
+(no table is rewritten). From then on a hub without schema 20 (2.7.x and
+older) refuses the database ("the database schema is version 20, newer
+than this hub understands"): going back means restoring a backup taken
+before the upgrade, losing what arrived since. Take the two-volume backup
+above before its first start.
+
 v1: the store schema is created with `CREATE TABLE IF NOT EXISTS` plus additive,
 idempotent column migrations at connect time — upgrading the image and
 restarting is the whole procedure. Downgrading is not supported once a newer

@@ -597,7 +597,7 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
            LEFT JOIN identities i ON i.slug = m.from_slug
            LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
           WHERE m.to_slug = $1 AND m.from_slug <> $1 AND m.n > $2
-            AND m.read_at IS NULL AND m.recipient_deleted_at IS NULL
+            AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
           ORDER BY m.n DESC LIMIT 50",
         &[&wake.slug, &wake.notified_until.unwrap_or(0)],
     )
@@ -608,7 +608,7 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
     let unread: i64 = db::query_one(
         &c,
         "SELECT count(*) FROM (SELECT 1 FROM messages WHERE to_slug = $1 AND from_slug <> $1
-            AND read_at IS NULL AND recipient_deleted_at IS NULL LIMIT 1000) unread",
+            AND read_at IS NULL AND seen_at IS NULL AND recipient_deleted_at IS NULL LIMIT 1000) unread",
         &[&wake.slug],
     )
     .await?
