@@ -359,9 +359,34 @@ impl Presence {
         self.slot(slug).declared_active.store(active, Ordering::Release);
     }
 
-    /// Whether the address currently has `declared_active` set in memory.
-    pub fn is_declared_active(&self, slug: &str) -> bool {
-        self.slots.pin().get(slug).is_some_and(|s| s.declared_active.load(Ordering::Acquire))
+    /// Snapshot of what `slug` is currently shown-active on (`(contact_active,
+    /// live_threads)`) at this moment. Returns `(false, [])` when `slug` is
+    /// offline or already Invisible. Used when transitioning into Invisible so
+    /// `active_at` is stamped once at the exact transition time and frozen
+    /// while Invisible.
+    pub fn shown_active_snapshot(&self, slug: &str) -> (bool, Vec<LiveThread>) {
+        let now = self.now_ms();
+        let map = self.slots.pin();
+        let Some(slot) = map.get(slug) else { return (false, Vec::new()) };
+        if !slot.shown_at(now) {
+            return (false, Vec::new());
+        }
+        let contact = slot.device_active_at(now) || slot.declared_active.load(Ordering::Acquire);
+        let mut threads: Vec<LiveThread> = slot
+            .declared_thread_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        for (lt, until) in slot.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            if *until > now as i64 {
+                threads.push(lt.clone());
+            }
+        }
+        threads.sort_unstable();
+        threads.dedup();
+        (contact, threads)
     }
 
     /// Replace the set of threads this address declares active
@@ -376,14 +401,6 @@ impl Presence {
             *guard = active;
             true
         }
-    }
-
-    /// Whether `reporter` currently declares `lt` active in memory.
-    pub fn is_declared_thread_active(&self, reporter: &str, lt: &LiveThread) -> bool {
-        self.slots
-            .pin()
-            .get(reporter)
-            .is_some_and(|s| s.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner()).contains(lt))
     }
 
     /// Update the foreground thread lease for `device` of `slug`
@@ -714,8 +731,8 @@ impl Presence {
     pub fn now_sets_with_sources(&self) -> PresenceSnapshot {
         let now = self.now_ms();
         let (mut on, mut busy, mut dnd, mut active) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (mut device_active, mut declared_shown) = (Vec::new(), Vec::new());
-        let (mut thread_active, mut dev_thread_active, mut decl_thread_shown) = (Vec::new(), Vec::new(), Vec::new());
+        let mut device_active = Vec::new();
+        let (mut thread_active, mut dev_thread_active) = (Vec::new(), Vec::new());
         for (k, s) in self.slots.pin().iter() {
             if s.online_at(now) {
                 if !s.shown_at(now) {
@@ -733,14 +750,10 @@ impl Presence {
                 if dev {
                     device_active.push(k.clone());
                 }
-                if decl {
-                    declared_shown.push(k.clone());
-                }
                 if dev || decl {
                     active.push(k.clone());
                 }
                 for lt in s.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    decl_thread_shown.push((k.clone(), lt.clone()));
                     thread_active.push((k.clone(), lt.clone()));
                 }
                 for (lt, until) in s.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner()).values() {
@@ -750,20 +763,26 @@ impl Presence {
                     }
                 }
             } else {
+                // Invisible hides online/offline transitions too: still clear
+                // declared state on disconnect, but never push into gone_* so
+                // disconnect time is never stamped into active_at.
+                let visible = s.chosen() != Status::Invisible;
                 if s.declared_busy.load(Ordering::Acquire) {
                     s.declared_busy.store(false, Ordering::Release);
                 }
                 if s.declared_dnd.load(Ordering::Acquire) {
                     s.declared_dnd.store(false, Ordering::Release);
                 }
-                if s.declared_active.swap(false, Ordering::AcqRel) {
+                if s.declared_active.swap(false, Ordering::AcqRel) && visible {
                     self.gone_active.lock().unwrap_or_else(|e| e.into_inner()).push(k.clone());
                 }
                 let mut decl_threads = s.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner());
                 if !decl_threads.is_empty() {
                     let mut gone = self.gone_thread_active.lock().unwrap_or_else(|e| e.into_inner());
                     for lt in decl_threads.drain() {
-                        gone.push((k.clone(), lt));
+                        if visible {
+                            gone.push((k.clone(), lt));
+                        }
                     }
                 }
             }
@@ -773,20 +792,15 @@ impl Presence {
         dnd.sort_unstable();
         active.sort_unstable();
         device_active.sort_unstable();
-        declared_shown.sort_unstable();
         thread_active.sort_unstable();
         thread_active.dedup();
         dev_thread_active.sort_unstable();
         dev_thread_active.dedup();
-        decl_thread_shown.sort_unstable();
-        decl_thread_shown.dedup();
         PresenceSnapshot {
             sets: Sets { online: on, busy, dnd, active },
             device_active,
-            declared_shown,
             thread_active,
             dev_thread_active,
-            decl_thread_shown,
         }
     }
 
@@ -925,10 +939,8 @@ pub struct Sets {
 pub struct PresenceSnapshot {
     pub sets: Sets,
     pub device_active: Vec<String>,
-    pub declared_shown: Vec<String>,
     pub thread_active: Vec<(String, LiveThread)>,
     pub dev_thread_active: Vec<(String, LiveThread)>,
-    pub decl_thread_shown: Vec<(String, LiveThread)>,
 }
 
 pub struct SyncListener<'a> {
