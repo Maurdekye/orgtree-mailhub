@@ -785,6 +785,16 @@ impl Presence {
                         }
                     }
                 }
+                drop(decl_threads);
+                let mut dev_threads = s.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner());
+                if !dev_threads.is_empty() {
+                    let mut gone = self.gone_thread_active.lock().unwrap_or_else(|e| e.into_inner());
+                    for (_, (lt, until)) in dev_threads.drain() {
+                        if visible && until > now as i64 {
+                            gone.push((k.clone(), lt));
+                        }
+                    }
+                }
             }
         }
         on.sort_unstable();
