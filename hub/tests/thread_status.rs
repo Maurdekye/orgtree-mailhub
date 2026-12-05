@@ -629,3 +629,50 @@ async fn thread_send_locks_mailbox_heads_in_sorted_slug_order() {
     let resp = send_task.await.unwrap();
     assert_eq!(resp.code(), 200, "{}", resp.text());
 }
+
+#[tokio::test]
+async fn offline_clears_foreground_device_thread_leases_on_reconnect() {
+    let (_pg, hub, _url) = test_hub("hubstaoffdev").await;
+    let ann = register(&hub, "ann", "person").await;
+    let org = register(&hub, "org", "agent/org").await;
+    create(&hub, &ann, &org.0, "help").await;
+
+    // Device d1 establishes baseline cursor, opens foreground thread "help" (ACTIVE_FOR = 90s), and parks sync
+    let s0 = post(&hub, &ann, "/api/sync", json!({ "device_id": "d1", "wait": 0, "threads": "" })).await.json();
+    let cur = s0["cursor"].as_str().unwrap().to_string();
+    let tcur = s0["threads"]["cursor"].as_str().unwrap().to_string();
+    assert_eq!(
+        post(
+            &hub,
+            &ann,
+            "/api/devices/active",
+            json!({ "device_id": "d1", "active": true, "thread": { "with": &org.0, "thread": "help" } }),
+        )
+        .await
+        .code(),
+        200
+    );
+    let hub_c = hub.clone();
+    let ann_c = ann.clone();
+    let ann_sync = tokio::spawn(async move {
+        post(&hub_c, &ann_c, "/api/sync", json!({ "device_id": "d1", "cursor": cur, "wait": 55, "threads": tcur })).await
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(list_row(&hub, &org, &ann.0, "help").await["active"], json!(true));
+
+    // d1 hangs up; advance past HANG_UP_GRACE (10s) while STILL well inside ACTIVE_FOR (90s)
+    ann_sync.abort();
+    let _ = ann_sync.await;
+    hub.presence.advance(HANG_UP_GRACE + Duration::from_secs(2));
+    // Wait for presence_loop to observe ann offline
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(list_row(&hub, &org, &ann.0, "help").await["active"], json!(false), "ann should be offline after HANG_UP_GRACE");
+
+    // A second device d2 brings ann back online WITHOUT opening "help"
+    let _ = post(&hub, &ann, "/api/sync", json!({ "device_id": "d2", "wait": 0, "threads": "" })).await;
+
+    let row = list_row(&hub, &org, &ann.0, "help").await;
+    assert_eq!(row["active"], json!(false), "old disconnected device lease reappeared after reconnect: {row}");
+    let org_sync = post(&hub, &org, "/api/sync", json!({ "device_id": "o1", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(org_sync["thread_active"], json!({}), "old thread lease leaked into thread_active: {org_sync}");
+}
