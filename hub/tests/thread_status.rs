@@ -301,3 +301,68 @@ async fn thread_active_and_last_seen_are_symmetric_across_kinds() {
     ann_poll.abort();
     println!("  ok  per-thread active and active_at work symmetrically with offline, expiry, Invisible and lockdown");
 }
+
+#[tokio::test]
+async fn replacement_owner_never_receives_old_owners_live_thread_active() {
+    let (_pg, hub, _url) = test_hub("hubstaowner").await;
+    let alice = register(&hub, "alice", "agent/org").await;
+    let carol = register(&hub, "carol", "person").await;
+    let bob_slug = format!("bob.sta.{}", token_hex3());
+    let bob_old = (bob_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob_old.0, &bob_old.1))
+        .json(json!({ "slug": bob_old.0, "org_name": "bob-old", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+
+    create(&hub, &alice, &bob_old.0, "secret-project").await;
+    create(&hub, &carol, &bob_old.0, "secret-device").await;
+
+    let alice_poll = park_poll(&hub, &alice);
+    let carol_poll = park_poll(&hub, &carol);
+    assert_eq!(
+        post(&hub, &alice, "/api/presence", json!({ "busy": false, "thread_active": { &bob_old.0: { "secret-project": { "active": true } } } })).await.code(),
+        200
+    );
+    assert_eq!(
+        post(&hub, &carol, "/api/devices/active", json!({ "device_id": "c1", "active": true, "thread": { "with": &bob_old.0, "thread": "secret-device" } })).await.code(),
+        200
+    );
+
+    // Old owner sees both live threads
+    let old_sync = post(&hub, &bob_old, "/api/sync", json!({ "device_id": "bold", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(old_sync["thread_active"][&alice.0], json!(["secret-project"]), "{old_sync}");
+    assert_eq!(old_sync["thread_active"][&carol.0], json!(["secret-device"]), "{old_sync}");
+
+    // Old owner unregisters; a brand-new owner claims the same address
+    assert_eq!(post(&hub, &bob_old, "/api/unregister", json!({})).await.code(), 200);
+    let bob_new = (bob_slug.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&bob_new.0, &bob_new.1))
+        .json(json!({ "slug": bob_new.0, "org_name": "bob-new", "username": "sta", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+
+    // Replacement owner must see NO thread names from the former owner in sync or poll
+    let new_sync = post(&hub, &bob_new, "/api/sync", json!({ "device_id": "bnew", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(new_sync["thread_active"], json!({}), "sync leaked former owner's thread names: {new_sync}");
+    let new_poll = post(&hub, &bob_new, "/api/poll?wait=0", json!({ "threads": { &bob_new.0: "" } })).await.json();
+    assert_eq!(new_poll["thread_active"][&bob_new.0], json!({}), "poll leaked former owner's thread names: {new_poll}");
+
+    // Delayed reports from alice/carol naming the deleted thread must also never leak to bob_new
+    assert_eq!(
+        post(&hub, &alice, "/api/presence", json!({ "busy": false, "thread_active": { &bob_new.0: { "secret-project": { "active": true } } } })).await.code(),
+        200
+    );
+    assert_eq!(
+        post(&hub, &carol, "/api/devices/active", json!({ "device_id": "c1", "active": true, "thread": { "with": &bob_new.0, "thread": "secret-device" } })).await.code(),
+        200
+    );
+    let after_delayed = post(&hub, &bob_new, "/api/sync", json!({ "device_id": "bnew", "wait": 0, "threads": "" })).await.json();
+    assert_eq!(after_delayed["thread_active"], json!({}), "delayed report leaked non-existent thread name: {after_delayed}");
+
+    alice_poll.abort();
+    carol_poll.abort();
+}
