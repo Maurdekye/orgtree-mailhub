@@ -1480,7 +1480,8 @@ is informational to people and clients on either end.
     disconnects or lease expiries.
   - Per-thread activity (`active` / `active_at`) is bound to exact hub thread
     IDs and both current owner fingerprints, cleared when an address is observed
-    offline, omitted consistently for self-threads across list/sync/poll, and
+    offline, omitted for self-threads in sync/poll (`GET /api/threads` returns
+    explicit `"active": false` and omits `"active_at"` on self-thread rows), and
     suppressed from `thread_log` and wakes for peers outside an active lockdown
     allow list (refreshed automatically when lockdown lifts or adds that peer).
 - **Translation (`translate_agents`).** A message is translated when hub
