@@ -129,10 +129,13 @@ impl Row {
         }
     }
 
-    /// When the OTHER side of this thread was last active in it (or `me`'s own
-    /// for a self-thread), if known.
+    /// When the OTHER side of this thread was last active in it, if known.
+    /// Self-threads (`lo == hi`) omit per-thread activity across all surfaces,
+    /// matching contact-level `active_now` and live `thread_active`.
     pub fn peer_active_at(&self, me: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-        if self.lo == me && self.hi != me {
+        if self.lo == self.hi {
+            None
+        } else if self.lo == me {
             self.hi_active_at
         } else {
             self.lo_active_at
@@ -546,6 +549,9 @@ pub async fn touch_active_in_tx(
     t: &Row,
     at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<String>, tokio_postgres::Error> {
+    if t.lo == t.hi {
+        return Ok(None);
+    }
     let invisible: bool = db::query_opt(tx, "SELECT status = 'invisible' FROM identities WHERE slug = $1", &[&actor])
         .await?
         .is_some_and(|r| r.get(0));
@@ -588,6 +594,9 @@ pub async fn touch_active_many(
     }
     let mut best: std::collections::HashMap<(&str, &str), chrono::DateTime<chrono::Utc>> = std::collections::HashMap::new();
     for (w, t, at) in items {
+        if w == actor {
+            continue;
+        }
         best.entry((w.as_str(), t.as_str()))
             .and_modify(|cur| {
                 if *at > *cur {
@@ -595,6 +604,9 @@ pub async fn touch_active_many(
                 }
             })
             .or_insert(*at);
+    }
+    if best.is_empty() {
+        return Ok(Vec::new());
     }
     let tx = c.transaction().await?;
     let Some(id_row) = db::query_opt(&tx, "SELECT fingerprint, status FROM identities WHERE slug = $1", &[&actor]).await? else {
