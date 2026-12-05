@@ -336,3 +336,97 @@ async fn schema_21_migrates_legacy_kinds_and_preserves_custom_and_person() {
 
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[tokio::test]
+async fn legacy_read_translation_without_client_kinds_opt_in() {
+    let (_pg, hub, _url, data) = test_hub("hubcklegacy").await;
+    let org = new_id("org");
+    let org_sub = new_id("orgsub");
+    let ag = new_id("ag");
+    let ag_sub = new_id("agsub");
+    let per = new_id("per");
+    let per_sub = new_id("persub");
+    let cust = new_id("cust");
+
+    // Register canonical kinds (also check 422 on U+2028/U+2029/chat/org/)
+    for bad in ["bad\u{2028}line", "bad\u{2029}para", "chat/org/"] {
+        let b = new_id("bad");
+        assert_eq!(register_raw(&hub, &b, json!({ "kind": bad })).await.code(), 422, "bad kind {bad:?} should 422");
+    }
+
+    for (id, kind) in [
+        (&org, "agent/org"),
+        (&org_sub, "agent/org/Ops"),
+        (&ag, "agent"),
+        (&ag_sub, "agent/claude-code"),
+        (&per, "person"),
+        (&per_sub, "person/vip"),
+        (&cust, "Bridge/CI"),
+    ] {
+        let r = register_raw(&hub, id, json!({ "kind": kind, "client_kinds": true })).await;
+        assert_eq!(r.code(), 200, "register {kind}: {}", r.text());
+        assert_eq!(row(&r.json()["roster"], &id.0)["kind"], json!(kind), "register with client_kinds=true returns canonical");
+    }
+
+    let expect_legacy = |entries: &Value, label: &str| {
+        assert_eq!(row(entries, &org.0)["kind"], json!("org"), "{label}: agent/org -> org");
+        assert_eq!(row(entries, &org_sub.0)["kind"], json!("org"), "{label}: agent/org/Ops -> org");
+        assert_eq!(row(entries, &ag.0)["kind"], json!("chat"), "{label}: agent -> chat");
+        assert_eq!(row(entries, &ag_sub.0)["kind"], json!("chat"), "{label}: agent/claude-code -> chat");
+        assert_eq!(row(entries, &per.0)["kind"], json!("person"), "{label}: person -> person");
+        assert_eq!(row(entries, &per_sub.0)["kind"], json!("person"), "{label}: person/vip -> person");
+        assert_eq!(row(entries, &cust.0)["kind"], json!("Bridge/CI"), "{label}: custom unchanged");
+    };
+    let expect_canonical = |entries: &Value, label: &str| {
+        assert_eq!(row(entries, &org.0)["kind"], json!("agent/org"), "{label}");
+        assert_eq!(row(entries, &org_sub.0)["kind"], json!("agent/org/Ops"), "{label}");
+        assert_eq!(row(entries, &ag.0)["kind"], json!("agent"), "{label}");
+        assert_eq!(row(entries, &ag_sub.0)["kind"], json!("agent/claude-code"), "{label}");
+        assert_eq!(row(entries, &per.0)["kind"], json!("person"), "{label}");
+        assert_eq!(row(entries, &per_sub.0)["kind"], json!("person/vip"), "{label}");
+        assert_eq!(row(entries, &cust.0)["kind"], json!("Bridge/CI"), "{label}");
+    };
+
+    // 1. POST /api/register without client_kinds -> legacy words
+    let reg_old = register_raw(&hub, &per, json!({})).await.json();
+    expect_legacy(&reg_old["roster"], "POST /api/register legacy");
+
+    // 2. GET /api/roster without vs with ?client_kinds=1
+    let r_old = Call::new("GET", "/api/roster").auth(pair(&per.0, &per.1)).send(&hub).await.json();
+    expect_legacy(&r_old["roster"], "GET /api/roster legacy");
+    let r_new = Call::new("GET", "/api/roster?client_kinds=1").auth(pair(&per.0, &per.1)).send(&hub).await.json();
+    expect_canonical(&r_new["roster"], "GET /api/roster?client_kinds=1");
+
+    // 3. GET /api/directory without vs with ?client_kinds=1
+    let d_old = Call::new("GET", "/api/directory").auth(pair(&per.0, &per.1)).send(&hub).await.json();
+    expect_legacy(&d_old["entries"], "GET /api/directory legacy");
+    let d_new = Call::new("GET", "/api/directory?client_kinds=1").auth(pair(&per.0, &per.1)).send(&hub).await.json();
+    expect_canonical(&d_new["entries"], "GET /api/directory?client_kinds=1");
+
+    // 4. POST /api/sync without vs with client_kinds: true
+    let s_old = post(&hub, &per, "/api/sync", json!({ "device_id": "old1", "wait": 0 })).await.json();
+    expect_legacy(&s_old["roster"], "POST /api/sync legacy");
+    let s_new = post(&hub, &per, "/api/sync", json!({ "device_id": "new1", "wait": 0, "client_kinds": true })).await.json();
+    expect_canonical(&s_new["roster"], "POST /api/sync client_kinds=true");
+
+    // 5. POST /api/poll without vs with client_kinds: true (and check `now` ms timestamp)
+    let p_old = Call::new("POST", "/api/poll?wait=0").auth(pair(&org.0, &org.1)).send(&hub).await.json();
+    assert!(p_old["now"].as_i64().is_some_and(|ms| ms > 0), "poll answer should include hub `now` ms: {p_old}");
+    expect_legacy(&p_old["roster"], "POST /api/poll legacy");
+    let p_new = post(&hub, &org, "/api/poll?wait=0", json!({ "client_kinds": true })).await.json();
+    expect_canonical(&p_new["roster"], "POST /api/poll client_kinds=true");
+    let p_q = Call::new("POST", "/api/poll?wait=0&client_kinds=1").auth(pair(&org.0, &org.1)).send(&hub).await.json();
+    expect_canonical(&p_q["roster"], "POST /api/poll?client_kinds=1");
+
+    // 6. POST /api/profile without vs with client_kinds: true
+    let pr_old = post(&hub, &org, "/api/profile", json!({ "about": "v1" })).await.json();
+    assert_eq!(pr_old["me"]["kind"], json!("org"), "POST /api/profile legacy");
+    let pr_new = post(&hub, &org, "/api/profile", json!({ "about": "v2", "client_kinds": true })).await.json();
+    assert_eq!(pr_new["me"]["kind"], json!("agent/org"), "POST /api/profile client_kinds=true");
+
+    // 7. Built-in /ui/data always returns canonical kinds
+    let ui = Call::new("GET", "/ui/data").send(&hub).await.json();
+    expect_canonical(&ui["orgs"], "GET /ui/data");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
