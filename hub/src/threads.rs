@@ -140,7 +140,7 @@ impl Row {
     }
 
     /// The fingerprint of the owner that `me` is in this thread.
-    fn fp_of(&self, me: &str) -> &str {
+    pub fn fp_of(&self, me: &str) -> &str {
         if self.lo == me {
             &self.lo_fp
         } else {
@@ -148,7 +148,7 @@ impl Row {
         }
     }
 
-    fn peer_fp(&self, me: &str) -> &str {
+    pub fn peer_fp(&self, me: &str) -> &str {
         if self.lo == me {
             &self.hi_fp
         } else {
@@ -299,15 +299,25 @@ async fn log_gone(tx: &impl GenericClient, mut entries: Vec<(String, i64, Value,
 }
 
 /// What a removal did, for after its commit: the addresses whose parked calls
-/// are owed the news.
+/// are owed the news, the removed thread IDs to drop from live presence, and
+/// an optional `(slug, new_fp)` owner turnover to purge from live presence.
 #[derive(Default, Debug)]
 pub struct Removed {
     pub wake: Vec<String>,
+    pub removed_ns: Vec<i64>,
+    pub owner_reset: Option<(String, String)>,
 }
 
 impl Removed {
-    /// After the commit: wake the addresses owed the removal news.
+    /// After the commit: purge removed threads / former owners from live
+    /// presence and wake the addresses owed the removal news.
     pub fn done(&self, hub: &Hub) {
+        if !self.removed_ns.is_empty() {
+            hub.presence.forget_threads(&self.removed_ns);
+        }
+        if let Some((slug, fp)) = &self.owner_reset {
+            hub.presence.forget_other_owner(slug, fp);
+        }
         hub.presence.wake(self.wake.iter().map(String::as_str));
     }
 }
@@ -324,6 +334,7 @@ impl Removed {
 /// away.
 pub async fn owner_changed(tx: &impl GenericClient, slug: &str, fp: &str) -> Result<Removed, tokio_postgres::Error> {
     db::execute(tx, "DELETE FROM thread_log WHERE slug = $1 AND owner_fp IS DISTINCT FROM $2", &[&slug, &fp]).await?;
+    let owner_reset = Some((slug.to_string(), fp.to_string()));
     let rows = db::query(
         tx,
         &format!("SELECT {COLS} FROM threads t WHERE (t.lo = $1 AND t.lo_fp <> $2) OR (t.hi = $1 AND t.hi_fp <> $2) ORDER BY t.n FOR UPDATE OF t"),
@@ -331,7 +342,7 @@ pub async fn owner_changed(tx: &impl GenericClient, slug: &str, fp: &str) -> Res
     )
     .await?;
     if rows.is_empty() {
-        return Ok(Removed::default());
+        return Ok(Removed { owner_reset, ..Default::default() });
     }
     let threads: Vec<Row> = rows.iter().map(|r| Row::read(r, 0)).collect();
     let ns: Vec<i64> = threads.iter().map(|t| t.n).collect();
@@ -353,7 +364,7 @@ pub async fn owner_changed(tx: &impl GenericClient, slug: &str, fp: &str) -> Res
     wake.sort();
     wake.dedup();
     log_gone(tx, gone).await?;
-    Ok(Removed { wake })
+    Ok(Removed { wake, removed_ns: ns, owner_reset })
 }
 
 /// The sweep's part (docs/v2-additions.md, "Removal"): a thread's record
@@ -399,7 +410,7 @@ pub async fn sweep(hub: &Hub, cut: chrono::DateTime<chrono::Utc>) -> anyhow::Res
         tx.commit().await?;
         let batch = threads.len() as i64;
         swept += batch as u64;
-        Removed { wake }.done(hub);
+        Removed { wake, removed_ns: ns, owner_reset: None }.done(hub);
         if batch < SWEEP_BATCH {
             break;
         }
@@ -520,6 +531,185 @@ pub async fn touch_active_many(
           WHERE (t.lo = $5 AND t.lo_fp = $6) OR (t.hi = $5 AND t.hi_fp = $6)
           ORDER BY t.n FOR UPDATE OF t",
         &[&los, &his, &names, &ats, &actor, &fp],
+    )
+    .await?;
+    let mut to_log: Vec<(String, i64)> = Vec::new();
+    let mut any_moved = false;
+    for r in &locked {
+        let n: i64 = r.get(0);
+        let lo: String = r.get(1);
+        let hi: String = r.get(2);
+        let lo_at: Option<chrono::DateTime<chrono::Utc>> = r.get(3);
+        let hi_at: Option<chrono::DateTime<chrono::Utc>> = r.get(4);
+        let at: chrono::DateTime<chrono::Utc> = r.get(5);
+        let (is_lo, cur) = if lo == actor { (true, lo_at) } else { (false, hi_at) };
+        if cur.is_some_and(|c_at| c_at >= at) {
+            continue;
+        }
+        let col = if is_lo { "lo_active_at" } else { "hi_active_at" };
+        db::execute(&tx, &format!("UPDATE threads SET {col} = $2 WHERE n = $1"), &[&n, &at]).await?;
+        any_moved = true;
+        let peer = if is_lo { hi } else { lo };
+        if peer != actor {
+            to_log.push((peer, n));
+        }
+    }
+    if !to_log.is_empty() {
+        log_changes(&tx, to_log).await?;
+    }
+    tx.commit().await?;
+    Ok(any_moved)
+}
+
+/// Resolve reported `(with, thread)` pairs into live hub thread entries bound
+/// to the exact thread ID and both current owner fingerprints. Non-existent,
+/// self-, or former-owner threads are dropped so they never enter live memory.
+pub async fn resolve_live(
+    c: &impl GenericClient,
+    actor: &str,
+    actor_fp: &str,
+    pairs: &std::collections::HashSet<(String, String)>,
+) -> Result<std::collections::HashSet<crate::presence::LiveThread>, tokio_postgres::Error> {
+    if pairs.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let mut los: Vec<&str> = Vec::with_capacity(pairs.len());
+    let mut his: Vec<&str> = Vec::with_capacity(pairs.len());
+    let mut names: Vec<&str> = Vec::with_capacity(pairs.len());
+    for (w, t) in pairs {
+        if w == actor {
+            continue;
+        }
+        let (lo, hi) = pair(actor, w);
+        los.push(lo);
+        his.push(hi);
+        names.push(t);
+    }
+    if los.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let rows = db::query(
+        c,
+        "SELECT t.n, t.lo, t.hi, t.lo_fp, t.hi_fp, t.thread
+           FROM threads t
+           JOIN unnest($1::text[], $2::text[], $3::text[]) AS u(lo, hi, thread)
+             ON t.lo = u.lo AND t.hi = u.hi AND t.thread = u.thread
+          WHERE ((t.lo = $4 AND t.lo_fp = $5) OR (t.hi = $4 AND t.hi_fp = $5))
+            AND t.lo <> t.hi",
+        &[&los, &his, &names, &actor, &actor_fp],
+    )
+    .await?;
+    let mut out = std::collections::HashSet::with_capacity(rows.len());
+    for r in &rows {
+        let n: i64 = r.get(0);
+        let lo: String = r.get(1);
+        let hi: String = r.get(2);
+        let lo_fp: String = r.get(3);
+        let hi_fp: String = r.get(4);
+        let thread: String = r.get(5);
+        let (with, peer_fp) = if lo == actor { (hi, hi_fp) } else { (lo, lo_fp) };
+        out.insert(crate::presence::LiveThread {
+            n,
+            with,
+            thread,
+            reporter_fp: actor_fp.to_string(),
+            peer_fp,
+        });
+    }
+    Ok(out)
+}
+
+/// Filter candidate live `(peer -> [(thread_n, name)])` entries against the
+/// viewer's actual current threads in PostgreSQL so a race with removal or
+/// address turnover can never leak a thread name.
+pub async fn filter_live_for_viewer(
+    c: &impl GenericClient,
+    viewer: &str,
+    viewer_fp: &str,
+    candidates: std::collections::BTreeMap<String, Vec<(i64, String)>>,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, tokio_postgres::Error> {
+    if candidates.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut ns: Vec<i64> = candidates.values().flat_map(|v| v.iter().map(|(n, _)| *n)).collect();
+    ns.sort_unstable();
+    ns.dedup();
+    let rows = db::query(
+        c,
+        "SELECT t.n FROM threads t
+          WHERE t.n = ANY($1)
+            AND ((t.lo = $2 AND t.lo_fp = $3) OR (t.hi = $2 AND t.hi_fp = $3))",
+        &[&ns, &viewer, &viewer_fp],
+    )
+    .await?;
+    let valid: std::collections::HashSet<i64> = rows.iter().map(|r| r.get(0)).collect();
+    let mut out = std::collections::BTreeMap::new();
+    for (peer, items) in candidates {
+        let mut names: Vec<String> = items.into_iter().filter(|(n, _)| valid.contains(n)).map(|(_, name)| name).collect();
+        if !names.is_empty() {
+            names.sort_unstable();
+            names.dedup();
+            out.insert(peer, names);
+        }
+    }
+    Ok(out)
+}
+
+/// Advance `actor`'s monotonic `active_at` on exact threads identified by
+/// [`crate::presence::LiveThread`] (`t.n` + both owner fingerprints). Delayed
+/// reports for a removed or replaced thread cannot touch a newer thread of the
+/// same name.
+pub async fn touch_active_by_id(
+    c: &mut deadpool_postgres::Object,
+    actor: &str,
+    items: &[(crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)],
+    allow_invisible: bool,
+) -> Result<bool, tokio_postgres::Error> {
+    if items.is_empty() {
+        return Ok(false);
+    }
+    let mut best: std::collections::HashMap<i64, (&crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)> = std::collections::HashMap::new();
+    for (lt, at) in items {
+        best.entry(lt.n)
+            .and_modify(|cur| {
+                if *at > cur.1 {
+                    cur.1 = *at;
+                }
+            })
+            .or_insert((lt, *at));
+    }
+    let tx = c.transaction().await?;
+    let Some(id_row) = db::query_opt(&tx, "SELECT fingerprint, status FROM identities WHERE slug = $1", &[&actor]).await? else {
+        return Ok(false);
+    };
+    let (fp, status): (String, String) = (id_row.get(0), id_row.get(1));
+    if !allow_invisible && status == "invisible" {
+        return Ok(false);
+    }
+    let mut ns: Vec<i64> = Vec::with_capacity(best.len());
+    let mut peer_fps: Vec<&str> = Vec::with_capacity(best.len());
+    let mut ats: Vec<chrono::DateTime<chrono::Utc>> = Vec::with_capacity(best.len());
+    for (n, (lt, at)) in &best {
+        if lt.reporter_fp != fp {
+            continue;
+        }
+        ns.push(*n);
+        peer_fps.push(lt.peer_fp.as_str());
+        ats.push(*at);
+    }
+    if ns.is_empty() {
+        return Ok(false);
+    }
+    let locked = db::query(
+        &tx,
+        "SELECT t.n, t.lo, t.hi, t.lo_active_at, t.hi_active_at, u.at
+           FROM threads t
+           JOIN unnest($1::bigint[], $2::text[], $3::timestamptz[]) AS u(n, peer_fp, at)
+             ON t.n = u.n
+          WHERE ((t.lo = $4 AND t.lo_fp = $5 AND t.hi_fp = u.peer_fp)
+              OR (t.hi = $4 AND t.hi_fp = $5 AND t.lo_fp = u.peer_fp))
+          ORDER BY t.n FOR UPDATE OF t",
+        &[&ns, &peer_fps, &ats, &actor, &fp],
     )
     .await?;
     let mut to_log: Vec<(String, i64)> = Vec::new();

@@ -145,6 +145,18 @@ impl Clock {
     }
 }
 
+/// A live per-thread activity entry bound to an exact hub thread row (`n`) and
+/// both current owner fingerprints so address turnover or thread replacement
+/// can never disclose a former owner's thread names or touch a newer thread.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LiveThread {
+    pub n: i64,
+    pub with: String,
+    pub thread: String,
+    pub reporter_fp: String,
+    pub peer_fp: String,
+}
+
 pub struct Slot {
     parked: AtomicI64,
     /// milliseconds since `Presence::epoch`, plus one; 0 = never seen
@@ -177,12 +189,14 @@ pub struct Slot {
     /// this run began). Empty if this address has never used
     /// `/api/devices/active` (so it does not auto-busy after `BUSY_AFTER`).
     fronts: Mutex<HashMap<String, i64>>,
-    /// threads `(with, thread)` this address currently declares active via
-    /// `POST /api/presence {thread_active}` (v2.8.0); cleared when seen offline
-    declared_thread_active: Mutex<HashSet<(String, String)>>,
-    /// per-device active foreground thread `(with, thread)` and its lease end
-    /// on the presence clock (`POST /api/devices/active {active: true, thread}`)
-    device_thread_fronts: Mutex<HashMap<String, ((String, String), i64)>>,
+    /// threads this address currently declares active via
+    /// `POST /api/presence {thread_active}` (v2.8.0), bound to exact thread ID
+    /// and owner fingerprints; cleared when seen offline or thread removed
+    declared_thread_active: Mutex<HashSet<LiveThread>>,
+    /// per-device active foreground thread and its lease end on the presence
+    /// clock (`POST /api/devices/active {active: true, thread}`), bound to
+    /// exact thread ID and owner fingerprints
+    device_thread_fronts: Mutex<HashMap<String, (LiveThread, i64)>>,
 }
 
 impl Slot {
@@ -218,9 +232,9 @@ pub struct Presence {
     /// they were last active then; the presence loop takes them
     /// (`take_gone_active`) and keeps that time
     gone_active: Mutex<Vec<String>>,
-    /// `(reporter, with, thread)` tuples seen offline while `reporter`
+    /// `(reporter, thread)` entries seen offline while `reporter`
     /// declared them active (v2.8.0): `presence_loop` stamps their `active_at`
-    gone_thread_active: Mutex<Vec<(String, String, String)>>,
+    gone_thread_active: Mutex<Vec<(String, LiveThread)>>,
     /// roster rows marked changed with no wake of their own (v2.6.0: a last
     /// active time moved): counted, so a parked sync of a device in use
     /// answers for it (`soft_roster_changed`) and a phone in a pocket is not
@@ -350,10 +364,10 @@ impl Presence {
         self.slots.pin().get(slug).is_some_and(|s| s.declared_active.load(Ordering::Acquire))
     }
 
-    /// Replace the set of `(with, thread)` pairs this address declares active
+    /// Replace the set of threads this address declares active
     /// (`POST /api/presence {thread_active}`, v2.8.0). Returns true if the set
     /// changed.
-    pub fn declare_thread_active(&self, slug: &str, active: HashSet<(String, String)>) -> bool {
+    pub fn declare_thread_active(&self, slug: &str, active: HashSet<LiveThread>) -> bool {
         let slot = self.slot(slug);
         let mut guard = slot.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner());
         if *guard == active {
@@ -364,14 +378,12 @@ impl Presence {
         }
     }
 
-    /// Whether `reporter` currently declares `(with, thread)` active in memory.
-    pub fn is_declared_thread_active(&self, reporter: &str, with: &str, thread: &str) -> bool {
-        self.slots.pin().get(reporter).is_some_and(|s| {
-            s.declared_thread_active
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&(with.to_string(), thread.to_string()))
-        })
+    /// Whether `reporter` currently declares `lt` active in memory.
+    pub fn is_declared_thread_active(&self, reporter: &str, lt: &LiveThread) -> bool {
+        self.slots
+            .pin()
+            .get(reporter)
+            .is_some_and(|s| s.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner()).contains(lt))
     }
 
     /// Update the foreground thread lease for `device` of `slug`
@@ -382,20 +394,20 @@ impl Presence {
         &self,
         slug: &str,
         device: &str,
-        thread: Option<(String, String)>,
+        thread: Option<LiveThread>,
         from_now_ms: i64,
-    ) -> (Option<(String, String)>, bool) {
+    ) -> (Option<LiveThread>, bool) {
         let now = self.now_ms() as i64;
         let slot = self.slot(slug);
         let mut guard = slot.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner());
         let prev_live = guard
             .get(device)
-            .and_then(|(pair, until)| (*until > now).then(|| pair.clone()));
+            .and_then(|(lt, until)| (*until > now).then(|| lt.clone()));
         let next_live = match thread {
-            Some(pair) if from_now_ms > 0 => {
+            Some(lt) if from_now_ms > 0 => {
                 let until = now.saturating_add(from_now_ms);
-                guard.insert(device.to_string(), (pair.clone(), until));
-                Some(pair)
+                guard.insert(device.to_string(), (lt.clone(), until));
+                Some(lt)
             }
             _ => {
                 guard.remove(device);
@@ -406,22 +418,23 @@ impl Presence {
         (prev_live, changed)
     }
 
-    /// Whether `reporter` is currently shown-active on `(viewer, thread)`
-    /// (online, not Invisible, and either declaring it or holding a live device
-    /// thread lease). Does not check lockdown; callers apply lockdown masking.
-    pub fn is_thread_active(&self, reporter: &str, viewer: &str, thread: &str) -> bool {
+    /// Whether `reporter` is currently shown-active on exact thread `thread_n`
+    /// owned by `(reporter_fp, peer_fp)`. Does not check lockdown; callers
+    /// apply lockdown masking.
+    pub fn is_thread_active_n(&self, reporter: &str, thread_n: i64, reporter_fp: &str, peer_fp: &str) -> bool {
         let now = self.now_ms();
         let map = self.slots.pin();
         let Some(slot) = map.get(reporter) else { return false };
         if !slot.shown_at(now) {
             return false;
         }
+        let matches = |lt: &LiveThread| lt.n == thread_n && lt.reporter_fp == reporter_fp && lt.peer_fp == peer_fp;
         if slot
             .declared_thread_active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|(w, t)| w == viewer && t == thread)
+            .any(matches)
         {
             return true;
         }
@@ -430,16 +443,21 @@ impl Presence {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .any(|((w, t), until)| *until > now as i64 && w == viewer && t == thread);
+            .any(|(lt, until)| *until > now as i64 && matches(lt));
         active
     }
 
-    /// Every peer currently shown-active on a thread with `viewer` (v2.8.0),
-    /// keyed by peer address -> sorted, deduplicated thread names. Excludes
-    /// `viewer` itself and any peer whose lockdown is closed to `viewer`.
-    pub fn thread_active_for(&self, viewer: &str, lockdown: &crate::lockdown::Lockdowns) -> BTreeMap<String, Vec<String>> {
+    /// Every peer currently shown-active on a thread with `(viewer, viewer_fp)`
+    /// (v2.8.0), keyed by peer address -> sorted, deduplicated `(thread_n, name)`.
+    /// Excludes `viewer` itself and any peer whose lockdown is closed to `viewer`.
+    pub fn thread_active_entries_for(
+        &self,
+        viewer: &str,
+        viewer_fp: &str,
+        lockdown: &crate::lockdown::Lockdowns,
+    ) -> BTreeMap<String, Vec<(i64, String)>> {
         let now = self.now_ms();
-        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut out: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
         let viewer_slice = [viewer.to_string()];
         for (reporter, slot) in self.slots.pin().iter() {
             if reporter == viewer || !slot.shown_at(now) {
@@ -448,29 +466,98 @@ impl Presence {
             if lockdown.closed_to(reporter, &viewer_slice) {
                 continue;
             }
-            let mut names: Vec<String> = Vec::new();
-            for (w, t) in slot.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                if w == viewer {
-                    names.push(t.clone());
+            let mut items: Vec<(i64, String)> = Vec::new();
+            for lt in slot.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                if lt.with == viewer && lt.peer_fp == viewer_fp {
+                    items.push((lt.n, lt.thread.clone()));
                 }
             }
-            for ((w, t), until) in slot.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner()).values() {
-                if *until > now as i64 && w == viewer {
-                    names.push(t.clone());
+            for (lt, until) in slot.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                if *until > now as i64 && lt.with == viewer && lt.peer_fp == viewer_fp {
+                    items.push((lt.n, lt.thread.clone()));
                 }
             }
-            if !names.is_empty() {
-                names.sort_unstable();
-                names.dedup();
-                out.insert(reporter.clone(), names);
+            if !items.is_empty() {
+                items.sort_unstable();
+                items.dedup();
+                out.insert(reporter.clone(), items);
             }
         }
         out
     }
 
-    /// The `(reporter, with, thread)` tuples seen offline while `reporter`
+    /// Name-only projection of [`thread_active_entries_for`] for in-memory
+    /// sync fingerprints and typing-only answers.
+    pub fn thread_active_for(
+        &self,
+        viewer: &str,
+        viewer_fp: &str,
+        lockdown: &crate::lockdown::Lockdowns,
+    ) -> BTreeMap<String, Vec<String>> {
+        self.thread_active_entries_for(viewer, viewer_fp, lockdown)
+            .into_iter()
+            .map(|(peer, items)| {
+                let mut names: Vec<String> = items.into_iter().map(|(_, name)| name).collect();
+                names.sort_unstable();
+                names.dedup();
+                (peer, names)
+            })
+            .collect()
+    }
+
+    /// Purge all live per-thread reports for removed thread IDs `ns`.
+    pub fn forget_threads(&self, ns: &[i64]) {
+        if ns.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (_, slot) in self.slots.pin().iter() {
+            let mut decl = slot.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner());
+            let before = decl.len();
+            decl.retain(|lt| !ns.contains(&lt.n));
+            changed |= decl.len() != before;
+            drop(decl);
+            let mut dev = slot.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner());
+            let before = dev.len();
+            dev.retain(|_, (lt, _)| !ns.contains(&lt.n));
+            changed |= dev.len() != before;
+        }
+        self.gone_thread_active.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, lt)| !ns.contains(&lt.n));
+        if changed {
+            self.online_changed();
+        }
+    }
+
+    /// `slug` is now held by owner `new_fp`: drop any live thread activity
+    /// across every slot that belonged to a different owner of `slug`.
+    pub fn forget_other_owner(&self, slug: &str, new_fp: &str) {
+        let mut changed = false;
+        let stale = |reporter: &str, lt: &LiveThread| {
+            (reporter == slug && lt.reporter_fp != new_fp) || (lt.with == slug && lt.peer_fp != new_fp)
+        };
+        for (reporter, slot) in self.slots.pin().iter() {
+            let mut decl = slot.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner());
+            let before = decl.len();
+            decl.retain(|lt| !stale(reporter, lt));
+            changed |= decl.len() != before;
+            drop(decl);
+            let mut dev = slot.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner());
+            let before = dev.len();
+            dev.retain(|_, (lt, _)| !stale(reporter, lt));
+            changed |= dev.len() != before;
+        }
+        self.gone_thread_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(reporter, lt)| !stale(reporter, lt));
+        if changed {
+            self.online_changed();
+        }
+    }
+
+    /// The `(reporter, thread)` entries seen offline while `reporter`
     /// declared them active, since the last call (v2.8.0).
-    pub fn take_gone_thread_active(&self) -> Vec<(String, String, String)> {
+    pub fn take_gone_thread_active(&self) -> Vec<(String, LiveThread)> {
         std::mem::take(&mut *self.gone_thread_active.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -652,14 +739,14 @@ impl Presence {
                 if dev || decl {
                     active.push(k.clone());
                 }
-                for (w, t) in s.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    decl_thread_shown.push((k.clone(), w.clone(), t.clone()));
-                    thread_active.push((k.clone(), w.clone(), t.clone()));
+                for lt in s.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    decl_thread_shown.push((k.clone(), lt.clone()));
+                    thread_active.push((k.clone(), lt.clone()));
                 }
-                for ((w, t), until) in s.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                for (lt, until) in s.device_thread_fronts.lock().unwrap_or_else(|e| e.into_inner()).values() {
                     if *until > now as i64 {
-                        dev_thread_active.push((k.clone(), w.clone(), t.clone()));
-                        thread_active.push((k.clone(), w.clone(), t.clone()));
+                        dev_thread_active.push((k.clone(), lt.clone()));
+                        thread_active.push((k.clone(), lt.clone()));
                     }
                 }
             } else {
@@ -675,8 +762,8 @@ impl Presence {
                 let mut decl_threads = s.declared_thread_active.lock().unwrap_or_else(|e| e.into_inner());
                 if !decl_threads.is_empty() {
                     let mut gone = self.gone_thread_active.lock().unwrap_or_else(|e| e.into_inner());
-                    for (w, t) in decl_threads.drain() {
-                        gone.push((k.clone(), w, t));
+                    for lt in decl_threads.drain() {
+                        gone.push((k.clone(), lt));
                     }
                 }
             }
@@ -839,9 +926,9 @@ pub struct PresenceSnapshot {
     pub sets: Sets,
     pub device_active: Vec<String>,
     pub declared_shown: Vec<String>,
-    pub thread_active: Vec<(String, String, String)>,
-    pub dev_thread_active: Vec<(String, String, String)>,
-    pub decl_thread_shown: Vec<(String, String, String)>,
+    pub thread_active: Vec<(String, LiveThread)>,
+    pub dev_thread_active: Vec<(String, LiveThread)>,
+    pub decl_thread_shown: Vec<(String, LiveThread)>,
 }
 
 pub struct SyncListener<'a> {

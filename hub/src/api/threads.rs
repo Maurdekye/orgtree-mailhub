@@ -351,7 +351,7 @@ pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         let peer: String = r.get("peer");
         let hide = peer != me && hub.lockdown.closed_to(&peer, &viewer);
         let mut v = t.json_for(&me, hide);
-        v["active"] = json!(peer != me && !hide && hub.presence.is_thread_active(&peer, &me, &t.thread));
+        v["active"] = json!(peer != me && !hide && hub.presence.is_thread_active_n(&peer, t.n, t.fp_of(&peer), t.fp_of(&me)));
         v["unread"] = json!(r.get::<_, i64>("unread"));
         v["last"] = r.get::<_, Option<i64>>("last_n").and_then(|n| last.remove(&n)).unwrap_or(Value::Null);
         next = Some(format!("{peer} {}", t.thread));

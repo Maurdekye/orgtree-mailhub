@@ -746,13 +746,31 @@ async fn poll_answer(hub: &Hub, slugs: &[String], messages: Vec<Value>, receipts
         out["blocking"] = Value::Object(blocking);
     }
     // v2.7.0 / v2.8.0: for a poll that asked, each asking address's thread news
-    // and live per-thread active peers (`thread_active`).
+    // and live per-thread active peers (`thread_active`), scoped to the
+    // address's current owner fingerprint and actual hub threads.
     if let Some(news) = news {
+        let asked_slugs: Vec<String> = news.iter().map(|(s, _)| s.clone()).collect();
+        let fps: std::collections::HashMap<String, String> = db::query(
+            &c,
+            "SELECT slug, fingerprint FROM identities WHERE slug = ANY($1)",
+            &[&asked_slugs],
+        )
+        .await?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
         let mut threads = serde_json::Map::new();
         let mut thread_active = serde_json::Map::new();
         for (slug, n) in &news {
             threads.insert(slug.clone(), n.json());
-            thread_active.insert(slug.clone(), json!(hub.presence.thread_active_for(slug, &hub.lockdown)));
+            let live = match fps.get(slug) {
+                Some(fp) => {
+                    let cand = hub.presence.thread_active_entries_for(slug, fp, &hub.lockdown);
+                    crate::threads::filter_live_for_viewer(&c, slug, fp, cand).await?
+                }
+                None => std::collections::BTreeMap::new(),
+            };
+            thread_active.insert(slug.clone(), json!(live));
         }
         out["threads"] = Value::Object(threads);
         out["thread_active"] = Value::Object(thread_active);

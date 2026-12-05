@@ -552,13 +552,18 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor, threads_after: Option<i6
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn sync_answer(hub: &Hub, slug: &str, device: &str, cur: Cursor, b: Batch, start_now: bool, typing: Option<u64>) -> ApiResult {
+async fn sync_answer(hub: &Hub, slug: &str, viewer_fp: &str, device: &str, cur: Cursor, b: Batch, start_now: bool, typing: Option<u64>) -> ApiResult {
     let c = hub.db.get().await?;
     mark_seen(hub, &c, std::slice::from_ref(&slug.to_string())).await?;
     let sets = hub.presence.now_sets();
     let status = hub.presence.status(slug);
     let asked = b.threads.is_some();
-    let thread_active = if asked { hub.presence.thread_active_for(slug, &hub.lockdown) } else { BTreeMap::new() };
+    let thread_active = if asked {
+        let cand = hub.presence.thread_active_entries_for(slug, viewer_fp, &hub.lockdown);
+        crate::threads::filter_live_for_viewer(&c, slug, viewer_fp, cand).await?
+    } else {
+        BTreeMap::new()
+    };
     let print = presence_print(&sets, status, slug, &hub.blocks, &hub.lockdown, &thread_active);
     // in every answer, read now: a device deciding whether to notify about
     // the mail in this answer sees who is in use as of this answer
@@ -636,11 +641,11 @@ fn typing_rows(hub: &Hub, slug: &str, seen: u64, out: &mut Value, threads: bool)
 /// changes. `typing_only` says so; `active` is left out (no message here
 /// needs it). v2.7.0: for a caller that asked for thread news
 /// (`threads_after`: the cursor it sent), `threads` says nothing changed.
-fn typing_answer(hub: &Hub, slug: &str, cur: Cursor, key_version: i32, seen: u64, threads_after: Option<i64>) -> ApiResult {
+fn typing_answer(hub: &Hub, slug: &str, viewer_fp: &str, cur: Cursor, key_version: i32, seen: u64, threads_after: Option<i64>) -> ApiResult {
     let sets = hub.presence.now_sets();
     let status = hub.presence.status(slug);
     let asked = threads_after.is_some();
-    let thread_active = if asked { hub.presence.thread_active_for(slug, &hub.lockdown) } else { BTreeMap::new() };
+    let thread_active = if asked { hub.presence.thread_active_for(slug, viewer_fp, &hub.lockdown) } else { BTreeMap::new() };
     let mut out = json!({
         "name": hub.cfg.hub_name,
         "version": crate::VERSION,
@@ -733,8 +738,11 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
     };
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
-    {
+    let viewer_fp: String = {
         let c = hub.db.get().await?;
+        let Some(fp_row) = db::query_opt(&c, "SELECT fingerprint FROM identities WHERE slug = $1", &[&slug]).await? else {
+            return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+        };
         if signed_out(&c, &slug, &device).await? {
             return refuse(StatusCode::UNAUTHORIZED, "this device was signed out");
         }
@@ -748,7 +756,8 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
         }
         let senders = take_custody(&c, &slug, cur.mail, cur.base.unwrap_or(0)).await?;
         hub.presence.wake(senders.iter().map(String::as_str));
-    }
+        fp_row.get(0)
+    };
     let parked = hub.presence.park(std::slice::from_ref(&slug));
     let slot = hub.presence.slot_of(&slug);
     let answer = async {
@@ -778,7 +787,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
                     && (hub.presence.soft_roster() != soft
                         || cur.online.is_some_and(|p| {
                             let ta = if threads_after.is_some() {
-                                hub.presence.thread_active_for(&slug, &hub.lockdown)
+                                hub.presence.thread_active_for(&slug, &viewer_fp, &hub.lockdown)
                             } else {
                                 BTreeMap::new()
                             };
@@ -789,11 +798,11 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
             // 2026-10-13): a fresh one it was not told yet
             let typing_news = || in_use && typing.is_some_and(|seen| hub.typing.news(&slug, seen, Instant::now()));
             if batch.news() || start_now || stop || online_news() || Instant::now() >= deadline {
-                return sync_answer(hub, &slug, &device, cur, batch, start_now, typing).await;
+                return sync_answer(hub, &slug, &viewer_fp, &device, cur, batch, start_now, typing).await;
             }
             // nothing but a heartbeat: answered from memory
             if let (true, Some(seen)) = (typing_news(), typing) {
-                return typing_answer(hub, &slug, cur, batch.key_version, seen, threads_after);
+                return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after);
             }
             loop {
                 let woke = tokio::select! {
@@ -811,7 +820,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
                     break;
                 }
                 if let (true, Some(seen)) = (typing_news(), typing) {
-                    return typing_answer(hub, &slug, cur, batch.key_version, seen, threads_after);
+                    return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after);
                 }
             }
         }
@@ -870,15 +879,15 @@ pub async fn presence_loop(hub: Arc<Hub>) {
         // per-thread active drops: offline while declaring thread active,
         // Invisible while declaring thread active, or device thread lease ended
         let mut dropped_threads = hub.presence.take_gone_thread_active();
-        dropped_threads.retain(|(rep, _, _)| now.sets.online.binary_search(rep).is_err());
+        dropped_threads.retain(|(rep, _)| now.sets.online.binary_search(rep).is_err());
         for entry in &last.decl_thread_shown {
             if now.decl_thread_shown.binary_search(entry).is_err()
-                && hub.presence.is_declared_thread_active(&entry.0, &entry.1, &entry.2)
+                && hub.presence.is_declared_thread_active(&entry.0, &entry.1)
             {
                 dropped_threads.push(entry.clone());
             }
         }
-        let mut ended_threads: Vec<(String, String, String)> = last
+        let mut ended_threads: Vec<(String, crate::presence::LiveThread)> = last
             .dev_thread_active
             .iter()
             .filter(|e| now.dev_thread_active.binary_search(e).is_err())
@@ -928,16 +937,16 @@ pub async fn presence_loop(hub: Arc<Hub>) {
 
 /// Stamp monotonic `active_at = now` on threads whose active lease or declared
 /// turn ended via timeout, offline, or switching to Invisible (v2.8.0).
-async fn thread_active_ended(hub: &Hub, ended: &[(String, String, String)]) -> anyhow::Result<()> {
-    let mut by_actor: BTreeMap<&str, Vec<(String, String, chrono::DateTime<chrono::Utc>)>> = BTreeMap::new();
+async fn thread_active_ended(hub: &Hub, ended: &[(String, crate::presence::LiveThread)]) -> anyhow::Result<()> {
+    let mut by_actor: BTreeMap<&str, Vec<(crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)>> = BTreeMap::new();
     let now = clock::now();
-    for (actor, with, thread) in ended {
-        by_actor.entry(actor.as_str()).or_default().push((with.clone(), thread.clone(), now));
+    for (actor, lt) in ended {
+        by_actor.entry(actor.as_str()).or_default().push((lt.clone(), now));
     }
     let mut c = hub.db.get().await?;
     let mut any_moved = false;
     for (actor, items) in by_actor {
-        if crate::threads::touch_active_many(&mut c, actor, &items, true).await? {
+        if crate::threads::touch_active_by_id(&mut c, actor, &items, true).await? {
             any_moved = true;
         }
     }
@@ -1079,27 +1088,45 @@ pub async fn active(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if on || was_in_use {
         db::execute(&c, "UPDATE identities SET active_at = $2 WHERE slug = $1 AND status <> 'invisible' AND (active_at IS NULL OR active_at < $2)", &[&slug, &now]).await?;
     }
-    // v2.8.0: per-thread active lease & monotonic `active_at`
+    let Some(fp_row) = db::query_opt(&c, "SELECT fingerprint FROM identities WHERE slug = $1", &[&slug]).await? else {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    };
+    let actor_fp: String = fp_row.get(0);
+    // v2.8.0: per-thread active lease & monotonic `active_at`, bound to exact
+    // thread ID and current owners so address turnover / thread replacement
+    // cannot disclose old thread names or update newer threads
+    let resolved_thread = match (on, &thread) {
+        (true, Some((w, t))) if w != &slug => crate::threads::find(&c, &slug, w, t, false).await?.map(|row| {
+            crate::presence::LiveThread {
+                n: row.n,
+                with: w.clone(),
+                thread: t.clone(),
+                reporter_fp: actor_fp.clone(),
+                peer_fp: row.peer_fp(&slug).to_string(),
+            }
+        }),
+        _ => None,
+    };
     let (prev_thread, thread_changed) = hub.presence.set_device_thread(
         &slug,
         &device,
-        if on { thread.clone() } else { None },
-        if on { ACTIVE_FOR.as_millis() as i64 } else { 0 },
+        resolved_thread.clone(),
+        if on && resolved_thread.is_some() { ACTIVE_FOR.as_millis() as i64 } else { 0 },
     );
-    let mut touch_threads: Vec<(String, String, chrono::DateTime<chrono::Utc>)> = Vec::new();
+    let mut touch_threads: Vec<(crate::presence::LiveThread, chrono::DateTime<chrono::Utc>)> = Vec::new();
     if on {
-        if let Some((w, t)) = &thread {
-            touch_threads.push((w.clone(), t.clone(), now));
+        if let Some(lt) = &resolved_thread {
+            touch_threads.push((lt.clone(), now));
         }
-        if let Some((pw, pt)) = &prev_thread {
-            if Some((pw.clone(), pt.clone())) != thread {
-                touch_threads.push((pw.clone(), pt.clone(), now));
+        if let Some(prev) = &prev_thread {
+            if Some(prev) != resolved_thread.as_ref() {
+                touch_threads.push((prev.clone(), now));
             }
         }
-    } else if let Some((pw, pt)) = &prev_thread {
-        touch_threads.push((pw.clone(), pt.clone(), now));
+    } else if let Some(prev) = &prev_thread {
+        touch_threads.push((prev.clone(), now));
     }
-    if !touch_threads.is_empty() && crate::threads::touch_active_many(&mut c, &slug, &touch_threads, false).await? {
+    if !touch_threads.is_empty() && crate::threads::touch_active_by_id(&mut c, &slug, &touch_threads, false).await? {
         hub.presence.soft_roster_changed();
     }
     if thread_changed {
@@ -1236,9 +1263,10 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // here is nobody's: it says nothing, and is not marked seen (that
     // would make a presence slot for an address no one holds; review
     // 2026-12-04).
-    if db::query_opt(&c, "SELECT 1 FROM identities WHERE slug = $1", &[&slug]).await?.is_none() {
+    let Some(fp_row) = db::query_opt(&c, "SELECT fingerprint FROM identities WHERE slug = $1", &[&slug]).await? else {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
-    }
+    };
+    let actor_fp: String = fp_row.get(0);
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     if let Some(at) = active_at {
         // a later time sends its roster row again, and wakes the syncs for
@@ -1279,11 +1307,12 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             out["thread_active"] = Value::Null;
         }
         Some(Some((active_set, times, total))) => {
-            let active_count = active_set.len();
             if !times.is_empty() && crate::threads::touch_active_many(&mut c, &slug, &times, false).await? {
                 hub.presence.soft_roster_changed();
             }
-            if hub.presence.declare_thread_active(&slug, active_set) {
+            let resolved = crate::threads::resolve_live(&c, &slug, &actor_fp, &active_set).await?;
+            let active_count = resolved.len();
+            if hub.presence.declare_thread_active(&slug, resolved) {
                 hub.presence.online_changed();
             }
             out["thread_active"] = json!({ "active": active_count, "threads": total });
