@@ -1840,6 +1840,45 @@ def sec_threads() -> None:
     check("client_kinds · hubtool registers as `agent` on client_kinds hubs "
           "and `chat` on older hubs", _register_kind_follows_hub_features)
 
+    def _addhub_and_reconnect_reprobe_client_kinds():
+        # 1. addhub uses the same capability probe as register()
+        fresh()
+        d = hubtool._ident("addhub-kind")
+        d["hubs"] = [OLD.url]
+        hubtool._save_ident(str(d["name"]), d)
+        out = hubtool._hubs_edit("addhub-kind", add=NEW.url)
+        assert "warning" not in out and "error" not in out, out
+        new_reg = calls(NEW, "/api/register")[-1]["json"]
+        assert new_reg["kind"] == "agent", f"addhub sent legacy kind to 2.8 hub: {new_reg}"
+        assert new_reg.get("client_kinds") is True, f"addhub did not opt into client_kinds reads: {new_reg}"
+
+        # 2. Listener reconnect re-probes /healthz (no carried positive capability)
+        fresh()
+        d2 = hubtool._ident("reprobe-kind")
+        d2["hubs"] = [NEW.url]
+        hubtool._save_ident(str(d2["name"]), d2)
+        tripped = [False]
+
+        def fail_and_downgrade() -> None:
+            if not tripped[0]:
+                tripped[0] = True
+                NEW.old = True
+                raise Refuse(503, {"detail": "hub restored to 2.6"})
+
+        NEW.script = [fail_and_downgrade]
+        listen_until(
+            "reprobe-kind",
+            lambda _: len(calls(NEW, "/api/register")) >= 3,
+            timeout=10.0,
+        )
+        regs = [c["json"] for c in calls(NEW, "/api/register")]
+        assert len(regs) >= 3, regs
+        assert regs[0]["kind"] == "agent" and regs[1]["kind"] == "agent", regs
+        assert regs[2]["kind"] == "chat", f"reconnect carried stale positive client_kinds: {regs}"
+    check("client_kinds · addhub uses shared probe and listener reconnect "
+          "re-probes without carrying positive capability",
+          _addhub_and_reconnect_reprobe_client_kinds)
+
     def _the_list_narrowed():
         me = setup("narrower")
         for who, name in ((PEER, "release-notes"), (PEER, "release-plan"),
