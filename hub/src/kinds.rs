@@ -22,7 +22,7 @@ pub const KIND_MAX_CHARS: usize = 64;
 /// Default kind when first registering with an omitted or empty `kind`.
 pub const DEFAULT_KIND: &str = "agent/org";
 
-/// Bidi control and format characters rejected in a kind string.
+/// Bidi control, line/paragraph separator, and format characters rejected in a kind string.
 fn is_forbidden_char(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -30,6 +30,8 @@ fn is_forbidden_char(c: char) -> bool {
             '\u{061C}'
                 | '\u{200E}'
                 | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
@@ -73,13 +75,6 @@ pub fn parse_kind(raw: &str) -> Result<Option<String>, String> {
                     }
                     format!("person/{sub}")
                 }
-                "chat" => {
-                    let sub = rest.trim();
-                    if sub.is_empty() {
-                        return Err("kind subtype after 'chat/' cannot be empty".into());
-                    }
-                    format!("agent/{sub}")
-                }
                 "org" => {
                     let sub = rest.trim();
                     if sub.is_empty() {
@@ -87,10 +82,10 @@ pub fn parse_kind(raw: &str) -> Result<Option<String>, String> {
                     }
                     format!("agent/org/{sub}")
                 }
-                "agent" => {
+                "agent" | "chat" => {
                     let sub = rest.trim();
                     if sub.is_empty() {
-                        return Err("kind subtype after 'agent/' cannot be empty".into());
+                        return Err(format!("kind subtype after '{head_lc}/' cannot be empty"));
                     }
                     if sub.eq_ignore_ascii_case("org") {
                         "agent/org".to_string()
@@ -98,7 +93,7 @@ pub fn parse_kind(raw: &str) -> Result<Option<String>, String> {
                         if sub_head.eq_ignore_ascii_case("org") {
                             let inner = sub_rest.trim();
                             if inner.is_empty() {
-                                return Err("kind subtype after 'agent/org/' cannot be empty".into());
+                                return Err(format!("kind subtype after '{head_lc}/org/' cannot be empty"));
                             }
                             format!("agent/org/{inner}")
                         } else {
