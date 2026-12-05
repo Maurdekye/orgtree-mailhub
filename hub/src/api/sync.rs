@@ -452,7 +452,7 @@ impl Batch {
 /// Everything after `cur` (a bounded batch of it), and for a caller that
 /// asked (`threads_after`: its thread cursor) the thread news after that.
 #[tracing::instrument(level = "debug", skip(hub))]
-async fn sync_check(hub: &Hub, slug: &str, cur: Cursor, threads_after: Option<i64>) -> ApiResult<Batch> {
+async fn sync_check(hub: &Hub, slug: &str, cur: Cursor, threads_after: Option<i64>, client_kinds: bool) -> ApiResult<Batch> {
     let c = hub.db.get().await?;
     let heads = db::query_one(
         &c,
@@ -548,7 +548,7 @@ async fn sync_check(hub: &Hub, slug: &str, cur: Cursor, threads_after: Option<i6
         let entry = if r.get::<_, bool>(1) {
             None
         } else {
-            Some(super::mail::with_times(roster_json(hub, &slug, r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9), r.get(10), r.get(11)), r.get(12), r.get(13), r.get(14)))
+            Some(super::mail::with_times(roster_json(hub, &slug, r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9), r.get(10), r.get(11), client_kinds), r.get(12), r.get(13), r.get(14)))
         };
         if last.insert(slug.clone(), entry).is_none() {
             order.push(slug);
@@ -751,6 +751,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
         None | Some(Value::Null) => None,
         Some(v) => Some(crate::threads::parse_cursor(v)?),
     };
+    let client_kinds = super::mail::parse_client_kinds(body.get("client_kinds"))?;
     let wait = match body.get("wait") {
         None | Some(Value::Null) => wait_query,
         Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
@@ -786,7 +787,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
             let mut listener = hub.presence.sync_listener(&slot);
             // v2.6.0: soft roster changes so far (read before the check)
             let soft = hub.presence.soft_roster();
-            let batch = sync_check(hub, &slug, cur, threads_after).await?;
+            let batch = sync_check(hub, &slug, cur, threads_after, client_kinds).await?;
             let in_use = {
                 let c = hub.db.get().await?;
                 // signed out while parked: refused from now on

@@ -61,7 +61,7 @@ async fn people_and_replies() {
         ("org/team", "agent/org/team"),
     ] {
         let o = new_id("k");
-        let r = register(&hub, &o, json!({ "kind": asked })).await;
+        let r = register(&hub, &o, json!({ "kind": asked, "client_kinds": true })).await;
         assert_eq!(r.code(), 200, "kind {asked:?}: {}", r.text());
         assert_eq!(row(&r.json()["roster"], &o.0)["kind"], stored, "kind {asked:?}");
     }
@@ -71,7 +71,7 @@ async fn people_and_replies() {
     let sync = |cursor: Value| {
         let hub = hub.clone();
         let auth = pair(&watcher.0, &watcher.1);
-        async move { Call::new("POST", "/api/sync").auth(auth).json(json!({ "device_id": "w1", "cursor": cursor, "wait": 0 })).send(&hub).await.json() }
+        async move { Call::new("POST", "/api/sync").auth(auth).json(json!({ "device_id": "w1", "cursor": cursor, "wait": 0, "client_kinds": true })).send(&hub).await.json() }
     };
     let mut cursor = Value::Null;
     loop {
@@ -82,16 +82,16 @@ async fn people_and_replies() {
         }
     }
     let pat = new_id("pat");
-    assert_eq!(row(&register(&hub, &pat, json!({ "kind": "chat" })).await.json()["roster"], &pat.0)["kind"], "agent");
+    assert_eq!(row(&register(&hub, &pat, json!({ "kind": "chat", "client_kinds": true })).await.json()["roster"], &pat.0)["kind"], "agent");
     let s = sync(cursor.clone()).await;
     cursor = s["cursor"].clone();
-    let up = register(&hub, &pat, json!({ "kind": "person" })).await;
+    let up = register(&hub, &pat, json!({ "kind": "person", "client_kinds": true })).await;
     assert_eq!(up.code(), 200, "{}", up.text());
     assert_eq!(row(&up.json()["roster"], &pat.0)["kind"], "person", "agent did not update to person");
     let seen = sync(cursor.clone()).await;
     cursor = seen["cursor"].clone();
     assert_eq!(row(&seen["roster"], &pat.0)["kind"], "person", "a syncing device missed the change: {seen}");
-    let back = register(&hub, &pat, json!({ "kind": "agent/helper" })).await;
+    let back = register(&hub, &pat, json!({ "kind": "agent/helper", "client_kinds": true })).await;
     assert_eq!(row(&back.json()["roster"], &pat.0)["kind"], "agent/helper");
     let seen2 = sync(cursor).await;
     assert_eq!(row(&seen2["roster"], &pat.0)["kind"], "agent/helper", "syncing device missed kind update");

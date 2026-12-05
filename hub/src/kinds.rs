@@ -114,6 +114,29 @@ pub fn parse_kind(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(canonical))
 }
 
+/// Translate a stored canonical kind into the pre-2.8.0 legacy wire word for
+/// clients that did not opt into `client_kinds` on reads:
+/// - `""`, `"agent/org"`, `"agent/org/*"` (or legacy `"org"`, `"org/*"`) -> `"org"`
+/// - `"agent"`, `"agent/*"` (or legacy `"chat"`, `"chat/*"`) -> `"chat"`
+/// - `"person"`, `"person/*"` -> `"person"`
+/// - custom kinds -> returned unchanged.
+pub fn legacy_kind(kind: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = kind.trim();
+    if trimmed.is_empty() {
+        return std::borrow::Cow::Borrowed("org");
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    if lc == "agent/org" || lc.starts_with("agent/org/") || lc == "org" || lc.starts_with("org/") {
+        std::borrow::Cow::Borrowed("org")
+    } else if lc == "agent" || lc.starts_with("agent/") || lc == "chat" || lc.starts_with("chat/") {
+        std::borrow::Cow::Borrowed("chat")
+    } else if lc == "person" || lc.starts_with("person/") {
+        std::borrow::Cow::Borrowed("person")
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+
 /// Top-level built-in base kind (`"person"` or `"agent"`), or `None` for custom kinds.
 /// `"agent/org"` and `"agent/org/*"` have base `"agent"`. Legacy `"chat"` and `"org"`
 /// values are also recognized defensively as `"agent"`.
@@ -217,5 +240,17 @@ mod tests {
         assert_eq!(base_kind(""), Some("agent"));
         assert_eq!(base_kind("weather-bot"), None);
         assert_eq!(base_kind("ci/runner"), None);
+    }
+
+    #[test]
+    fn legacy_kind_translation() {
+        assert_eq!(legacy_kind("agent/org"), "org");
+        assert_eq!(legacy_kind("agent/org/Ops"), "org");
+        assert_eq!(legacy_kind(""), "org");
+        assert_eq!(legacy_kind("agent"), "chat");
+        assert_eq!(legacy_kind("agent/claude-code"), "chat");
+        assert_eq!(legacy_kind("person"), "person");
+        assert_eq!(legacy_kind("person/vip"), "person");
+        assert_eq!(legacy_kind("Bridge/CI"), "Bridge/CI");
     }
 }

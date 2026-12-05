@@ -94,7 +94,7 @@ pub fn index() -> Resp {
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn ui_data(hub: &Arc<Hub>) -> ApiResult {
     let c = hub.db.get().await?;
-    let mut rows = roster(hub, &c).await?;
+    let mut rows = roster(hub, &c, true).await?;
     let counts = db::query(&c, "SELECT to_slug, count(*) FROM messages WHERE state = 'queued' GROUP BY to_slug", &[]).await?;
     let counts: std::collections::HashMap<String, i64> = counts.iter().map(|r| (r.get(0), r.get(1))).collect();
     for r in rows.iter_mut() {

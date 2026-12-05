@@ -144,11 +144,29 @@ fn envelope_with_body(r: &tokio_postgres::Row, body: String) -> serde_json::Map<
     m
 }
 
+/// Parse optional `"client_kinds"` boolean opt-in from a JSON request body.
+/// Clients that omit it or send `false` receive pre-2.8.0 legacy kind words
+/// (`"org"` / `"chat"` / `"person"`) on reads so un-upgraded clients keep
+/// recognizing orgs and chats.
+pub(crate) fn parse_client_kinds(v: Option<&Value>) -> ApiResult<bool> {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => refuse(StatusCode::UNPROCESSABLE_ENTITY, "client_kinds must be true or false"),
+    }
+}
+
+/// Query-string opt-in (`?client_kinds=1` or `?client_kinds=true`) for GET
+/// roster/directory and empty-body POST poll.
+pub(crate) fn wants_client_kinds_query(req: &Req) -> bool {
+    matches!(req.query("client_kinds"), Some("1" | "true"))
+}
+
 /// The roster every client is sent: all registered addresses with presence.
 #[tracing::instrument(level = "debug", skip_all)]
-pub async fn roster(hub: &Hub, c: &impl GenericClient) -> ApiResult<Vec<Value>> {
+pub async fn roster(hub: &Hub, c: &impl GenericClient, client_kinds: bool) -> ApiResult<Vec<Value>> {
     let rows = db::query(c, &format!("SELECT {ROSTER_COLS} FROM identities ORDER BY slug"), &[]).await?;
-    Ok(rows.iter().map(|r| roster_entry(hub, r)).collect())
+    Ok(rows.iter().map(|r| roster_entry(hub, r, client_kinds)).collect())
 }
 
 /// The `last_seen` everyone is shown: an Invisible person's held at the
@@ -175,8 +193,8 @@ const ROSTER_COLS: &str = concat!("slug, org_name, username, blurb, ", shown_see
     shown_active!(), ", name_at, about_at, kind_at");
 
 /// One roster row as v1 sent it (presence from this process).
-pub fn roster_entry(hub: &Hub, r: &tokio_postgres::Row) -> Value {
-    let v = roster_json(hub, &r.get::<_, String>(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9));
+pub fn roster_entry(hub: &Hub, r: &tokio_postgres::Row, client_kinds: bool) -> Value {
+    let v = roster_json(hub, &r.get::<_, String>(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6), r.get(7), r.get(8), r.get(9), client_kinds);
     with_times(v, r.get(10), r.get(11), r.get(12))
 }
 
@@ -202,7 +220,13 @@ pub fn roster_json(
     fingerprint: String,
     language: Option<String>,
     active_at: Option<chrono::DateTime<chrono::Utc>>,
+    client_kinds: bool,
 ) -> Value {
+    let shown_kind = if client_kinds {
+        if kind.is_empty() { crate::kinds::DEFAULT_KIND.to_string() } else { kind }
+    } else {
+        crate::kinds::legacy_kind(&kind).into_owned()
+    };
     let mut value = json!({
         "slug": slug,
         "org_name": org_name,
@@ -214,7 +238,7 @@ pub fn roster_json(
         "busy": hub.presence.busy(slug),
         "dnd": hub.presence.dnd(slug),
         "last_seen": last_seen.map(clock::iso),
-        "kind": if kind.is_empty() { crate::kinds::DEFAULT_KIND.to_string() } else { kind },
+        "kind": shown_kind,
         // v2.6.0 / v2.8.0: active now (device in use or declared active), and
         // when it was last active, symmetric across all kinds
         "active": hub.presence.active(slug),
@@ -278,9 +302,9 @@ pub(crate) fn one_address(slugs: &[String], asked: Option<&Value>) -> ApiResult<
 }
 
 /// One address's roster row, if it is registered.
-pub async fn roster_one(hub: &Hub, c: &impl GenericClient, slug: &str) -> ApiResult<Option<Value>> {
+pub async fn roster_one(hub: &Hub, c: &impl GenericClient, slug: &str, client_kinds: bool) -> ApiResult<Option<Value>> {
     let row = db::query_opt(c, &format!("SELECT {ROSTER_COLS} FROM identities WHERE slug = $1"), &[&slug]).await?;
-    Ok(row.map(|r| roster_entry(hub, &r)))
+    Ok(row.map(|r| roster_entry(hub, &r, client_kinds)))
 }
 
 /// v1 `_mark_seen`: the last authenticated call, in memory (presence) and
@@ -350,6 +374,7 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         },
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "kind must be a string"),
     };
+    let client_kinds = parse_client_kinds(body.get("client_kinds"))?;
     let org_name = pg_text(str_field(&body, "org_name"));
     let username = pg_text(str_field(&body, "username"));
     let blurb = pg_text(str_field(&body, "blurb"));
@@ -503,7 +528,7 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         hub.presence.wake(lock_wake.iter().map(String::as_str));
     }
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
-    let mut roster = roster(hub, &c).await?;
+    let mut roster = roster(hub, &c, client_kinds).await?;
     hub.lockdown.mask_all(&mut roster, std::slice::from_ref(&slug));
     // v2.6.0: its own lockdown as it stands, so a client re-applies at once
     // what it finds missing
@@ -551,20 +576,25 @@ pub async fn unregister(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 pub async fn poll(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // query parameters are validated before the handler body, as in FastAPI
     let wait = req.query_float("wait", 25.0)?;
-    // v2.7.0: a poll that asks for thread news says so in a JSON body
-    // (`{"threads": {...}}`). A poll never read its body before: no body, or
-    // one that is not a JSON object, is the poll it always was
-    let threads = {
+    let query_ck = wants_client_kinds_query(req);
+    // v2.7.0 / v2.8.0: a poll that asks for thread news or canonical client
+    // kinds says so in a JSON body (`{"threads": {...}, "client_kinds": true}`).
+    // A poll never read its body before: no body, or one that is not a JSON
+    // object, is the poll it always was.
+    let (threads, body_ck) = {
         let body = std::mem::take(&mut req.body);
         match super::read_limited(body, POLL_BODY_MAX).await {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Object(mut o)) => o.remove("threads"),
-                _ => None,
+                Ok(Value::Object(mut o)) => {
+                    let ck = parse_client_kinds(o.get("client_kinds"))?;
+                    (o.remove("threads"), ck)
+                }
+                _ => (None, false),
             },
-            Err(_) => None,
+            Err(_) => (None, false),
         }
     };
-    poll_core(hub, auth::pairs(req.auth_header()), wait, threads).await
+    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, query_ck || body_ck).await
 }
 
 /// The largest body a poll reads (its thread cursors; anything larger is
@@ -605,7 +635,7 @@ fn poll_threads(slugs: &[String], threads: Option<Value>) -> ApiResult<Option<Ve
 /// `POST /api/poll` without its HTTP shell: the credentials, the wait and
 /// (v2.7.0) the thread cursors, answered as the route answers (the stream
 /// calls this too, v2.5.0).
-pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64, threads: Option<Value>) -> ApiResult {
+pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64, threads: Option<Value>, client_kinds: bool) -> ApiResult {
     let slugs = authed_pairs(hub, pairs).await?;
     if slugs.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
@@ -623,12 +653,12 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64,
             let news = asked.is_some().then_some(news);
             let thread_news = news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
             if !messages.is_empty() || !receipts.is_empty() || thread_news || Instant::now() >= deadline {
-                return poll_answer(hub, &slugs, messages, receipts, news).await;
+                return poll_answer(hub, &slugs, messages, receipts, news, client_kinds).await;
             }
             tokio::select! {
                 _ = listener.wait() => {}
-                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, Vec::new(), Vec::new(), news).await,
-                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, Vec::new(), Vec::new(), news).await,
+                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, Vec::new(), Vec::new(), news, client_kinds).await,
+                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, Vec::new(), Vec::new(), news, client_kinds).await,
             }
         }
     }
@@ -709,15 +739,29 @@ async fn poll_check(hub: &Hub, slugs: &[String], asked: Option<&[(String, i64)]>
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn poll_answer(hub: &Hub, slugs: &[String], messages: Vec<Value>, receipts: Vec<Value>, news: Option<Vec<(String, crate::threads::News)>>) -> ApiResult {
+async fn poll_answer(
+    hub: &Hub,
+    slugs: &[String],
+    messages: Vec<Value>,
+    receipts: Vec<Value>,
+    news: Option<Vec<(String, crate::threads::News)>>,
+    client_kinds: bool,
+) -> ApiResult {
     let c = hub.db.get().await?;
     mark_seen(hub, &c, slugs).await?;
-    let mut roster = roster(hub, &c).await?;
+    let mut roster = roster(hub, &c, client_kinds).await?;
     // v2.6.0 (lockdown review 5): one roster serves every polling address,
     // so an address in lockdown shows its presence only when it lists them
     // all
     hub.lockdown.mask_all_strict(&mut roster, slugs);
-    let mut out = json!({ "name": hub.cfg.hub_name, "version": crate::VERSION, "messages": messages, "receipts": receipts, "roster": roster });
+    let mut out = json!({
+        "name": hub.cfg.hub_name,
+        "version": crate::VERSION,
+        "now": clock::now().timestamp_millis(),
+        "messages": messages,
+        "receipts": receipts,
+        "roster": roster,
+    });
     // v2.6.0: while any address on the hub is in lockdown, for each polling
     // address, every address in lockdown as it sees it (`{}` when none);
     // and each polling address's own lockdown when it has one. A poll
@@ -1344,13 +1388,14 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn roster_route(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let client_kinds = wants_client_kinds_query(req);
     let slugs = authed(hub, req).await?;
     if slugs.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let c = hub.db.get().await?;
     mark_seen(hub, &c, &slugs).await?;
-    let mut roster = roster(hub, &c).await?;
+    let mut roster = roster(hub, &c, client_kinds).await?;
     hub.lockdown.mask_all(&mut roster, &slugs);
     ok(json!({ "name": hub.cfg.hub_name, "version": crate::VERSION, "roster": roster }))
 }
@@ -1366,6 +1411,7 @@ pub const DIRECTORY_MAX: i64 = 500;
 /// fetches the next page; it is null on the last.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn directory(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let client_kinds = wants_client_kinds_query(req);
     let q = req.query("q").map(py_strip).unwrap_or("").to_string();
     let after = req.query("after").unwrap_or("").to_string();
     let limit = match req.query("limit") {
@@ -1395,7 +1441,7 @@ pub async fn directory(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     )
     .await?;
     let more = rows.len() as i64 > limit;
-    let mut entries: Vec<Value> = rows.iter().take(limit as usize).map(|r| roster_entry(hub, r)).collect();
+    let mut entries: Vec<Value> = rows.iter().take(limit as usize).map(|r| roster_entry(hub, r, client_kinds)).collect();
     hub.lockdown.mask_all(&mut entries, &slugs);
     let next = if more { entries.last().and_then(|e| e["slug"].as_str()).map(str::to_string) } else { None };
     ok(json!({ "name": hub.cfg.hub_name, "version": crate::VERSION, "entries": entries, "after": next }))
@@ -1416,6 +1462,7 @@ pub async fn profile(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let slug = one_address(&slugs, body.get("slug"))?;
+    let client_kinds = parse_client_kinds(body.get("client_kinds"))?;
     let field = |names: [&str; 2], max: usize, what: &str| -> ApiResult<Option<String>> {
         // `name` wins over its roster spelling `org_name`; a null counts as absent
         let value = names.iter().find_map(|n| body.get(*n).filter(|v| !v.is_null()));
@@ -1505,7 +1552,7 @@ pub async fn profile(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         hub.presence.roster_changed();
     }
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
-    let me = roster_one(hub, &c, &slug).await?.unwrap_or(Value::Null);
+    let me = roster_one(hub, &c, &slug, client_kinds).await?.unwrap_or(Value::Null);
     let mut answer = json!({ "ok": true, "profile": me, "language": language, "language_at": language_at_now });
     if stale {
         // v2.6.1: a sent value lost to a newer one; `profile` and `language` are the winners

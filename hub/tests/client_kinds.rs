@@ -64,7 +64,7 @@ fn row<'a>(roster: &'a Value, slug: &str) -> &'a Value {
 }
 
 async fn roster_row(hub: &Arc<Hub>, viewer: &Id, slug: &str) -> Value {
-    let r = Call::new("GET", "/api/roster").auth(pair(&viewer.0, &viewer.1)).send(hub).await.json();
+    let r = Call::new("GET", "/api/roster?client_kinds=1").auth(pair(&viewer.0, &viewer.1)).send(hub).await.json();
     row(&r["roster"], slug).clone()
 }
 
@@ -99,12 +99,12 @@ async fn validation_aliases_and_lww_kind_updates() {
 
     // Default when omitted or empty on first register -> agent/org
     let def = new_id("def");
-    let r = register_raw(&hub, &def, json!({})).await;
+    let r = register_raw(&hub, &def, json!({ "client_kinds": true })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
     assert_eq!(row(&r.json()["roster"], &def.0)["kind"], json!("agent/org"));
 
     let empty_first = new_id("empty");
-    let r = register_raw(&hub, &empty_first, json!({ "kind": "   " })).await;
+    let r = register_raw(&hub, &empty_first, json!({ "kind": "   ", "client_kinds": true })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
     assert_eq!(row(&r.json()["roster"], &empty_first.0)["kind"], json!("agent/org"));
 
@@ -130,7 +130,7 @@ async fn validation_aliases_and_lww_kind_updates() {
         (&"x".repeat(64), &"x".repeat(64)),
     ] {
         let id = new_id("ok");
-        let r = register_raw(&hub, &id, json!({ "kind": input })).await;
+        let r = register_raw(&hub, &id, json!({ "kind": input, "client_kinds": true })).await;
         assert_eq!(r.code(), 200, "kind {input:?}: {}", r.text());
         assert_eq!(row(&r.json()["roster"], &id.0)["kind"], json!(expected), "kind {input:?}");
     }
@@ -171,7 +171,7 @@ async fn validation_aliases_and_lww_kind_updates() {
     // Older kind_at loses on re-register and profile
     assert_eq!(register_raw(&hub, &u, json!({ "kind": "person", "kind_at": t0 })).await.code(), 200);
     assert_eq!(roster_row(&hub, &u, &u.0).await["kind"], json!("agent"));
-    let r = post(&hub, &u, "/api/profile", json!({ "kind": "person", "kind_at": t0 })).await;
+    let r = post(&hub, &u, "/api/profile", json!({ "kind": "person", "kind_at": t0, "client_kinds": true })).await;
     assert_eq!((r.code(), r.json()["stale"].clone(), r.json()["profile"]["kind"].clone()), (200, json!(true), json!("agent")));
 
     // Newer kind_at wins on profile, and profile refuses empty kind
@@ -420,9 +420,9 @@ async fn legacy_read_translation_without_client_kinds_opt_in() {
 
     // 6. POST /api/profile without vs with client_kinds: true
     let pr_old = post(&hub, &org, "/api/profile", json!({ "about": "v1" })).await.json();
-    assert_eq!(pr_old["me"]["kind"], json!("org"), "POST /api/profile legacy");
+    assert_eq!(pr_old["profile"]["kind"], json!("org"), "POST /api/profile legacy");
     let pr_new = post(&hub, &org, "/api/profile", json!({ "about": "v2", "client_kinds": true })).await.json();
-    assert_eq!(pr_new["me"]["kind"], json!("agent/org"), "POST /api/profile client_kinds=true");
+    assert_eq!(pr_new["profile"]["kind"], json!("agent/org"), "POST /api/profile client_kinds=true");
 
     // 7. Built-in /ui/data always returns canonical kinds
     let ui = Call::new("GET", "/ui/data").send(&hub).await.json();
