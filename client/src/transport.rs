@@ -216,3 +216,182 @@ pub(crate) async fn parse_json_response<T: DeserializeOwned>(
     serde_json::from_slice::<T>(&bytes)
         .map_err(|e| Error::NotAHub(format!("invalid JSON response from hub: {e}")))
 }
+
+/// Fetch API redirect mode configured on `web_sys::RequestInit` before dispatch on `wasm32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchRedirectMode {
+    Follow,
+    Error,
+    Manual,
+}
+
+impl FetchRedirectMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            FetchRedirectMode::Follow => "follow",
+            FetchRedirectMode::Error => "error",
+            FetchRedirectMode::Manual => "manual",
+        }
+    }
+}
+
+/// Target-independent snapshot of the Fetch request prepared for `wasm32` dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WasmFetchRequestSpec {
+    pub(crate) method: String,
+    pub(crate) url: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Option<Vec<u8>>,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) redirect: FetchRedirectMode,
+}
+
+impl WasmFetchRequestSpec {
+    /// Extract the Fetch request plan from a built `reqwest::Request`.
+    pub(crate) fn from_request(req: &reqwest::Request) -> Result<Self> {
+        let mut headers = Vec::with_capacity(req.headers().len());
+        for (name, value) in req.headers() {
+            let val = value
+                .to_str()
+                .map_err(|_| Error::InvalidInput(format!("non-ASCII header value for '{name}'")))?;
+            headers.push((name.as_str().to_string(), val.to_string()));
+        }
+        let body = req
+            .body()
+            .and_then(|b| b.as_bytes())
+            .filter(|b| !b.is_empty())
+            .map(|b| b.to_vec());
+        Ok(Self {
+            method: req.method().as_str().to_string(),
+            url: req.url().as_str().to_string(),
+            headers,
+            body,
+            timeout: req.timeout().copied(),
+            // Pre-fix baseline: reqwest 0.12.28 wasm adapter omits RequestInit.redirect,
+            // defaulting to Fetch's Follow mode.
+            redirect: FetchRedirectMode::Follow,
+        })
+    }
+}
+
+/// Fetch API `Response.type` classification used on `wasm32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchResponseKind {
+    Basic,
+    Cors,
+    Default,
+    Error,
+    Opaque,
+    OpaqueRedirect,
+}
+
+/// Metadata inspected immediately after `fetch()` resolves on `wasm32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WasmResponseMeta {
+    pub(crate) kind: FetchResponseKind,
+    pub(crate) status: u16,
+    pub(crate) redirected: bool,
+}
+
+/// Pre-fix baseline classifier: only checks explicit 3xx status (mirrors old `reject_redirect`).
+pub(crate) fn reject_wasm_redirect(meta: WasmResponseMeta) -> Result<()> {
+    if (300..=399).contains(&meta.status) {
+        return Err(Error::RedirectRefused {
+            status: meta.status,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_fetch_request_spec_enforces_manual_redirect_before_dispatch() {
+        let client = reqwest::Client::new();
+        let req = client
+            .post("https://hub.example/api/register")
+            .header("X-Org-Auth", "bot.a1b2c3:secret-value")
+            .json(&serde_json::json!({"slug": "bot.a1b2c3", "org_name": "Bot"}))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+
+        let spec = WasmFetchRequestSpec::from_request(&req).unwrap();
+        assert_eq!(spec.method, "POST");
+        assert_eq!(spec.url, "https://hub.example/api/register");
+        assert_eq!(spec.timeout, Some(Duration::from_secs(15)));
+        assert_eq!(
+            spec.redirect,
+            FetchRedirectMode::Manual,
+            "wasm Fetch RequestInit MUST set redirect=\"manual\" before dispatch so the browser never follows redirects or leaks X-Org-Auth"
+        );
+        assert_eq!(spec.redirect.as_str(), "manual");
+        assert!(spec
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-org-auth") && v == "bot.a1b2c3:secret-value"));
+        assert!(spec
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("application/json")));
+        assert!(spec.body.as_deref().is_some_and(|b| !b.is_empty()));
+    }
+
+    #[test]
+    fn wasm_redirect_classifier_refuses_opaque_redirect_3xx_and_redirected_flag() {
+        // With redirect: "manual", browsers return type="opaqueredirect" with status=0
+        // without dispatching any follow-up request.
+        let opaque = reject_wasm_redirect(WasmResponseMeta {
+            kind: FetchResponseKind::OpaqueRedirect,
+            status: 0,
+            redirected: false,
+        });
+        assert!(
+            matches!(opaque, Err(Error::RedirectRefused { status: 0 })),
+            "opaqueredirect must map to RedirectRefused {{ status: 0 }}, got {opaque:?}"
+        );
+
+        // Explicit 3xx statuses must also be refused.
+        for code in [301u16, 302, 303, 307, 308] {
+            let res = reject_wasm_redirect(WasmResponseMeta {
+                kind: FetchResponseKind::Cors,
+                status: code,
+                redirected: false,
+            });
+            assert!(
+                matches!(res, Err(Error::RedirectRefused { status }) if status == code),
+                "expected RedirectRefused({code}), got {res:?}"
+            );
+        }
+
+        // Defense-in-depth: any response marked redirected=true must be refused even if 200.
+        let redirected = reject_wasm_redirect(WasmResponseMeta {
+            kind: FetchResponseKind::Cors,
+            status: 200,
+            redirected: true,
+        });
+        assert!(
+            matches!(redirected, Err(Error::RedirectRefused { status: 200 })),
+            "redirected=true must map to RedirectRefused, got {redirected:?}"
+        );
+
+        // Normal non-redirect responses (200 and hub error statuses) pass through.
+        for (kind, status) in [
+            (FetchResponseKind::Cors, 200),
+            (FetchResponseKind::Basic, 200),
+            (FetchResponseKind::Cors, 401),
+            (FetchResponseKind::Cors, 409),
+            (FetchResponseKind::Cors, 422),
+            (FetchResponseKind::Cors, 429),
+        ] {
+            let ok = reject_wasm_redirect(WasmResponseMeta {
+                kind,
+                status,
+                redirected: false,
+            });
+            assert!(ok.is_ok(), "expected Ok for ({kind:?}, {status}), got {ok:?}");
+        }
+    }
+}
