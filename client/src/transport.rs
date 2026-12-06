@@ -290,20 +290,55 @@ impl FetchRedirectMode {
     }
 }
 
+/// Request header value held for `wasm32` Fetch dispatch.
+///
+/// `Debug` unconditionally redacts the value (covering `X-Org-Auth`, `Authorization`,
+/// cookies, and any other header values) so credentials can never leak into logs or panics.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct WasmHeaderValue(String);
+
+impl WasmHeaderValue {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for WasmHeaderValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 /// Target-independent snapshot of the Fetch request prepared for `wasm32` dispatch.
 ///
 /// Built from `reqwest::Request` before handing off to `web_sys::RequestInit`, ensuring
 /// `redirect` is unconditionally [`FetchRedirectMode::Manual`] (`"manual"`) before any
-/// network dispatch occurs.
+/// network dispatch occurs. Its `Debug` impl redacts all header values and reports only
+/// `body_len` so neither `X-Org-Auth` credentials nor raw request bodies can leak.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct WasmFetchRequestSpec {
     pub(crate) method: String,
     pub(crate) url: String,
-    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, WasmHeaderValue)>,
     pub(crate) body: Option<Vec<u8>>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) redirect: FetchRedirectMode,
+}
+
+impl std::fmt::Debug for WasmFetchRequestSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasmFetchRequestSpec")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &self.headers)
+            .field("body_len", &self.body.as_ref().map(Vec::len))
+            .field("timeout", &self.timeout)
+            .field("redirect", &self.redirect)
+            .finish()
+    }
 }
 
 impl WasmFetchRequestSpec {
@@ -316,7 +351,7 @@ impl WasmFetchRequestSpec {
             let val = value
                 .to_str()
                 .map_err(|_| Error::InvalidInput(format!("non-ASCII header value for '{name}'")))?;
-            headers.push((name.as_str().to_string(), val.to_string()));
+            headers.push((name.as_str().to_string(), WasmHeaderValue(val.to_string())));
         }
         let body = req
             .body()
@@ -472,7 +507,7 @@ mod wasm_impl {
 
         let js_headers = web_sys::Headers::new().map_err(js_err)?;
         for (name, value) in &spec.headers {
-            js_headers.append(name, value).map_err(js_err)?;
+            js_headers.append(name, value.as_str()).map_err(js_err)?;
         }
 
         let init = web_sys::RequestInit::new();
@@ -630,11 +665,11 @@ mod tests {
         assert!(spec
             .headers
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("x-org-auth") && v == "bot.a1b2c3:secret-value"));
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-org-auth") && v.as_str() == "bot.a1b2c3:secret-value"));
         assert!(spec
             .headers
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("application/json")));
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.as_str().contains("application/json")));
         assert!(spec.body.as_deref().is_some_and(|b| !b.is_empty()));
     }
 
@@ -749,6 +784,14 @@ mod tests {
                 "WasmFetchRequestSpec Debug should report body_len instead of raw body bytes: {formatted}"
             );
         }
+
+        // Formatting spec.headers directly must also stay redacted via WasmHeaderValue::Debug.
+        let headers_dbg = format!("{:?}", spec.headers);
+        assert!(
+            !headers_dbg.contains(secret) && !headers_dbg.contains(bearer),
+            "WasmHeaderValue Debug leaked header value: {headers_dbg}"
+        );
+        assert!(headers_dbg.contains("[REDACTED]"));
 
         // Also confirm HubClientBuilder Debug redacts credentials end-to-end.
         let id = crate::Identity::from_parts("bot.a1b2c3", secret).unwrap();
