@@ -1,13 +1,17 @@
-//! Client kinds (feature `client_kinds`, Mail hub 2.8.0, schema 21).
+//! Client kinds (feature `client_kinds`, Mail hub 2.8.0, schema 21; `system`
+//! added in Mail hub 2.9.0, feature `client_kind_system`).
 //!
 //! Every registered address declares an informational `kind` string. As far as
-//! the hub is concerned, all kinds have identical features; only translation's
-//! `translate_agents` setting inspects whether an address has base `"agent"`.
+//! the hub is concerned, all kinds have identical features; only translation
+//! inspects `base_kind` (`translate_agents` for `"agent"`, and never
+//! translating messages sent TO `"system"` so deterministic commands arrive
+//! verbatim).
 //!
 //! Canonical built-in hierarchy:
 //! - `"person"` and `"person/<X>"`
 //! - `"agent"` and `"agent/<X>"`
 //! - `"agent/org"` and `"agent/org/<X>"`
+//! - `"system"` and `"system/<X>"`
 //! - any other arbitrary single-line printable string (1..=64 Unicode scalar
 //!   characters) as a custom type.
 //!
@@ -63,6 +67,7 @@ pub fn parse_kind(raw: &str) -> Result<Option<String>, String> {
             "person" => "person".to_string(),
             "agent" | "chat" => "agent".to_string(),
             "org" => "agent/org".to_string(),
+            "system" => "system".to_string(),
             _ => trimmed.to_string(),
         },
         Some((head, rest)) => {
@@ -74,6 +79,13 @@ pub fn parse_kind(raw: &str) -> Result<Option<String>, String> {
                         return Err("kind subtype after 'person/' cannot be empty".into());
                     }
                     format!("person/{sub}")
+                }
+                "system" => {
+                    let sub = rest.trim();
+                    if sub.is_empty() {
+                        return Err("kind subtype after 'system/' cannot be empty".into());
+                    }
+                    format!("system/{sub}")
                 }
                 "org" => {
                     let sub = rest.trim();
@@ -137,9 +149,10 @@ pub fn legacy_kind(kind: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Top-level built-in base kind (`"person"` or `"agent"`), or `None` for custom kinds.
-/// `"agent/org"` and `"agent/org/*"` have base `"agent"`. Legacy `"chat"` and `"org"`
-/// values are also recognized defensively as `"agent"`.
+/// Top-level built-in base kind (`"person"`, `"agent"`, or `"system"`), or
+/// `None` for custom kinds. `"agent/org"` and `"agent/org/*"` have base
+/// `"agent"`. Legacy `"chat"` and `"org"` values are also recognized
+/// defensively as `"agent"`.
 pub fn base_kind(kind: &str) -> Option<&'static str> {
     let trimmed = kind.trim();
     if trimmed.is_empty() {
@@ -149,6 +162,7 @@ pub fn base_kind(kind: &str) -> Option<&'static str> {
     match head.to_ascii_lowercase().as_str() {
         "person" => Some("person"),
         "agent" | "chat" | "org" => Some("agent"),
+        "system" => Some("system"),
         _ => None,
     }
 }

@@ -13,7 +13,7 @@
     --ink: #cccccc; --ink-strong: #e8e8e8; --dim: #9d9d9d;
     --line: #3c3c3c; --line-soft: #2b2b2b;
     --accent: #d97757; --ok: #6fd377; --bad: #f14c4c; --sky: #7cc0ff;
-    --custom: #c09cf7;
+    --system: #4fd1c5; --custom: #c09cf7;
     --mono: Consolas, 'Cascadia Mono', 'Courier New', monospace;
   }
   * { box-sizing: border-box; }
@@ -35,16 +35,20 @@
   .org:hover { background: var(--panel-2); }
   .org.current { background: var(--panel-2); outline: 1px solid var(--line); }
   /* kind is the color axis — agent/org wears terracotta, agent wears sky,
-     person stays neutral, and custom kinds wear violet with a dashed annotation border */
+     person stays neutral, system wears teal with a sharper solid border,
+     and custom kinds wear violet with a dashed annotation border */
   .org.k-org { border-left-color: var(--accent); }
   .org.k-agent, .org.k-chat { border-left-color: var(--sky); }
   .org.k-person { border-left-color: var(--line); }
+  .org.k-system { border-left-color: var(--system); }
   .org.k-custom { border-left: 3px dashed var(--custom); }
   .kindtag { font-size: 9.5px; border: 1px solid var(--line);
              border-radius: 8px; padding: 0 5px; color: var(--sky);
              flex: none; }
   .kindtag.k-org { color: var(--accent); }
   .kindtag.k-person { color: var(--dim); }
+  .kindtag.k-system { color: var(--system); border: 1px solid var(--system);
+                      border-radius: 3px; background: rgba(79, 209, 197, 0.14); }
   .kindtag.k-custom { color: var(--custom); border: 1px dashed var(--custom);
                       background: rgba(192, 156, 247, 0.12); }
   /* FR-11: one header per CLIENT (the slug's username part) — grouping is
@@ -260,6 +264,8 @@ async function refresh () {
       if (lc.startsWith('chat/')) return { cls: 'agent', tag: s.slice(5).trim() || 'agent' }
       if (lc === 'person') return { cls: 'person', tag: 'person' }
       if (lc.startsWith('person/')) return { cls: 'person', tag: s.slice(7).trim() || 'person' }
+      if (lc === 'system') return { cls: 'system', tag: 'system' }
+      if (lc.startsWith('system/')) return { cls: 'system', tag: s.slice(7).trim() || 'system' }
       return { cls: 'custom', tag: s }
     }
     const orgRow = (o) => {

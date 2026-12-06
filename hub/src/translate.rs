@@ -196,6 +196,13 @@ pub async fn plan(tx: &impl GenericClient, hub: &Hub, from: &str, to: &str, n: i
         return Ok(false);
     };
     let recipient_kind: String = reader.get(0);
+    // v2.9.0 (client_kind_system): messages TO a `system` / `system/*` client
+    // are never translated (even when `translate_agents` is on), because
+    // deterministic command bots must receive commands verbatim. Outgoing
+    // messages FROM a `system` client follow the normal translation rules.
+    if crate::kinds::base_kind(&recipient_kind) == Some("system") {
+        return Ok(false);
+    }
     let Some(lang) = reader.get::<_, Option<String>>(1).filter(|l| !l.is_empty()) else {
         return Ok(false);
     };

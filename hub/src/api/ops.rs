@@ -79,7 +79,7 @@ fn features(hub: &Hub) -> Vec<&'static str> {
 /// The protocol additions this hub serves (docs/v2-additions.md), so a
 /// client can tell what a hub supports without probing routes.
 pub const FEATURES: &[&str] =
-    &["person", "profile", "profile_pictures", "reply_to", "sync", "devices", "history", "delete", "long_messages", "message_limit", "directory", "uploads", "link", "device_keys", "active", "lazy_history", "door", "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible", "translate", "webpush", "last_active", "blocking", "lockdown", "profile_at", "attachment-copy", "threads", "private_read", "client_kinds", "cancel_send", "thread_pictures", "reactions"];
+    &["person", "profile", "profile_pictures", "reply_to", "sync", "devices", "history", "delete", "long_messages", "message_limit", "directory", "uploads", "link", "device_keys", "active", "lazy_history", "door", "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible", "translate", "webpush", "last_active", "blocking", "lockdown", "profile_at", "attachment-copy", "threads", "private_read", "client_kinds", "cancel_send", "thread_pictures", "reactions", "client_kind_system"];
 
 /// v1 read the page in text mode, so line endings reached the browser as
 /// `\n` whatever the checkout's were; the embedded copy is served the same.

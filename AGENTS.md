@@ -1,5 +1,20 @@
 # Mail hub development invariants
 
+- 2026-12-06: System client kind (feature `client_kind_system`, 2.9.0, no
+  schema change; docs/v2-additions.md "Symmetric client kinds"). Adds `system`
+  and `system/<X>` as a fourth recognized base kind in `hub/src/kinds.rs`
+  (`base_kind` -> `Some("system")`, empty `system/` refused with 422, legacy
+  reads pass verbatim, hub stays 100% feature-symmetric). `translate::plan`
+  NEVER translates messages whose recipient has base `"system"` (even when
+  `translate_agents` is true) so deterministic commands arrive verbatim;
+  messages FROM `"system"` follow normal translation rules. Operator page
+  `hub/static/index.html` styles `k-system` in teal (`#4fd1c5`) with a crisp
+  small-radius border (`3px`). No command-list protocol yet.
+  [decided: user 2026-12-06 mdb02e05c826d, m85c4a5eabc1a via Orgtree docket
+  hub-client-kind-system-system-and-system-automat; verified: hub/src/kinds.rs,
+  translate.rs, api/ops.rs, static/index.html; tests/client_kinds.rs,
+  tests/translation.rs]
+
 - 2026-12-06: Thread pictures (feature `thread_pictures`, 2.9.0, schema 23;
   docs/v2-additions.md "Thread pictures"). One bounded canonical PNG (or removal
   tombstone) per thread in `thread_pictures` (`PRIMARY KEY (thread_n) REFERENCES

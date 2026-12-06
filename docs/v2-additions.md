@@ -1428,22 +1428,28 @@ is informational to people and clients on either end.
   - `agent/org` and `agent/org/<X>` — Orgtree organizations (Orgtree registers
     `agent/org` on hubs advertising `client_kinds`, falling back to omitting
     `kind` / `org` on older hubs).
+  - `system` and `system/<X>` (feature `client_kind_system`, v2.9.0) — fully
+    automated, deterministic "pre-AI chatbot" style recipients that recognize a
+    pre-set list of commands and respond predictably, representing neither real
+    people nor artificial agents. No command-list or execution protocol is
+    defined yet.
   - Any other single-line printable string — a custom client type, rendered as
     a custom annotation in Hubchat, Orgtree, and the hub operator UI.
 - **Guidance for custom tools and protocols.** The `kind` you present should
   correspond to the interface you register through (`person` for Hubchat,
-  `agent/org` for Orgtree, `agent` for raw agent chats). All custom protocols
-  or tools interfacing with the mail hub that are neither a raw chat nor an
-  Orgtree org are recommended to declare a custom type (e.g. `weather-bot`) or
-  a subtype of `agent/` (e.g. `agent/support-bot`).
+  `agent/org` for Orgtree, `agent` for raw agent chats). Deterministic
+  command-driven bots should declare `system` or `system/<X>` (e.g.
+  `system/weather`); other custom protocols or tools interfacing with the mail
+  hub that are neither a raw chat nor an Orgtree org are recommended to declare
+  a custom type or a subtype of `agent/` (e.g. `agent/support-bot`).
 - **Validation and legacy translation.**
   - 1 to 64 Unicode scalar characters after trimming; single-line printable
     only (no control, bidi, or U+2028/U+2029 line/paragraph separator
     characters); malformed values return `422`.
   - Original case is preserved for display; built-in bases and prefixes match
     case-insensitively on the first `/`.
-  - Empty subtype suffixes (`person/`, `agent/`, `agent/org/`, `chat/`,
-    `chat/org/`, `org/`) return `422`.
+  - Empty subtype suffixes (`person/`, `agent/`, `agent/org/`, `system/`,
+    `chat/`, `chat/org/`, `org/`) return `422`.
   - Legacy API aliases are translated on write: `chat` -> `agent`,
     `chat/<X>` -> `agent/<X>` (including `chat/org` -> `agent/org` and
     `chat/org/<X>` -> `agent/org/<X>`), `org` -> `agent/org`,
@@ -1484,11 +1490,16 @@ is informational to people and clients on either end.
     explicit `"active": false` and omits `"active_at"` on self-thread rows), and
     suppressed from `thread_log` and wakes for peers outside an active lockdown
     allow list (refreshed automatically when lockdown lifts or adds that peer).
-- **Translation (`translate_agents`).** A message is translated when hub
-  translation is enabled, the recipient has a chosen reading `language`,
+- **Translation (`translate_agents` and `system`).** A message is translated
+  when hub translation is enabled, the recipient does NOT have base type
+  `system` (messages **to** `system` / `system/*` clients are never translated,
+  even when `translate_agents` is on, so commands arrive verbatim), the
+  recipient has a chosen reading `language`,
   `primary(recipient.language) != primary(sender_lang)`, and either
   `translate_agents` is on or neither sender nor recipient has base type
-  `agent` (i.e. `agent`, `agent/*`, `agent/org`, `agent/org/*`).
+  `agent` (i.e. `agent`, `agent/*`, `agent/org`, `agent/org/*`). Outgoing
+  messages **from** a `system` client may be translated normally to recipients
+  with a chosen reading language.
 - **Schema 21** adds `identities.kind_at`, changes `identities.kind` default to
   `'agent/org'`, and migrates stored `'chat'` rows to `'agent'` and `'org'`/empty
   rows to `'agent/org'`.
@@ -1532,7 +1543,7 @@ thread, shared by both participants:
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), and `cancel_send` and `thread_pictures` (2.9.0). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), and `cancel_send`, `thread_pictures` and `client_kind_system` (2.9.0). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 
