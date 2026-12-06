@@ -1493,6 +1493,38 @@ is informational to people and clients on either end.
   `'agent/org'`, and migrates stored `'chat'` rows to `'agent'` and `'org'`/empty
   rows to `'agent/org'`.
 
+## Thread pictures
+
+Capability `thread_pictures` (v2.9.0, schema 23) adds one optional picture per hub
+thread, shared by both participants:
+
+- **Storage (`thread_pictures`):** keyed by `thread_n` with `ON DELETE CASCADE`
+  to `threads(n)`, holding the current normalized PNG record (`revision`,
+  `sha256`, `width`, `height`, `bytes`, `data`) or removal tombstone (`data` and
+  `sha256` null, dimensions and bytes `0`). Address turnover (`owner_changed`)
+  and closed-thread sweep delete the picture row atomically with its thread.
+- **Image contract:** identical to `profile_pictures` (`docs/profile-pictures.md`):
+  static 8-bit RGB/RGBA square PNG (`IHDR`/`IDAT`/`IEND` only, no SVG or
+  animation), at most `512x512` and `256 KiB`, verified before taking database
+  locks; byte-bearing helpers are never traced.
+- **Endpoints (participant-only):**
+  - `GET /api/threads/picture?with=<peer>&thread=<name>[&slug=<me>][&thread_ref=<id>]`
+    returns `{id, with, peer_owner, thread, picture}` (`picture` is `null` if
+    never set, or the full record including base64 `data`). Non-participants or
+    stale `thread_ref` receive `422` (`unknown_thread`).
+  - `POST /api/threads/picture` `{with, thread, picture, slug?, thread_ref?}`
+    enforces the same block and lockdown checks as `POST /api/threads/state`,
+    revalidates caller credentials under the pair lock, and applies logical LWW
+    merging on `picture.revision` (`409` on equal revision with different
+    content; older revisions are a no-op). Leaves `threads.rev` untouched for
+    open/closed state, does not update `active_at` (invisible-safe), and logs
+    to both participants' `thread_log` with immediate wakes.
+- **Metadata on thread rows:** `GET /api/threads`, `POST /api/threads*`, and
+  sync/poll `threads.changes` carry optional `"picture": {revision, sha256,
+  width, height, bytes}` (omitted when never set; never includes `data` bytes).
+  Older clients ignore the additive field; older hubs without `thread_pictures`
+  are skipped by clients.
+
 ## Telling what a hub supports
 
 `/healthz` also reports `"version"` (`"2.2.0-alpha.0"` in the local alpha), `"features"` and `"now"`
@@ -1500,7 +1532,7 @@ is informational to people and clients on either end.
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), and `private_read` and `client_kinds` (2.8.0). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), and `cancel_send` and `thread_pictures` (2.9.0). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 

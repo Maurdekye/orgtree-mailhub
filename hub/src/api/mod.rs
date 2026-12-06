@@ -296,6 +296,7 @@ enum Route {
     ThreadsCreate,
     ThreadsState,
     ThreadsSend,
+    ThreadsPicture,
     Conversations,
     Directory,
     History,
@@ -344,6 +345,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/blocks" => return get_or_post(BlocksGet, BlocksSet),
         "/api/lockdown" => return get_or_post(LockdownGet, LockdownSet),
         "/api/threads" => return get_or_post(ThreadsList, ThreadsCreate),
+        "/api/threads/picture" => return get_or_post(ThreadsPicture, ThreadsPicture),
         _ => {}
     }
     // POST here is the active signal; DELETE still signs out a device that
@@ -586,6 +588,7 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         Route::ThreadsCreate => threads::create(hub, req).await,
         Route::ThreadsState => threads::state(hub, req).await,
         Route::ThreadsSend => mail::send_named(hub, req).await,
+        Route::ThreadsPicture => threads::picture(hub, req).await,
         Route::Conversations => history::conversations(hub, req).await,
         Route::Directory => mail::directory(hub, req).await,
         Route::History => history::history(hub, req).await,
@@ -650,6 +653,9 @@ mod tests {
         assert_eq!(route(&Method::POST, "/api/threads/state"), Some(Ok(Route::ThreadsState)));
         assert_eq!(route(&Method::POST, "/api/threads/send"), Some(Ok(Route::ThreadsSend)));
         assert_eq!(route(&Method::GET, "/api/threads/send"), Some(Err("POST")));
+        assert_eq!(route(&Method::GET, "/api/threads/picture"), Some(Ok(Route::ThreadsPicture)));
+        assert_eq!(route(&Method::POST, "/api/threads/picture"), Some(Ok(Route::ThreadsPicture)));
+        assert_eq!(route(&Method::DELETE, "/api/threads/picture"), Some(Err("GET, POST")));
         assert_eq!(route(&Method::POST, "/api/threads/other"), None);
         // v2.9.0
         assert_eq!(route(&Method::POST, "/api/messages/abc/cancel"), Some(Ok(Route::CancelMessage)));

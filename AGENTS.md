@@ -1,5 +1,22 @@
 # Mail hub development invariants
 
+- 2026-12-06: Thread pictures (feature `thread_pictures`, 2.9.0, schema 23;
+  docs/v2-additions.md "Thread pictures"). One bounded canonical PNG (or removal
+  tombstone) per thread in `thread_pictures` (`PRIMARY KEY (thread_n) REFERENCES
+  threads(n) ON DELETE CASCADE`), reusing `api/pictures.rs::validate` (<=512x512,
+  <=256 KiB, IHDR/IDAT/IEND only, no SVG/animation, logical LWW `revision`).
+  `GET`/`POST /api/threads/picture` are participant-only (`threads::find` with
+  current fingerprint + optional `thread_ref`); POST takes `lock_pair` +
+  `refused_as_a_send`, leaves `threads.rev` and `active_at` untouched, and logs
+  to `thread_log` for both sides. Thread JSON carries additive `picture`
+  metadata without `data` bytes. Address turnover (`owner_changed`) and sweep
+  cascade-delete `thread_pictures`. Never trace picture bodies. A test faking an
+  older schema must `DROP TABLE IF EXISTS thread_pictures` before `threads`.
+  [decided: user 2026-12-06 m2145687ae1b6 via Orgtree docket
+  thread-pictures-a-picture-per-hub-thread-shown-i; verified: hub/src/threads.rs,
+  api/threads.rs, api/mod.rs, api/ops.rs, migrations/0023_thread_pictures.sql;
+  tests/thread_pictures.rs]
+
 - 2026-12-06: Unsend an unread message (feature `cancel_send`, 2.9.0,
   schema 22; docs/v2-additions.md "Cancel sending an unread message").
   - `POST /api/messages/{id}/cancel` (`history::cancel_message`) locks

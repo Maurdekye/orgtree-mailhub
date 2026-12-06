@@ -132,6 +132,6 @@ async fn picture_authority_convergence_and_lifetime() {
     let c=sql_client(&url).await;
     assert_eq!(c.query_one("SELECT count(*) FROM mailhub.messages",&[]).await.unwrap().get::<_,i64>(0),0);
     assert_eq!(c.query_one("SELECT count(*) FROM mailhub.attachments",&[]).await.unwrap().get::<_,i64>(0),0);
-    assert_eq!(mailhub::db::latest_schema(),22,"pictures add no schema: 10 is the reserved question-card message meta, 11 a person's status, 12 Invisible, 13 translation, 14 Web Push, 15 last active, 16 blocks, 17 lockdown, 18 profile times, 19 threads, 20 private read, 21 client kinds, 22 cancel send");
+    assert_eq!(mailhub::db::latest_schema(),23,"pictures add no schema: 10 is the reserved question-card message meta, 11 a person's status, 12 Invisible, 13 translation, 14 Web Push, 15 last active, 16 blocks, 17 lockdown, 18 profile times, 19 threads, 20 private read, 21 client kinds, 22 cancel send, 23 thread pictures");
     drop(hub); drop(c); drop(pg); std::fs::remove_dir_all(data).unwrap();
 }
