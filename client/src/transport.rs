@@ -693,4 +693,73 @@ mod tests {
             assert!(ok.is_ok(), "expected Ok for ({kind:?}, {status}), got {ok:?}");
         }
     }
+
+    #[test]
+    fn wasm_fetch_request_spec_debug_redacts_credentials_and_body() {
+        let secret = "super-secret-token-value-99887766";
+        let auth_header = format!("bot.a1b2c3:{secret}");
+        let bearer = "Bearer extra-bearer-token-12345";
+        let body_marker = "private-body-marker-445566";
+
+        let client = reqwest::Client::new();
+        let req = client
+            .post("https://hub.example/api/send")
+            .header("X-Org-Auth", &auth_header)
+            .header("Authorization", bearer)
+            .json(&serde_json::json!({"to": "peer.123456", "body": body_marker}))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        let spec = WasmFetchRequestSpec::from_request(&req).unwrap();
+        let raw_body = spec.body.as_ref().expect("JSON request has a body");
+        let raw_body_prefix = format!("{:?}", &raw_body[..raw_body.len().min(8)]);
+        let raw_body_prefix_inner = raw_body_prefix.trim_matches(|c| c == '[' || c == ']');
+
+        let compact = format!("{spec:?}");
+        let pretty = format!("{spec:#?}");
+
+        for formatted in [&compact, &pretty] {
+            assert!(
+                !formatted.contains(secret),
+                "WasmFetchRequestSpec Debug leaked X-Org-Auth secret: {formatted}"
+            );
+            assert!(
+                !formatted.contains(&auth_header),
+                "WasmFetchRequestSpec Debug leaked full X-Org-Auth header: {formatted}"
+            );
+            assert!(
+                !formatted.contains(bearer),
+                "WasmFetchRequestSpec Debug leaked Authorization header: {formatted}"
+            );
+            assert!(
+                !formatted.contains(body_marker),
+                "WasmFetchRequestSpec Debug leaked body text: {formatted}"
+            );
+            assert!(
+                !formatted.contains(raw_body_prefix_inner),
+                "WasmFetchRequestSpec Debug leaked raw body byte slice: {formatted}"
+            );
+            assert!(
+                formatted.contains("[REDACTED]"),
+                "WasmFetchRequestSpec Debug should explicitly mark redacted headers: {formatted}"
+            );
+            assert!(
+                formatted.contains("body_len"),
+                "WasmFetchRequestSpec Debug should report body_len instead of raw body bytes: {formatted}"
+            );
+        }
+
+        // Also confirm HubClientBuilder Debug redacts credentials end-to-end.
+        let id = crate::Identity::from_parts("bot.a1b2c3", secret).unwrap();
+        let builder = crate::HubClient::builder("https://hub.example")
+            .unwrap()
+            .auth(crate::Auth::Shared(id));
+        let builder_dbg = format!("{builder:?}");
+        assert!(
+            !builder_dbg.contains(secret),
+            "HubClientBuilder Debug leaked secret: {builder_dbg}"
+        );
+        assert!(builder_dbg.contains("[REDACTED]"));
+    }
 }
