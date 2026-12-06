@@ -10,6 +10,8 @@ pub mod client;
 pub mod connector;
 pub mod error;
 pub mod kind;
+#[cfg(all(feature = "mock-hub", not(target_arch = "wasm32")))]
+pub mod mock;
 pub mod poll;
 pub mod rt;
 pub mod stream;
