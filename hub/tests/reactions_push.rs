@@ -119,6 +119,10 @@ async fn reactions_push_opt_in_unifiedpush_and_webpush() {
         "kind": "webpush", "device_id": "web", "endpoint": endpoint, "p256dh": p256dh, "auth": auth_b64,
         "vapid": vapid_b64, "navigate": "http://localhost:8080", "preview": true, "threads": true
     })).await.code(), 200);
+    // Drain initial registration wakes (UnifiedPush sends 1 initial wake; Web Push sends Nothing).
+    let _ = dispatch(&hub, &sql).await;
+    let _ = dispatch(&hub, &sql).await;
+    while rx.try_recv().is_ok() {}
     assert_eq!(post(&hub, &bob_auth, "/api/reactions", json!({ "message_id": "m-hist", "emoji": "\u{1F44D}", "op": "add" })).await.code(), 200);
     assert_eq!(dispatch(&hub, &sql).await, 0, "default push_reactions=false must queue 0 pushes");
     assert!(rx.try_recv().is_err());
@@ -140,7 +144,8 @@ async fn reactions_push_opt_in_unifiedpush_and_webpush() {
         "kind": "webpush", "device_id": "web", "endpoint": endpoint, "p256dh": p256dh, "auth": auth_b64,
         "vapid": vapid_b64, "navigate": "http://localhost:8080", "preview": false, "reactions": true
     })).await.code(), 200);
-    // Turning on reactions: true must NOT announce historical reactions
+    // Turning on reactions: true (and Carol's first registration) must NOT announce historical reactions
+    let _ = dispatch(&hub, &sql).await;
     assert_eq!(dispatch(&hub, &sql).await, 0);
     assert!(rx.try_recv().is_err());
 

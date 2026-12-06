@@ -623,6 +623,10 @@ async fn the_upgrade_fills_last_active_from_what_the_hub_has() {
          ALTER TABLE mailbox_log DROP COLUMN IF EXISTS deleted_from, DROP COLUMN IF EXISTS deleted_thread;
          ALTER TABLE device_push DROP COLUMN IF EXISTS cancel_send, DROP COLUMN IF EXISTS retract_pending, DROP COLUMN IF EXISTS retract_seq;
          ALTER TABLE messages DROP COLUMN IF EXISTS seen_at;
+         DROP TABLE IF EXISTS reaction_log;
+         DROP TABLE IF EXISTS message_reactions;
+         ALTER TABLE mailbox_heads DROP COLUMN IF EXISTS reaction_seq;
+         ALTER TABLE device_push DROP COLUMN IF EXISTS push_reactions, DROP COLUMN IF EXISTS reaction_notified_until;
          DROP TABLE IF EXISTS thread_pictures;
          DROP TABLE thread_log;
          DROP TABLE threads;

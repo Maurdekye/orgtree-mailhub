@@ -260,19 +260,25 @@ async fn blocking_lockdown_invisible_and_closed_thread() {
     assert_eq!(post(&hub, &alice, "/api/blocks", json!({ "address": bob.0, "blocked": false })).await.code(), 200);
 
     // Lockdown: Bob locks down without Alice -> Alice gets 403 on add & remove; Bob may still react
-    assert_eq!(post(&hub, &bob, "/api/lockdown", json!({ "enabled": true })).await.code(), 200);
+    assert_eq!(post(&hub, &bob, "/api/lockdown", json!({ "on": true })).await.code(), 200);
     let rl = react(&hub, &alice, "m-1", "\u{2764}\u{FE0F}", "add").await;
     assert_eq!(rl.code(), 403, "unlisted alice add: {}", rl.text());
     assert_eq!(react(&hub, &alice, "m-1", "\u{1F44D}", "remove").await.code(), 403);
     assert_eq!(react(&hub, &bob, "m-1", "\u{2764}\u{FE0F}", "add").await.code(), 200);
-    assert_eq!(post(&hub, &bob, "/api/lockdown", json!({ "enabled": false })).await.code(), 200);
+    assert_eq!(post(&hub, &bob, "/api/lockdown", json!({ "on": false })).await.code(), 200);
 
-    // Invisible: Alice goes invisible and reacts -> active_at untouched (stays null)
+    // Invisible: Alice goes invisible and reacts -> active_at & last_seen stay frozen and online/active stay false
     assert_eq!(post(&hub, &alice, "/api/status", json!({ "status": "invisible" })).await.code(), 200);
+    let r_before = get(&hub, &bob, "/api/roster").await.json();
+    let alice_before = r_before["roster"].as_array().unwrap().iter().find(|o| o["slug"] == alice.0).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(react(&hub, &alice, "m-1", "\u{1F440}", "add").await.code(), 200);
-    let roster = get(&hub, &bob, "/api/roster").await.json();
-    let alice_row = roster["orgs"].as_array().unwrap().iter().find(|o| o["slug"] == alice.0).unwrap();
-    assert!(alice_row.get("active_at").is_none() || alice_row["active_at"].is_null(), "invisible must not set active_at: {alice_row}");
+    let r_after = get(&hub, &bob, "/api/roster").await.json();
+    let alice_after = r_after["roster"].as_array().unwrap().iter().find(|o| o["slug"] == alice.0).unwrap();
+    assert_eq!(alice_after["active_at"], alice_before["active_at"], "invisible must not advance active_at: {alice_after}");
+    assert_eq!(alice_after["last_seen"], alice_before["last_seen"], "invisible must keep last_seen frozen: {alice_after}");
+    assert_eq!(alice_after["online"], json!(false));
+    assert_eq!(alice_after["active"], json!(false));
     assert_eq!(post(&hub, &alice, "/api/status", json!({ "status": "auto" })).await.code(), 200);
 
     // Closed thread: reacting succeeds and NEVER reopens thread
@@ -395,6 +401,7 @@ async fn sync_poll_stream_history_and_old_client_isolation() {
     req.headers_mut().insert("Sec-WebSocket-Protocol", "orgtree-hub-stream.1".parse().unwrap());
     req.headers_mut().insert("X-Org-Auth", pair(&bob.0, &bob.1).parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws.send(Message::Text(json!({ "type": "hello", "v": 1 }).to_string().into())).await.unwrap();
     let _welcome = ws.next().await.unwrap().unwrap();
     ws.send(Message::Text(json!({
         "type": "poll", "id": 1, "body": { "wait": 0, "reactions": { bob.0.clone(): "" } }

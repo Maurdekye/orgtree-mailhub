@@ -14,6 +14,7 @@ pub mod keys;
 pub mod mail;
 pub mod ops;
 pub mod pictures;
+pub mod reactions;
 pub mod stream;
 pub mod sync;
 pub mod threads;
@@ -71,6 +72,8 @@ pub struct Hub {
     pub lockdown: crate::lockdown::Lockdowns,
     /// the open WebSocket streams (v2.5.0)
     pub streams: stream::Streams,
+    /// per-address rolling reaction rate limit (v2.9.0; 60 writes / 60s)
+    pub reactions_rate: crate::reactions::RateLimiter,
 }
 
 pub type Resp = Response<Body>;
@@ -297,6 +300,7 @@ enum Route {
     ThreadsState,
     ThreadsSend,
     ThreadsPicture,
+    Reactions,
     Conversations,
     Directory,
     History,
@@ -385,6 +389,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/send" => (Send, Method::POST),
         "/api/threads/state" => (ThreadsState, Method::POST),
         "/api/threads/send" => (ThreadsSend, Method::POST),
+        "/api/reactions" => (Reactions, Method::POST),
         "/api/receipts" => (Receipts, Method::POST),
         "/api/attachments" => (Upload, Method::POST),
         "/api/attachments/copy" => (AttachmentCopy, Method::POST),
@@ -589,6 +594,7 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         Route::ThreadsState => threads::state(hub, req).await,
         Route::ThreadsSend => mail::send_named(hub, req).await,
         Route::ThreadsPicture => threads::picture(hub, req).await,
+        Route::Reactions => reactions::react(hub, req).await,
         Route::Conversations => history::conversations(hub, req).await,
         Route::Directory => mail::directory(hub, req).await,
         Route::History => history::history(hub, req).await,
@@ -661,5 +667,7 @@ mod tests {
         assert_eq!(route(&Method::POST, "/api/messages/abc/cancel"), Some(Ok(Route::CancelMessage)));
         assert_eq!(route(&Method::GET, "/api/messages/abc/cancel"), Some(Err("POST")));
         assert_eq!(route(&Method::DELETE, "/api/messages/abc/cancel"), Some(Ok(Route::DeleteMessage)));
+        assert_eq!(route(&Method::POST, "/api/reactions"), Some(Ok(Route::Reactions)));
+        assert_eq!(route(&Method::GET, "/api/reactions"), Some(Err("POST")));
     }
 }

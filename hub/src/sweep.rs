@@ -87,7 +87,8 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
                         DELETE FROM messages WHERE n IN
                           (SELECT n FROM messages WHERE received_at < $1 ORDER BY received_at, n LIMIT {BATCH})
                         RETURNING n),
-                     logs AS (DELETE FROM mailbox_log WHERE message_n IN (SELECT n FROM gone) AND deleted_id IS NULL)
+                     logs AS (DELETE FROM mailbox_log WHERE message_n IN (SELECT n FROM gone) AND deleted_id IS NULL),
+                     rlogs AS (DELETE FROM reaction_log WHERE message_n IN (SELECT n FROM gone))
                      SELECT count(*) FROM gone"
                 ),
                 &[&cut],

@@ -95,6 +95,8 @@ struct Subscription {
     endpoint: String,
     p256dh: Vec<u8>,
     auth: Vec<u8>,
+    /// Opt-in per-device flag: queue push wakes on added peer reactions (v2.9.0).
+    reactions: bool,
     /// A browser's subscription (`kind` `webpush`); None is UnifiedPush.
     web: Option<Web>,
 }
@@ -110,6 +112,8 @@ struct Web {
     /// the browser's service worker supports clear/silent retraction pushes
     /// (`cancel_send: true`, v2.9.0): older browsers would show a fallback notice
     cancel_send: bool,
+    /// the browser opted into reaction notifications (`reactions: true`, v2.9.0)
+    reactions: bool,
 }
 
 /// tokio-postgres logs parameters at DEBUG even though our SQL wrapper does
@@ -286,6 +290,11 @@ fn subscription(body: &serde_json::Map<String, Value>) -> Result<Subscription, &
         .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
         .filter(|v| v.len() == 16)
         .ok_or("auth must be a base64url 16-byte secret")?;
+    let reactions = match body.get("reactions") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("reactions must be true or false"),
+    };
     // No `kind`, or `unifiedpush`: as before, whatever else the body holds.
     let web = match body.get("kind") {
         None => None,
@@ -311,6 +320,7 @@ fn subscription(body: &serde_json::Map<String, Value>) -> Result<Subscription, &
                 Some(Value::Bool(on)) => *on,
                 Some(_) => return Err("cancel_send must be true or false"),
             },
+            reactions,
         }),
         Some(_) => return Err("kind must be unifiedpush or webpush"),
     };
@@ -318,6 +328,7 @@ fn subscription(body: &serde_json::Map<String, Value>) -> Result<Subscription, &
         endpoint: endpoint.to_string(),
         p256dh: key,
         auth,
+        reactions,
         web,
     })
 }
@@ -452,13 +463,15 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
         }
         db::execute(
             &tx,
-            // A browser's row starts at the newest message there is: mail
-            // from before the registration is not announced. The same
-            // subscription registered again keeps what it has announced.
+            // A browser's row starts at the newest message (and newest reaction
+            // when `reactions: true`) there is: history from before enabling
+            // push is never announced. The same subscription registered again
+            // keeps what it has announced.
             "INSERT INTO device_push (slug, device_id, registration, endpoint, p256dh, auth, next_attempt, destination,
-                                      kind, vapid, navigate, preview, notified_until, threads, cancel_send)
+                                      kind, vapid, navigate, preview, notified_until, threads, cancel_send, push_reactions, reaction_notified_until)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                     CASE WHEN $9 = 'webpush' THEN (SELECT COALESCE(max(n), 0) FROM messages) END, $13, $14)
+                     CASE WHEN $9 = 'webpush' THEN (SELECT COALESCE(max(n), 0) FROM messages) END, $13, $14, $15,
+                     CASE WHEN $9 = 'webpush' AND $15 THEN (SELECT COALESCE(max(n), 0) FROM message_reactions) END)
              ON CONFLICT (slug, device_id) DO UPDATE SET
                registration = CASE WHEN (device_push.endpoint, device_push.p256dh, device_push.auth, device_push.kind, device_push.vapid)
                  IS DISTINCT FROM (EXCLUDED.endpoint, EXCLUDED.p256dh, EXCLUDED.auth, EXCLUDED.kind, EXCLUDED.vapid)
@@ -469,6 +482,11 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                  THEN GREATEST(EXCLUDED.next_attempt, device_push.last_attempt + interval '5 seconds') ELSE NULL END,
                notified_until = CASE WHEN EXCLUDED.kind = 'webpush' AND device_push.kind = 'webpush'
                  THEN device_push.notified_until ELSE EXCLUDED.notified_until END,
+               push_reactions = EXCLUDED.push_reactions,
+               reaction_notified_until = CASE WHEN EXCLUDED.kind = 'webpush' AND EXCLUDED.push_reactions
+                 THEN CASE WHEN device_push.kind = 'webpush' AND device_push.push_reactions
+                   THEN device_push.reaction_notified_until ELSE EXCLUDED.reaction_notified_until END
+                 ELSE NULL END,
                endpoint = EXCLUDED.endpoint, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth,
                kind = EXCLUDED.kind, vapid = EXCLUDED.vapid, navigate = EXCLUDED.navigate, preview = EXCLUDED.preview,
                threads = EXCLUDED.threads, cancel_send = EXCLUDED.cancel_send,
@@ -488,6 +506,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                 &s.web.as_ref().is_none_or(|w| w.preview),
                 &s.web.as_ref().is_some_and(|w| w.threads),
                 &s.web.as_ref().is_some_and(|w| w.cancel_send),
+                &s.reactions,
             ],
         )
         .await?;
@@ -511,6 +530,21 @@ pub async fn queue_at(tx: &impl GenericClient, slug: &str, at: chrono::DateTime<
            next_attempt = COALESCE(next_attempt, GREATEST($2::timestamptz, last_sent + interval '5 seconds')),
            attempts = CASE WHEN next_attempt IS NULL THEN 0 ELSE attempts END WHERE slug = $1",
         &[&slug, &at],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Called inside `POST /api/reactions` on peer add only, before mailbox head
+/// locks: wakes ONLY devices whose owner opted into reaction push (`push_reactions = true`).
+pub async fn queue_reaction(tx: &impl GenericClient, slug: &str) -> Result<(), tokio_postgres::Error> {
+    db::execute(
+        tx,
+        "UPDATE device_push SET pending = pending + 1,
+           next_attempt = COALESCE(next_attempt, GREATEST($2::timestamptz, last_sent + interval '5 seconds')),
+           attempts = CASE WHEN next_attempt IS NULL THEN 0 ELSE attempts END
+          WHERE slug = $1 AND push_reactions = true",
+        &[&slug, &clock::now()],
     )
     .await?;
     Ok(())
@@ -592,6 +626,8 @@ struct Wake {
     /// Retraction targets queued by cancelled messages that this browser had already announced.
     retract_pending: Option<Value>,
     retract_seq: i64,
+    /// A browser's row with `push_reactions`: newest reaction announced (`message_reactions.n`).
+    reaction_notified_until: Option<i64>,
 }
 
 /// Lease a small batch, then release the DB connection before any HTTP.
@@ -614,47 +650,59 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
          UPDATE device_push p SET next_attempt = $1::timestamptz + interval '60 seconds', last_attempt = $1
            FROM due WHERE p.slug = due.slug AND p.device_id = due.device_id
          RETURNING p.slug, p.device_id, p.registration, p.pending, p.attempts, p.endpoint, p.p256dh, p.auth, p.destination,
-                   p.vapid, p.navigate, p.preview, p.notified_until, p.threads, p.cancel_send, p.retract_pending, p.retract_seq",
+                   p.vapid, p.navigate, p.preview, p.notified_until, p.threads, p.cancel_send, p.retract_pending, p.retract_seq,
+                   p.push_reactions, p.reaction_notified_until",
         &[&clock::now(), &(slots as i64), &busy],
     )
     .await?;
     Ok(rows
         .iter()
-        .map(|r| Wake {
-            slug: r.get(0),
-            device: r.get(1),
-            registration: r.get(2),
-            pending: r.get(3),
-            attempts: r.get(4),
-            destination: r.get(8),
-            subscription: Subscription {
-                endpoint: r.get(5),
-                p256dh: r.get(6),
-                auth: r.get(7),
-                web: match (r.get::<_, Option<Vec<u8>>>(9), r.get::<_, Option<String>>(10)) {
-                    (Some(vapid), Some(navigate)) => Some(Web {
-                        vapid,
-                        navigate,
-                        preview: r.get(11),
-                        threads: r.get(13),
-                        cancel_send: r.get(14),
-                    }),
-                    _ => None,
+        .map(|r| {
+            let reactions: bool = r.get(17);
+            Wake {
+                slug: r.get(0),
+                device: r.get(1),
+                registration: r.get(2),
+                pending: r.get(3),
+                attempts: r.get(4),
+                destination: r.get(8),
+                subscription: Subscription {
+                    endpoint: r.get(5),
+                    p256dh: r.get(6),
+                    auth: r.get(7),
+                    reactions,
+                    web: match (r.get::<_, Option<Vec<u8>>>(9), r.get::<_, Option<String>>(10)) {
+                        (Some(vapid), Some(navigate)) => Some(Web {
+                            vapid,
+                            navigate,
+                            preview: r.get(11),
+                            threads: r.get(13),
+                            cancel_send: r.get(14),
+                            reactions,
+                        }),
+                        _ => None,
+                    },
                 },
-            },
-            notified_until: r.get(12),
-            retract_pending: r.get(15),
-            retract_seq: r.get(16),
+                notified_until: r.get(12),
+                retract_pending: r.get(15),
+                retract_seq: r.get(16),
+                reaction_notified_until: r.get(18),
+            }
         })
         .collect())
 }
 
-/// What a browser's push says now: the unread mail it has not announced,
-/// as one notification, and the newest of it. None: nothing to say (read
-/// on another device meanwhile, deleted, or the person's status is Do not
-/// disturb), and then nothing is sent: a browser's push cannot be silent.
-/// The connection is released before any HTTP.
-async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<(String, i64)>> {
+#[derive(Clone, Copy, Default)]
+struct Announced {
+    message_n: Option<i64>,
+    reaction_n: Option<i64>,
+}
+
+/// What a browser's push says now: unread mail not yet announced and (when
+/// `web.reactions` is true) active peer reactions not yet announced, coalesced
+/// into one notification. None: nothing to say (read/removed/DND), and nothing
+/// is sent. The connection is released before any HTTP.
+async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<(String, Announced)>> {
     let c = hub.db.get().await?;
     let dnd = db::query_opt(&c, "SELECT 1 FROM identities WHERE slug = $1 AND status = 'dnd'", &[&wake.slug]).await?.is_some();
     if dnd {
@@ -673,9 +721,34 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
         &[&wake.slug, &wake.notified_until.unwrap_or(0)],
     )
     .await?;
-    let Some(newest) = rows.first().map(|r| r.get::<_, i64>(0)) else {
-        return Ok(None);
+    let newest_msg = rows.first().map(|r| r.get::<_, i64>(0));
+
+    let rx_rows = if web.reactions {
+        db::query(
+            &c,
+            "SELECT r.n, r.actor_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), r.emoji,
+                    COALESCE(t.body, m.body),
+                    (SELECT th.thread FROM threads th WHERE th.n = m.thread_n)
+               FROM message_reactions r
+               JOIN messages m ON m.n = r.message_n
+               LEFT JOIN identities i ON i.slug = r.actor_slug
+               LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated' AND m.to_slug = $1
+              WHERE r.n > $2
+                AND r.actor_slug <> $1
+                AND ((m.from_slug = $1 AND m.sender_deleted_at IS NULL)
+                     OR (m.to_slug = $1 AND m.recipient_deleted_at IS NULL))
+              ORDER BY r.n DESC LIMIT 50",
+            &[&wake.slug, &wake.reaction_notified_until.unwrap_or(0)],
+        )
+        .await?
+    } else {
+        Vec::new()
     };
+    let newest_rx = rx_rows.first().map(|r| r.get::<_, i64>(0));
+
+    if newest_msg.is_none() && newest_rx.is_none() {
+        return Ok(None);
+    }
     let unread: i64 = db::query_one(
         &c,
         "SELECT count(*) FROM (SELECT 1 FROM messages WHERE to_slug = $1 AND from_slug <> $1
@@ -699,7 +772,20 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
             thread: r.get::<_, Option<String>>(5).filter(|_| web.threads),
         })
         .collect();
-    Ok(Some((webpush::payload(&notes, &web.navigate, web.preview, unread), newest)))
+    let rx_notes: Vec<webpush::ReactionNote> = rx_rows
+        .iter()
+        .map(|r| webpush::ReactionNote {
+            from: r.get(1),
+            name: r.get(2),
+            emoji: r.get(3),
+            text: r.get(4),
+            thread: r.get::<_, Option<String>>(5).filter(|_| web.threads),
+        })
+        .collect();
+    Ok(Some((
+        webpush::payload_combined(&notes, &rx_notes, &web.navigate, web.preview, unread),
+        Announced { message_n: newest_msg, reaction_n: newest_rx },
+    )))
 }
 
 #[derive(Clone, Copy)]
@@ -919,23 +1005,22 @@ fn rows_to_notes(rows: &[tokio_postgres::Row], threads: bool) -> Vec<webpush::No
 /// One claimed wake, from what it says to its record.
 async fn handle(hub: &Hub, wake: &Wake) -> anyhow::Result<()> {
     let (result, announced, retracted) = match &wake.subscription.web {
-        None => (deliver(&wake.subscription, hub, None).await, None, false),
+        None => (deliver(&wake.subscription, hub, None).await, Announced::default(), false),
         Some(web) => {
-            let new_mail = notification(hub, wake, web).await?;
-            if let Some((payload, newest)) = new_mail {
-                (deliver(&wake.subscription, hub, Some(&payload)).await, Some(newest), false)
+            if let Some((payload, announced)) = notification(hub, wake, web).await? {
+                (deliver(&wake.subscription, hub, Some(&payload)).await, announced, false)
             } else if let Some(payload) = retraction(hub, wake, web).await? {
-                (deliver(&wake.subscription, hub, Some(&payload)).await, None, true)
+                (deliver(&wake.subscription, hub, Some(&payload)).await, Announced::default(), true)
             } else {
-                (Delivery::Nothing, None, false)
+                (Delivery::Nothing, Announced::default(), false)
             }
         }
     };
     finish(hub, wake, result, announced, retracted).await
 }
 
-/// `announced`: the newest message a browser's accepted push told of.
-async fn finish(hub: &Hub, wake: &Wake, result: Delivery, announced: Option<i64>, retracted: bool) -> anyhow::Result<()> {
+/// `announced`: the newest message / reaction a browser's accepted push told of.
+async fn finish(hub: &Hub, wake: &Wake, result: Delivery, announced: Announced, retracted: bool) -> anyhow::Result<()> {
     let c = hub.db.get().await?;
     let now = clock::now();
     match result {
@@ -967,10 +1052,12 @@ async fn finish(hub: &Hub, wake: &Wake, result: Delivery, announced: Option<i64>
             } else {
                 db::execute(
                     &c,
-                    "UPDATE device_push SET last_sent = $5, attempts = 0, notified_until = COALESCE($6, notified_until),
+                    "UPDATE device_push SET last_sent = $5, attempts = 0,
+                       notified_until = COALESCE($6, notified_until),
+                       reaction_notified_until = COALESCE($7, reaction_notified_until),
                        next_attempt = CASE WHEN pending = $4 AND retract_pending IS NULL THEN NULL ELSE $5::timestamptz + interval '5 seconds' END
                      WHERE slug = $1 AND device_id = $2 AND registration = $3",
-                    &[&wake.slug, &wake.device, &wake.registration, &wake.pending, &now, &announced],
+                    &[&wake.slug, &wake.device, &wake.registration, &wake.pending, &now, &announced.message_n, &announced.reaction_n],
                 )
                 .await?;
             }

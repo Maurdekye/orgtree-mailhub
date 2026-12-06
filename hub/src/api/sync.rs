@@ -50,7 +50,7 @@ pub async fn lock_heads(tx: &impl GenericClient, mut slugs: Vec<String>) -> Resu
     for slug in &slugs {
         db::execute(
             tx,
-            "INSERT INTO mailbox_heads (slug, seq, thread_seq) VALUES ($1, 0, 0)
+            "INSERT INTO mailbox_heads (slug, seq, thread_seq, reaction_seq) VALUES ($1, 0, 0, 0)
              ON CONFLICT (slug) DO UPDATE SET seq = mailbox_heads.seq",
             &[slug],
         )
@@ -478,6 +478,9 @@ struct Batch {
     /// the thread news after the caller's thread cursor (v2.7.0), for a
     /// caller that asked
     threads: Option<crate::threads::News>,
+    /// the reaction news after the caller's reaction cursor (v2.9.0), for a
+    /// caller that asked
+    reactions: Option<crate::reactions::News>,
 }
 
 impl Batch {
@@ -488,14 +491,24 @@ impl Batch {
             || self.reset
             || self.more
             || self.threads.as_ref().is_some_and(|t| t.any())
+            || self.reactions.as_ref().is_some_and(|r| r.any())
     }
 }
 
 /// Everything after `cur` (a bounded batch of it), and for a caller that
-/// asked (`threads_after`: its thread cursor) the thread news after that,
-/// verified against the owner fingerprint established at authentication.
+/// asked (`threads_after`, `reactions_after`) the thread and reaction news
+/// after those cursors, verified against the owner fingerprint established at
+/// authentication.
 #[tracing::instrument(level = "debug", skip(hub, viewer_fp))]
-async fn sync_check(hub: &Hub, slug: &str, viewer_fp: &str, cur: Cursor, threads_after: Option<i64>, client_kinds: bool) -> ApiResult<Batch> {
+async fn sync_check(
+    hub: &Hub,
+    slug: &str,
+    viewer_fp: &str,
+    cur: Cursor,
+    threads_after: Option<i64>,
+    reactions_after: Option<i64>,
+    client_kinds: bool,
+) -> ApiResult<Batch> {
     let c = hub.db.get().await?;
     if !super::mail::owner_matches(&c, slug, viewer_fp).await? {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
@@ -619,13 +632,18 @@ async fn sync_check(hub: &Hub, slug: &str, viewer_fp: &str, cur: Cursor, threads
             None => removed.push(slug),
         }
     }
-    // v2.7.0: the mail is read first and the thread news after it, so the
-    // news of a message's thread is in this answer or was in an earlier one
+    // v2.7.0 / v2.9.0: the mail is read first and the thread & reaction news
+    // after it, so the news of a message's thread or reactions is in this
+    // answer or was in an earlier one
     let threads = match threads_after {
         Some(after) => Some(crate::threads::news(hub, &c, slug, viewer_fp, after).await?),
         None => None,
     };
-    Ok(Batch { changes, roster, removed, to, more: more_mail || more_roster, reset, key_version, threads })
+    let reactions = match reactions_after {
+        Some(after) => Some(crate::reactions::news(&c, slug, viewer_fp, after).await?),
+        None => None,
+    };
+    Ok(Batch { changes, roster, removed, to, more: more_mail || more_roster, reset, key_version, threads, reactions })
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -681,9 +699,12 @@ async fn sync_answer(hub: &Hub, slug: &str, viewer_fp: &str, device: &str, cur: 
     if start_now {
         out["start"] = json!("now");
     }
-    // v2.7.0: the thread news it asked for
+    // v2.7.0 / v2.9.0: the thread & reaction news it asked for
     if let Some(news) = &b.threads {
         out["threads"] = news.json();
+    }
+    if let Some(news) = &b.reactions {
+        out["reactions"] = news.json();
     }
     if let Some(seen) = typing {
         typing_rows(hub, slug, seen, &mut out, asked);
@@ -721,7 +742,16 @@ fn typing_rows(hub: &Hub, slug: &str, seen: u64, out: &mut Value, threads: bool)
 /// changes. `typing_only` says so; `active` is left out (no message here
 /// needs it). v2.7.0: for a caller that asked for thread news
 /// (`threads_after`: the cursor it sent), `threads` says nothing changed.
-fn typing_answer(hub: &Hub, slug: &str, viewer_fp: &str, cur: Cursor, key_version: i32, seen: u64, threads_after: Option<i64>) -> ApiResult {
+fn typing_answer(
+    hub: &Hub,
+    slug: &str,
+    viewer_fp: &str,
+    cur: Cursor,
+    key_version: i32,
+    seen: u64,
+    threads_after: Option<i64>,
+    reactions_after: Option<i64>,
+) -> ApiResult {
     let sets = hub.presence.now_sets();
     let status = hub.presence.status(slug);
     let asked = threads_after.is_some();
@@ -744,6 +774,9 @@ fn typing_answer(hub: &Hub, slug: &str, viewer_fp: &str, cur: Cursor, key_versio
     }
     if let Some(after) = threads_after {
         out["threads"] = json!({ "cursor": after.to_string(), "changes": [], "more": false });
+    }
+    if let Some(after) = reactions_after {
+        out["reactions"] = json!({ "cursor": after.to_string(), "changes": [], "more": false });
     }
     typing_rows(hub, slug, seen, &mut out, asked);
     ok(out)
@@ -806,10 +839,14 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
     let mut cur = Cursor::parse(body.get("cursor"))?;
     let start_now = parse_start(body.get("start"), cur)?;
     let typing = parse_typing(hub, body.get("typing"))?;
-    // v2.7.0: thread news, for a caller that asks (its thread cursor)
+    // v2.7.0 / v2.9.0: thread & reaction news, for a caller that asks
     let threads_after = match body.get("threads") {
         None | Some(Value::Null) => None,
         Some(v) => Some(crate::threads::parse_cursor(v)?),
+    };
+    let mut reactions_after = match body.get("reactions") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(crate::reactions::parse_cursor(v)?),
     };
     let client_kinds = super::mail::parse_client_kinds(body.get("client_kinds"))?;
     let wait = match body.get("wait") {
@@ -835,8 +872,17 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
         if start_now {
             // a change that commits after this read is numbered above it
             // (heads are drawn under the row lock), so it still comes
-            let head = db::query_one(&c, "SELECT COALESCE((SELECT seq FROM mailbox_heads WHERE slug = $1), 0)", &[&slug]).await?;
+            let head = db::query_one(
+                &c,
+                "SELECT COALESCE((SELECT seq FROM mailbox_heads WHERE slug = $1), 0),
+                        COALESCE((SELECT reaction_seq FROM mailbox_heads WHERE slug = $1), 0)",
+                &[&slug],
+            )
+            .await?;
             cur = Cursor::now(head.get(0));
+            if reactions_after == Some(0) {
+                reactions_after = Some(head.get(1));
+            }
         }
         let senders = take_custody(&c, &slug, cur.mail, cur.base.unwrap_or(0)).await?;
         hub.presence.wake(senders.iter().map(String::as_str));
@@ -857,7 +903,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
             let mut listener = hub.presence.sync_listener(&slot);
             // v2.6.0: soft roster changes so far (read before the check)
             let soft = hub.presence.soft_roster();
-            let batch = sync_check(hub, &slug, &viewer_fp, cur, threads_after, client_kinds).await?;
+            let batch = sync_check(hub, &slug, &viewer_fp, cur, threads_after, reactions_after, client_kinds).await?;
             let in_use = {
                 let c = hub.db.get().await?;
                 // signed out while parked: refused from now on
@@ -893,7 +939,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
             }
             // nothing but a heartbeat: answered from memory unless the slot retired
             if let (false, true, Some(seen)) = (slot.is_retired(), typing_news(), typing) {
-                return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after);
+                return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after, reactions_after);
             }
             loop {
                 let woke = tokio::select! {
@@ -911,7 +957,7 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
                     break;
                 }
                 if let (true, Some(seen)) = (typing_news(), typing) {
-                    return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after);
+                    return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after, reactions_after);
                 }
             }
         }

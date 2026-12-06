@@ -53,6 +53,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (21, "client kinds", include_str!("../migrations/0021_client_kinds.sql")),
     (22, "cancel send", include_str!("../migrations/0022_cancel_send.sql")),
     (23, "thread pictures", include_str!("../migrations/0023_thread_pictures.sql")),
+    (24, "reactions", include_str!("../migrations/0024_reactions.sql")),
 ];
 
 /// Gives messages that have no change-log entry one (schema 3 does it for

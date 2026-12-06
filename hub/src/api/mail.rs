@@ -418,10 +418,15 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                 reg_lock_wake = super::lockdown::apply(&tx, &slug, &fp, ch).await?;
                 lock_applied = true;
             }
-            // v2.7.0: threads belong to their owners. A previous owner's go
-            // with this claim, in the same transaction, and the other side of
-            // each is told; this owner's (made before it left) are still here
-            let removed = if inserted == 1 { crate::threads::owner_changed(&tx, &slug, &fp).await? } else { Default::default() };
+            // v2.7.0 / v2.9.0: threads and reaction logs belong to their owners.
+            // A previous owner's go with this claim, in the same transaction, and
+            // the other side of each thread is told; this owner's are kept.
+            let removed = if inserted == 1 {
+                crate::reactions::owner_changed(&tx, &slug, &fp).await?;
+                crate::threads::owner_changed(&tx, &slug, &fp).await?
+            } else {
+                Default::default()
+            };
             tx.commit().await?;
             removed.done(hub);
             if !reg_lock_wake.is_empty() {
@@ -577,24 +582,24 @@ pub async fn poll(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // query parameters are validated before the handler body, as in FastAPI
     let wait = req.query_float("wait", 25.0)?;
     let query_ck = wants_client_kinds_query(req);
-    // v2.7.0 / v2.8.0: a poll that asks for thread news or canonical client
-    // kinds says so in a JSON body (`{"threads": {...}, "client_kinds": true}`).
-    // A poll never read its body before: no body, or one that is not a JSON
-    // object, is the poll it always was.
-    let (threads, body_ck) = {
+    // v2.7.0 / v2.8.0 / v2.9.0: a poll that asks for thread news, reaction news,
+    // or canonical client kinds says so in a JSON body. A poll never read its
+    // body before: no body, or one that is not a JSON object, is the poll it
+    // always was.
+    let (threads, reactions, body_ck) = {
         let body = std::mem::take(&mut req.body);
         match super::read_limited(body, POLL_BODY_MAX).await {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(mut o)) => {
                     let ck = parse_client_kinds(o.get("client_kinds"))?;
-                    (o.remove("threads"), ck)
+                    (o.remove("threads"), o.remove("reactions"), ck)
                 }
-                _ => (None, false),
+                _ => (None, None, false),
             },
-            Err(_) => (None, false),
+            Err(_) => (None, None, false),
         }
     };
-    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, query_ck || body_ck).await
+    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, query_ck || body_ck).await
 }
 
 /// The largest body a poll reads (its thread cursors; anything larger is
@@ -620,6 +625,32 @@ fn poll_threads(slugs: &[String], threads: Option<Value>) -> ApiResult<Option<Ve
                 // refused.
                 if slugs.contains(slug) {
                     asked.push((slug.clone(), crate::threads::parse_cursor(cursor)?));
+                }
+            }
+            if asked.is_empty() && !o.is_empty() {
+                return bad();
+            }
+            asked.sort();
+            Ok(Some(asked))
+        }
+        Some(_) => bad(),
+    }
+}
+
+/// The reaction cursors a poll sent (`reactions`: `{"<slug>": "<cursor>"}` for
+/// polling addresses of its own), or None for a poll that did not ask.
+fn poll_reactions(slugs: &[String], reactions: Option<Value>) -> ApiResult<Option<Vec<(String, i64)>>> {
+    let bad = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "reactions must be an object of this poll's own addresses and their reaction cursors");
+    match reactions {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(o)) => {
+            let mut asked = Vec::with_capacity(o.len());
+            for (slug, cursor) in &o {
+                if !cursor.is_string() {
+                    return bad();
+                }
+                if slugs.contains(slug) {
+                    asked.push((slug.clone(), crate::reactions::parse_cursor(cursor)?));
                 }
             }
             if asked.is_empty() && !o.is_empty() {
@@ -664,10 +695,17 @@ async fn still_owned(
     Ok(live)
 }
 
-/// `POST /api/poll` without its HTTP shell: the credentials, the wait and
-/// (v2.7.0) the thread cursors, answered as the route answers (the stream
-/// calls this too, v2.5.0).
-pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64, threads: Option<Value>, client_kinds: bool) -> ApiResult {
+/// `POST /api/poll` without its HTTP shell: the credentials, the wait,
+/// (v2.7.0) the thread cursors and (v2.9.0) the reaction cursors, answered as
+/// the route answers (the stream calls this too, v2.5.0).
+pub(crate) async fn poll_core(
+    hub: &Arc<Hub>,
+    pairs: Vec<auth::Pair>,
+    wait: f64,
+    threads: Option<Value>,
+    reactions: Option<Value>,
+    client_kinds: bool,
+) -> ApiResult {
     let callers = authed_callers_of(hub, pairs).await?;
     if callers.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
@@ -679,6 +717,7 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64,
         slugs.push(caller.slug);
     }
     let mut asked = poll_threads(&slugs, threads)?;
+    let mut asked_rx = poll_reactions(&slugs, reactions)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
     let parked = hub.presence.park(&slugs);
@@ -697,22 +736,27 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64,
                 if let Some(a) = asked.as_mut() {
                     a.retain(|(s, _)| live.contains(s));
                 }
+                if let Some(a) = asked_rx.as_mut() {
+                    a.retain(|(s, _)| live.contains(s));
+                }
                 if slugs.is_empty() {
                     return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
                 }
             }
             let slots = hub.presence.slots_for(&slugs);
             let listener = Listener::new(&slots);
-            let (messages, receipts, news) = poll_check(hub, &slugs, &owner_fps, asked.as_deref()).await?;
+            let (messages, receipts, news, rx_news) = poll_check(hub, &slugs, &owner_fps, asked.as_deref(), asked_rx.as_deref()).await?;
             let news = asked.is_some().then_some(news);
+            let rx_news = asked_rx.is_some().then_some(rx_news);
             let thread_news = news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
-            if !messages.is_empty() || !receipts.is_empty() || thread_news || Instant::now() >= deadline {
-                return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, client_kinds).await;
+            let reaction_news = rx_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
+            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || Instant::now() >= deadline {
+                return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, rx_news, client_kinds).await;
             }
             tokio::select! {
                 _ = listener.wait() => {}
-                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, client_kinds).await,
-                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, client_kinds).await,
+                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, client_kinds).await,
+                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, client_kinds).await,
             }
         }
     }
@@ -722,15 +766,16 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64,
 }
 
 /// What is waiting for these addresses: their queued mail, the receipts
-/// their senders are owed, and (v2.7.0) for a poll that asked, each asking
-/// address's thread news after its cursor.
+/// their senders are owed, and for a poll that asked, each asking address's
+/// thread news (v2.7.0) and reaction news (v2.9.0) after its cursors.
 #[tracing::instrument(level = "debug", skip(hub, owner_fps))]
 async fn poll_check(
     hub: &Hub,
     slugs: &[String],
     owner_fps: &std::collections::HashMap<String, String>,
     asked: Option<&[(String, i64)]>,
-) -> ApiResult<(Vec<Value>, Vec<(String, Value)>, Vec<(String, crate::threads::News)>)> {
+    asked_rx: Option<&[(String, i64)]>,
+) -> ApiResult<(Vec<Value>, Vec<(String, Value)>, Vec<(String, crate::threads::News)>, Vec<(String, crate::reactions::News)>)> {
     let c = hub.db.get().await?;
     // v2.7.0: `thread` in the envelope, for a poll that asked.
     // v2.9.0 (`cancel_send`): lock queued rows in message order (`ORDER BY n FOR UPDATE`)
@@ -776,12 +821,18 @@ async fn poll_check(
             Value::Object(m)
         })
         .collect();
-    // the mail is read first and the thread news after it, so the news of a
-    // message's thread is in this answer or was in an earlier one
+    // the mail is read first and the thread & reaction news after it, so the
+    // news of a message's thread or reactions is in this answer or an earlier one
     let mut news = Vec::new();
     for (slug, after) in asked.unwrap_or_default() {
         if let Some(fp) = owner_fps.get(slug) {
             news.push((slug.clone(), crate::threads::news(hub, &c, slug, fp, *after).await?));
+        }
+    }
+    let mut rx_news = Vec::new();
+    for (slug, after) in asked_rx.unwrap_or_default() {
+        if let Some(fp) = owner_fps.get(slug) {
+            rx_news.push((slug.clone(), crate::reactions::news(&c, slug, fp, *after).await?));
         }
     }
     let receipts = owed
@@ -812,7 +863,7 @@ async fn poll_check(
             )
         })
         .collect();
-    Ok((messages, receipts, news))
+    Ok((messages, receipts, news, rx_news))
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -823,6 +874,7 @@ async fn poll_answer(
     messages: Vec<Value>,
     receipts: Vec<(String, Value)>,
     news: Option<Vec<(String, crate::threads::News)>>,
+    rx_news: Option<Vec<(String, crate::reactions::News)>>,
     client_kinds: bool,
 ) -> ApiResult {
     let c = hub.db.get().await?;
@@ -844,6 +896,7 @@ async fn poll_answer(
         .map(|(_, v)| v)
         .collect();
     let news = news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
+    let rx_news = rx_news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
     mark_seen(hub, &c, &active_slugs).await?;
     let mut roster = roster(hub, &c, client_kinds).await?;
     // v2.6.0 (lockdown review 5): one roster serves every polling address,
@@ -913,6 +966,13 @@ async fn poll_answer(
         }
         out["threads"] = Value::Object(threads);
         out["thread_active"] = Value::Object(thread_active);
+    }
+    if let Some(rx_news) = rx_news {
+        let mut reactions = serde_json::Map::new();
+        for (slug, n) in &rx_news {
+            reactions.insert(slug.clone(), n.json());
+        }
+        out["reactions"] = Value::Object(reactions);
     }
     ok(out)
 }

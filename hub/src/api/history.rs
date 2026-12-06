@@ -85,6 +85,11 @@ fn asks_threads(v: Option<&str>) -> bool {
     matches!(v, Some("1") | Some("true"))
 }
 
+/// `reactions=1`: the caller knows reactions, so messages with reactions carry `reactions`.
+fn asks_reactions(v: Option<&str>) -> bool {
+    matches!(v, Some("1") | Some("true"))
+}
+
 /// A message as history shows it: poll's envelope plus its receipt ladder
 /// (`received_at` is in the envelope).
 pub(super) fn with_ladder(r: &tokio_postgres::Row) -> Map<String, Value> {
@@ -282,6 +287,7 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let thread = req.query("thread").map(str::to_string);
     let main = req.query("main").map(str::to_string);
     let asked = asks_threads(req.query("threads"));
+    let asked_reactions = asks_reactions(req.query("reactions"));
     let c = hub.db.get().await?;
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
     let scope = scope(&c, &me, &with, thread.as_deref(), main.as_deref()).await?;
@@ -312,6 +318,12 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     } else {
         None
     };
+    let mut rx_map = if asked_reactions {
+        let ns: Vec<i64> = page.iter().map(|r| r.get("n")).collect();
+        crate::reactions::for_messages(&c, &ns).await?
+    } else {
+        std::collections::HashMap::new()
+    };
     let messages: Vec<Value> = page
         .iter()
         .map(|r| {
@@ -322,6 +334,12 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             if r.get::<_, String>("to_slug") == me {
                 if let Some(t) = crate::translate::envelope_translation(r) {
                     m.insert("translation".into(), t);
+                }
+            }
+            // v2.9.0: reactions when requested and non-empty
+            if let Some(rx) = rx_map.remove(&r.get::<_, i64>("n")) {
+                if !rx.is_empty() {
+                    m.insert("reactions".into(), Value::Array(rx));
                 }
             }
             Value::Object(m)
@@ -374,8 +392,9 @@ async fn delete_copies(
         files.extend(att.iter().map(|r| r.get::<_, String>(0)));
         db::execute(tx, "DELETE FROM messages WHERE id = ANY($1)", &[&purge]).await?;
     }
-    // v2.4.0: the reader's translations go with their copies
+    // v2.4.0 / v2.9.0: the reader's translations and reaction log go with their copies
     crate::translate::forget(tx, me, ns).await?;
+    db::execute(tx, "DELETE FROM reaction_log WHERE slug = $1 AND message_n = ANY($2)", &[&me, &ns]).await?;
     sync::log_deletions(tx, me, &gone).await?;
     Ok((gone, files, owed))
 }
