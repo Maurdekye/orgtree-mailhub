@@ -10,6 +10,7 @@ WORKDIR /src
 ARG CARGO_BUILD_JOBS=2
 COPY Cargo.toml Cargo.lock ./
 COPY hub/ hub/
+COPY client/ client/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p orgtree-mailhub \
