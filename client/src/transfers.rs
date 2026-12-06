@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+#[cfg(not(target_arch = "wasm32"))]
 use futures_util::StreamExt;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
@@ -12,16 +13,20 @@ use sha2::{Digest, Sha256};
 
 use crate::client::HubClient;
 use crate::error::{Error, Refusal, Result};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::rt;
-use crate::transport::{parse_json_response, read_bounded, reject_redirect};
-use crate::types::{
-    CancelUploadResponse, DownloadCheckpoint, DownloadOptions, DownloadOutcome, UploadStatus,
-    UploadedAttachment,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::transport::reject_redirect;
+use crate::transport::{parse_json_response, read_bounded};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::types::{DownloadOptions, DownloadOutcome};
+use crate::types::{CancelUploadResponse, DownloadCheckpoint, UploadStatus, UploadedAttachment};
 
 /// Default resumable upload chunk size (8 MiB, matching hub checkpoint cadence).
 pub const DEFAULT_UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const DOWNLOAD_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 const DOWNLOAD_IDLE_MS: u64 = 24 * 60 * 60 * 1000;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -99,6 +104,7 @@ fn encode_seg(s: &str) -> String {
     utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
     resp.headers()
         .get(name)?
@@ -107,12 +113,14 @@ fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn response_validator(resp: &reqwest::Response) -> Option<String> {
     header_str(resp, "etag")
         .filter(|s| s.starts_with('"') && s.ends_with('"'))
         .or_else(|| header_str(resp, "last-modified"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_content_range(value: Option<String>, expected_offset: u64, expected_total: Option<u64>) -> Result<u64> {
     let bad = || Error::NotAHub("hub returned an inconsistent Content-Range header".into());
     let val = value.ok_or_else(bad)?;

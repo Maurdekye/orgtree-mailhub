@@ -92,11 +92,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     runner
         .run(move |client, batch| {
             let bot_slug = bot_slug.clone();
-            let hub_name = batch.name.clone();
-            let changes = batch.changes.clone();
             async move {
                 let mut read_ids = Vec::new();
-                for change in &changes {
+                for change in &batch.changes {
                     let SyncChange::Message(msg) = change else {
                         continue;
                     };
@@ -105,7 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // Strict deterministic command parser on untrusted peer body.
                     let reply = match msg.body.trim() {
-                        "/ping" => Some(format!("pong (hub={hub_name})")),
+                        "/ping" => Some(format!("pong (hub={})", batch.name)),
                         "/help" => Some("Commands: /ping, /help".to_string()),
                         _ => None,
                     };

@@ -143,6 +143,7 @@ async fn fixture_capabilities_register_kinds_roster_and_directory() {
     assert!(caps.cancel_send);
     assert!(caps.client_kinds);
     assert!(caps.private_read);
+    assert!(caps.reactions);
     assert!(caps.stream);
     assert!(caps.clock_offset_ms().is_some());
 
@@ -610,6 +611,7 @@ async fn fixture_transfers_presence_status_profile_pictures_and_safety() {
     let tid = match created {
         CreateThreadOutcome::Created { thread, .. } => thread.id,
         CreateThreadOutcome::Exists(t) => t.id,
+        other => panic!("unexpected CreateThreadOutcome: {other:?}"),
     };
     let mut ta = BTreeMap::new();
     ta.insert(

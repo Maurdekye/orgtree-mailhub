@@ -137,6 +137,7 @@ Carries `/api/sync` and `/api/poll` long-poll requests over a single WebSocket w
 | | `GET` / `POST /api/profile-picture` | `profile_pictures` | Bounded canonical PNG + opaque `picture_owner` token + LWW `revision`. |
 | **Safety** | `GET` / `POST /api/blocks` | `blocking` | Two-way contact block list (`{address, blocked}`). |
 | | `GET` / `POST /api/lockdown` | `lockdown` | Allow-list lockdown with monotonic `rev` (`409 {rev}` on stale update). |
+| **Reactions** | `POST /api/reactions` | `reactions` | Plain mutable Unicode emoji reactions (`{message_id, emoji, op: "add"|"remove", slug?}`); opt-in cursors on `/api/sync`, `/api/poll`, `/api/stream`, and `GET /api/history?reactions=1`. Phase 1 crate reserves capability/cursor/envelope hooks; typed write helper planned for Phase 2. |
 | **Phase 2** | `/api/devices`, `/api/identity`, `/api/push`, `/api/link/*` | `devices`, `device_keys`, `unifiedpush`, `webpush`, `link` | Device management, Ed25519 keys, push subscriptions, and sealed device-link relay. |
 
 ---

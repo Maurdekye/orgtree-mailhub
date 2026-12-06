@@ -84,7 +84,6 @@ struct StoredMessage {
 #[derive(Clone)]
 struct StoredAttachment {
     id: String,
-    owner: String,
     name: String,
     data: Vec<u8>,
     etag: String,
@@ -93,7 +92,6 @@ struct StoredAttachment {
 #[derive(Clone)]
 struct PartialUpload {
     id: String,
-    owner: String,
     name: String,
     total: u64,
     sha256: Option<String>,
@@ -977,7 +975,6 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
                 id.clone(),
                 StoredAttachment {
                     id: id.clone(),
-                    owner: slugs[0].clone(),
                     name,
                     data,
                     etag,
@@ -1085,7 +1082,6 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
                     id.clone(),
                     StoredAttachment {
                         id: id.clone(),
-                        owner: slugs[0].clone(),
                         name: name.clone(),
                         data: Vec::new(),
                         etag,
@@ -1100,7 +1096,6 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
                 id.clone(),
                 PartialUpload {
                     id: id.clone(),
-                    owner: slugs[0].clone(),
                     name: name.clone(),
                     total,
                     sha256,
@@ -1173,7 +1168,6 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
                     finished.id.clone(),
                     StoredAttachment {
                         id: finished.id,
-                        owner: finished.owner,
                         name: finished.name,
                         data: finished.buf,
                         etag,

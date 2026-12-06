@@ -180,7 +180,7 @@ impl<S: CursorStore> ConnectorRunner<S> {
     /// Cursors are persisted to [`CursorStore`] ONLY AFTER `handler` returns `Ok(())`.
     pub async fn run<H, Fut>(&self, mut handler: H) -> Result<()>
     where
-        H: FnMut(&HubClient, &SyncBatch) -> Fut,
+        H: FnMut(HubClient, SyncBatch) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
         let saved = self.store.load()?;
@@ -237,26 +237,23 @@ impl<S: CursorStore> ConnectorRunner<S> {
                 Err(err) => return Err(err),
             };
 
-            handler(&self.client, &batch).await?;
-
-            if self.config.auto_delivered_receipts {
-                let mut delivered = Vec::new();
-                for ch in &batch.changes {
-                    if let SyncChange::Message(env) = ch {
-                        if my_slug.as_deref() != Some(env.from.as_str())
-                            && env.delivered_at.is_none()
+            let delivered: Vec<String> = if self.config.auto_delivered_receipts {
+                batch
+                    .changes
+                    .iter()
+                    .filter_map(|ch| match ch {
+                        SyncChange::Message(env)
+                            if my_slug.as_deref() != Some(env.from.as_str())
+                                && env.delivered_at.is_none() =>
                         {
-                            delivered.push(env.id.clone());
+                            Some(env.id.clone())
                         }
-                    }
-                }
-                if !delivered.is_empty() {
-                    let _ = self
-                        .client
-                        .send_receipts(ReceiptBatch::new().delivered(delivered))
-                        .await;
-                }
-            }
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             let next_cursors = ConnectorCursors {
                 cursor: Some(batch.cursor.clone()),
@@ -266,6 +263,21 @@ impl<S: CursorStore> ConnectorRunner<S> {
                     .map(|t| t.cursor.clone())
                     .or_else(|| session.threads_cursor().map(str::to_string)),
             };
+
+            handler(self.client.clone(), batch).await?;
+
+            if !delivered.is_empty() {
+                let batch = ReceiptBatch::new().delivered(delivered);
+                if self.client.cancel_token().is_cancelled() {
+                    let _ = self
+                        .client
+                        .send_receipts_flush(batch, Duration::from_secs(2))
+                        .await;
+                } else {
+                    let _ = self.client.send_receipts(batch).await;
+                }
+            }
+
             self.store.save(&next_cursors)?;
         }
     }

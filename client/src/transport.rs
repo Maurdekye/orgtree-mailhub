@@ -129,14 +129,16 @@ impl Transport {
             } else {
                 None
             };
-            match self.primary.execute(req).await {
+            match Box::pin(self.primary.execute(req)).await {
                 Err(err)
                     if err.is_connect()
                         && err.url() == Some(&url)
                         && replay.is_some() =>
                 {
                     let proxy = self.proxy_fallback.as_ref().expect("checked");
-                    proxy.execute(replay.unwrap()).await.map_err(Error::Transport)?
+                    Box::pin(proxy.execute(replay.unwrap()))
+                        .await
+                        .map_err(Error::Transport)?
                 }
                 res => res.map_err(Error::Transport)?,
             }

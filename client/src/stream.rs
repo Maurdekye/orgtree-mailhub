@@ -9,32 +9,45 @@
 use std::future::Future;
 use std::time::Duration;
 
+#[cfg(feature = "stream")]
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(feature = "stream")]
+use serde_json::json;
+use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::address::HubAddress;
 use crate::auth::Auth;
 use crate::capabilities::Capabilities;
-use crate::error::{classify_error, Error, Result};
-use crate::rt::{self, Instant};
+#[cfg(feature = "stream")]
+use crate::error::{classify_error, Error};
+use crate::error::Result;
+#[cfg(feature = "stream")]
+use crate::rt::Instant;
+use crate::rt;
 
 #[cfg(all(feature = "stream", not(target_arch = "wasm32")))]
 use crate::stream_native::WsSocket;
 #[cfg(all(feature = "stream", target_arch = "wasm32"))]
 use crate::stream_web::WsSocket;
 
+#[cfg(feature = "stream")]
 pub(crate) const STREAM_PROTOCOL: &str = "orgtree-hub-stream.1";
 #[cfg(all(feature = "stream", not(target_arch = "wasm32")))]
 pub(crate) const MAX_ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
 const DEFAULT_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ANSWER_SLACK: Duration = Duration::from_secs(15);
+#[cfg(feature = "stream")]
 const SHORT_SESSION: Duration = Duration::from_secs(30);
+#[cfg(feature = "stream")]
 const SHORT_SESSIONS_UNUSABLE: u32 = 3;
+#[cfg(feature = "stream")]
 const PROBE_MINUTES: [u64; 4] = [1, 5, 15, 60];
+#[cfg(feature = "stream")]
 const RECONNECT_SECS: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 30.0];
+#[cfg(feature = "stream")]
 const REPROBE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 /// Active transport mode reported in [`TransportStatus`].
@@ -159,6 +172,7 @@ struct Conn {
 #[cfg(feature = "stream")]
 enum Opening {
     Unauthorized(Error),
+    #[cfg(not(target_arch = "wasm32"))]
     Downgraded,
     Failed(String, Option<Duration>),
 }
@@ -172,35 +186,53 @@ enum Trip {
 
 #[derive(Default)]
 struct Inner {
+    #[cfg(feature = "stream")]
     probed: bool,
+    #[cfg(feature = "stream")]
     listed: bool,
+    #[cfg(feature = "stream")]
     version: Option<String>,
+    #[cfg(feature = "stream")]
     probed_at: Option<Instant>,
     #[cfg(feature = "stream")]
     conn: Option<Conn>,
+    #[cfg(feature = "stream")]
     next_id: u64,
+    #[cfg(feature = "stream")]
     next_attempt: Option<Instant>,
+    #[cfg(feature = "stream")]
     probe_step: usize,
+    #[cfg(feature = "stream")]
     reconnect_step: usize,
+    #[cfg(feature = "stream")]
     short_sessions: u32,
+    #[cfg(feature = "stream")]
     off_for_good: bool,
+    #[cfg(feature = "stream")]
     unauthorized_once: bool,
+    #[cfg(feature = "stream")]
     pause_next: bool,
 }
 
 pub(crate) struct StreamCarrier {
     inner: Mutex<Inner>,
     status: std::sync::Mutex<TransportStatus>,
+    #[cfg(feature = "stream")]
     cfg: StreamConfig,
+    #[cfg(feature = "stream")]
     client_label: Option<String>,
 }
 
 impl StreamCarrier {
     pub(crate) fn new(cfg: StreamConfig, client_label: Option<String>) -> Self {
+        #[cfg(not(feature = "stream"))]
+        let _ = (cfg, client_label);
         Self {
             inner: Mutex::new(Inner::default()),
             status: std::sync::Mutex::new(TransportStatus::default()),
+            #[cfg(feature = "stream")]
             cfg,
+            #[cfg(feature = "stream")]
             client_label,
         }
     }
@@ -219,6 +251,7 @@ impl StreamCarrier {
         let _ = &mut g;
     }
 
+    #[cfg(feature = "stream")]
     fn scaled(&self, d: Duration) -> Duration {
         d / self.cfg.time_divisor.max(1)
     }
@@ -240,6 +273,7 @@ impl StreamCarrier {
         }
     }
 
+    #[cfg(feature = "stream")]
     fn set_next_probe_ms(&self, next_probe_ms: Option<u64>) {
         let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
         st.next_probe_ms = next_probe_ms;
@@ -517,6 +551,7 @@ impl StreamCarrier {
                 return Ok(val);
             }
 
+            #[cfg(not(target_arch = "wasm32"))]
             let mut handshake_403 = false;
             loop {
                 if !g.probed
@@ -524,7 +559,11 @@ impl StreamCarrier {
                         && g.probed_at
                             .is_some_and(|t| t.elapsed() >= self.scaled(REPROBE_INTERVAL)))
                 {
-                    let caps = probe_caps(handshake_403).await?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let force = handshake_403;
+                    #[cfg(target_arch = "wasm32")]
+                    let force = false;
+                    let caps = Box::pin(probe_caps(force)).await?;
                     g.probed = true;
                     g.probed_at = Some(Instant::now());
                     g.listed = caps.stream;
@@ -542,7 +581,7 @@ impl StreamCarrier {
                 }
 
                 if !self.use_stream(&g) {
-                    let (val, observed_ver) = http_fallback().await?;
+                    let (val, observed_ver) = Box::pin(http_fallback()).await?;
                     if observed_ver.is_some() && observed_ver != g.version {
                         g.probed = false;
                     }
@@ -557,18 +596,20 @@ impl StreamCarrier {
 
                 if g.conn.is_none() {
                     #[cfg(not(target_arch = "wasm32"))]
-                    let opened = self.open(address, auth, tls.clone(), &mut g).await;
+                    let opened = Box::pin(self.open(address, auth, tls.clone(), &mut g)).await;
                     #[cfg(target_arch = "wasm32")]
-                    let opened = self.open(address, auth, &mut g).await;
+                    let opened = Box::pin(self.open(address, auth, &mut g)).await;
 
                     match opened {
                         Ok(()) => {}
                         Err(Opening::Unauthorized(e)) => return Err(e),
+                        #[cfg(not(target_arch = "wasm32"))]
                         Err(Opening::Downgraded) if !handshake_403 => {
                             handshake_403 = true;
                             g.probed = false;
                             continue;
                         }
+                        #[cfg(not(target_arch = "wasm32"))]
                         Err(Opening::Downgraded) => {
                             self.fall_back(&mut g, "handshake_403", PROBE_MINUTES[0]);
                         }
@@ -579,7 +620,7 @@ impl StreamCarrier {
                     continue;
                 }
 
-                match self.trip(&mut g, op, body, wait_secs).await {
+                match Box::pin(self.trip(&mut g, op, body, wait_secs)).await {
                     Trip::Answer(status, answer) => {
                         if (200..300).contains(&status) {
                             return Ok(answer);

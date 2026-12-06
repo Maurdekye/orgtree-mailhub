@@ -1046,6 +1046,27 @@ impl HubClient {
         .await
     }
 
+    /// Best-effort bounded flush of receipts (used by `ConnectorRunner` after a handler completes,
+    /// even if the handler itself triggered `cancel_token` for clean shutdown).
+    pub(crate) async fn send_receipts_flush(
+        &self,
+        batch: ReceiptBatch,
+        timeout: Duration,
+    ) -> Result<ReceiptsResponse> {
+        if batch.receipts.is_empty() {
+            return Ok(ReceiptsResponse { recorded: 0 });
+        }
+        let header = self.auth_header()?;
+        let http = self
+            .transport
+            .client()
+            .post(self.address.join("/api/receipts"))
+            .header("X-Org-Auth", header)
+            .timeout(timeout)
+            .json(&json!({ "receipts": batch.receipts }));
+        self.transport.execute_json(http).await
+    }
+
     // ------------------------------------------------------------------ presence, status, typing
 
     /// Declare presence (`POST /api/presence`, symmetric across all kinds in 2.8.0+).
@@ -1422,40 +1443,38 @@ impl HubClient {
             let auth_header = auth.header_value()?;
             let http_timeout = Duration::from_secs(wait_secs.saturating_add(30));
 
-            let raw = self
-                .carrier
-                .carry(
-                    &self.address,
-                    &auth,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    self.transport.tls_config(),
-                    StreamOp::Sync,
-                    body,
-                    wait_secs,
-                    |force_refresh| async move {
-                        if force_refresh {
-                            self.refresh_capabilities().await
-                        } else {
-                            self.capabilities().await
-                        }
-                    },
-                    || {
-                        let auth_header = auth_header.clone();
-                        async move {
-                            let req = self
-                                .transport
-                                .client()
-                                .post(self.address.join("/api/sync"))
-                                .header("X-Org-Auth", auth_header)
-                                .timeout(http_timeout)
-                                .json(body);
-                            let val: Value = self.transport.execute_json(req).await?;
-                            let ver = val.get("version").and_then(Value::as_str).map(str::to_string);
-                            Ok((val, ver))
-                        }
-                    },
-                )
-                .await?;
+            let raw = Box::pin(self.carrier.carry(
+                &self.address,
+                &auth,
+                #[cfg(not(target_arch = "wasm32"))]
+                self.transport.tls_config(),
+                StreamOp::Sync,
+                body,
+                wait_secs,
+                |force_refresh| async move {
+                    if force_refresh {
+                        self.refresh_capabilities().await
+                    } else {
+                        self.capabilities().await
+                    }
+                },
+                || {
+                    let auth_header = auth_header.clone();
+                    async move {
+                        let req = self
+                            .transport
+                            .client()
+                            .post(self.address.join("/api/sync"))
+                            .header("X-Org-Auth", auth_header)
+                            .timeout(http_timeout)
+                            .json(body);
+                        let val: Value = self.transport.execute_json(req).await?;
+                        let ver = val.get("version").and_then(Value::as_str).map(str::to_string);
+                        Ok((val, ver))
+                    }
+                },
+            ))
+            .await?;
             let batch: SyncBatch = serde_json::from_value(raw)
                 .map_err(|e| Error::NotAHub(format!("invalid /api/sync response: {e}")))?;
             self.observe_version(batch.version.as_deref()).await;
@@ -1477,48 +1496,46 @@ impl HubClient {
             let auth_header = auth.header_value()?;
             let http_timeout = Duration::from_secs(wait_secs.saturating_add(30));
 
-            let raw = self
-                .carrier
-                .carry(
-                    &self.address,
-                    &auth,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    self.transport.tls_config(),
-                    StreamOp::Poll,
-                    stream_body,
-                    wait_secs,
-                    |force_refresh| async move {
-                        if force_refresh {
-                            self.refresh_capabilities().await
-                        } else {
-                            self.capabilities().await
+            let raw = Box::pin(self.carrier.carry(
+                &self.address,
+                &auth,
+                #[cfg(not(target_arch = "wasm32"))]
+                self.transport.tls_config(),
+                StreamOp::Poll,
+                stream_body,
+                wait_secs,
+                |force_refresh| async move {
+                    if force_refresh {
+                        self.refresh_capabilities().await
+                    } else {
+                        self.capabilities().await
+                    }
+                },
+                || {
+                    let auth_header = auth_header.clone();
+                    async move {
+                        let mut ser = form_urlencoded::Serializer::new(String::new());
+                        ser.append_pair("wait", &wait_secs.to_string());
+                        if wants_client_kinds {
+                            ser.append_pair("client_kinds", "1");
                         }
-                    },
-                    || {
-                        let auth_header = auth_header.clone();
-                        async move {
-                            let mut ser = form_urlencoded::Serializer::new(String::new());
-                            ser.append_pair("wait", &wait_secs.to_string());
-                            if wants_client_kinds {
-                                ser.append_pair("client_kinds", "1");
-                            }
-                            let url = self.address.join(&format!("/api/poll?{}", ser.finish()));
-                            let mut req = self
-                                .transport
-                                .client()
-                                .post(url)
-                                .header("X-Org-Auth", auth_header)
-                                .timeout(http_timeout);
-                            if let Some(b) = http_body {
-                                req = req.json(b);
-                            }
-                            let val: Value = self.transport.execute_json(req).await?;
-                            let ver = val.get("version").and_then(Value::as_str).map(str::to_string);
-                            Ok((val, ver))
+                        let url = self.address.join(&format!("/api/poll?{}", ser.finish()));
+                        let mut req = self
+                            .transport
+                            .client()
+                            .post(url)
+                            .header("X-Org-Auth", auth_header)
+                            .timeout(http_timeout);
+                        if let Some(b) = http_body {
+                            req = req.json(b);
                         }
-                    },
-                )
-                .await?;
+                        let val: Value = self.transport.execute_json(req).await?;
+                        let ver = val.get("version").and_then(Value::as_str).map(str::to_string);
+                        Ok((val, ver))
+                    }
+                },
+            ))
+            .await?;
             let batch: PollBatch = serde_json::from_value(raw)
                 .map_err(|e| Error::NotAHub(format!("invalid /api/poll response: {e}")))?;
             self.observe_version(batch.version.as_deref()).await;

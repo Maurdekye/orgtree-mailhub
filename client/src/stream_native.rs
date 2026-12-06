@@ -65,8 +65,12 @@ impl WsSocket {
             .max_message_size(Some(MAX_ANSWER_BYTES))
             .max_frame_size(Some(MAX_ANSWER_BYTES));
         let connector = Connector::Rustls(tls);
-        let connect_fut =
-            tokio_tungstenite::connect_async_tls_with_config(req, Some(config), false, Some(connector));
+        let connect_fut = Box::pin(tokio_tungstenite::connect_async_tls_with_config(
+            req,
+            Some(config),
+            false,
+            Some(connector),
+        ));
 
         let mut ws = match rt::timeout(open_timeout, connect_fut).await {
             Err(()) => return Err(OpenError::Failed("handshake_timeout".into())),
