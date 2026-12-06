@@ -1,0 +1,131 @@
+//! `/healthz` response model, typed capability flags, and clock-offset estimation.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Assumed attachment cap for legacy hubs that omit `max_attachment_bytes` (25 MiB).
+pub const LEGACY_MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Relay-only public door descriptor returned on the main port's `/healthz`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DoorInfo {
+    pub port: u16,
+    pub bind: String,
+    #[serde(default)]
+    pub advertise: Option<String>,
+}
+
+/// Raw `/healthz` JSON payload from a Mail hub.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Health {
+    pub ok: bool,
+    pub name: String,
+    #[serde(default)]
+    pub orgs: Option<u64>,
+    #[serde(default)]
+    pub queued: Option<u64>,
+    #[serde(default)]
+    pub retention_days: Option<i64>,
+    #[serde(default)]
+    pub max_attachment_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_message_bytes: Option<u64>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub max_threads_per_pair: Option<u64>,
+    #[serde(default)]
+    pub now: Option<i64>,
+    #[serde(default)]
+    pub door: Option<DoorInfo>,
+    #[serde(default)]
+    pub translation: Option<Value>,
+}
+
+/// Parsed hub feature flags, version, limits, and estimated clock offset from `/healthz`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Capabilities {
+    pub health: Health,
+    pub features: BTreeSet<String>,
+    /// Estimated `hub_now_ms - local_midpoint_ms`, if `/healthz` returned `now`.
+    pub clock_offset_ms: Option<i64>,
+    pub person: bool,
+    pub profile: bool,
+    pub profile_pictures: bool,
+    pub reply_to: bool,
+    pub sync: bool,
+    pub devices: bool,
+    pub history: bool,
+    pub delete: bool,
+    pub long_messages: bool,
+    pub message_limit: bool,
+    pub directory: bool,
+    pub uploads: bool,
+    pub link: bool,
+    pub device_keys: bool,
+    pub active: bool,
+    pub lazy_history: bool,
+    pub door: bool,
+    pub unifiedpush: bool,
+    pub meta: bool,
+    pub typing: bool,
+    pub busy: bool,
+    pub dnd: bool,
+    pub status: bool,
+    pub invisible: bool,
+    pub translate: bool,
+    pub webpush: bool,
+    pub last_active: bool,
+    pub blocking: bool,
+    pub lockdown: bool,
+    pub profile_at: bool,
+    pub attachment_copy: bool,
+    pub threads: bool,
+    pub private_read: bool,
+    pub client_kinds: bool,
+    pub cancel_send: bool,
+    pub thread_pictures: bool,
+    pub stream: bool,
+    /// Reserved forward-compatibility flag for Mail hub 2.9.0+ reactions.
+    pub reactions: bool,
+}
+
+impl Capabilities {
+    /// Build typed [`Capabilities`] from a `/healthz` payload and local probe timestamps (`asked_ms`, `answered_ms`).
+    pub fn from_health(_health: Health, _asked_ms: i64, _answered_ms: i64) -> Self {
+        todo!("implement Capabilities::from_health")
+    }
+
+    /// Forward-compatible check for any feature flag string advertised in `/healthz`.
+    pub fn has(&self, _feature: &str) -> bool {
+        todo!("implement Capabilities::has")
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.health.version.as_deref()
+    }
+
+    pub fn max_attachment_bytes(&self) -> u64 {
+        self.health
+            .max_attachment_bytes
+            .unwrap_or(LEGACY_MAX_ATTACHMENT_BYTES)
+    }
+
+    pub fn max_message_bytes(&self) -> u64 {
+        self.health
+            .max_message_bytes
+            .or(self.health.max_attachment_bytes)
+            .unwrap_or(LEGACY_MAX_ATTACHMENT_BYTES)
+    }
+
+    pub fn clock_offset_ms(&self) -> Option<i64> {
+        self.clock_offset_ms
+    }
+}
