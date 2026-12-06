@@ -180,6 +180,8 @@ mod tests {
         assert_eq!(parse_kind("ORG").unwrap(), Some("agent/org".into()));
         assert_eq!(parse_kind("agent/org").unwrap(), Some("agent/org".into()));
         assert_eq!(parse_kind("Agent/ORG").unwrap(), Some("agent/org".into()));
+        assert_eq!(parse_kind("system").unwrap(), Some("system".into()));
+        assert_eq!(parse_kind("SYSTEM").unwrap(), Some("system".into()));
     }
 
     #[test]
@@ -192,6 +194,8 @@ mod tests {
         assert_eq!(parse_kind("chat/ORG/Support").unwrap(), Some("agent/org/Support".into()));
         assert_eq!(parse_kind("org/Support Team").unwrap(), Some("agent/org/Support Team".into()));
         assert_eq!(parse_kind("Agent/Org/Support Team").unwrap(), Some("agent/org/Support Team".into()));
+        assert_eq!(parse_kind("System/Weather").unwrap(), Some("system/Weather".into()));
+        assert_eq!(parse_kind("SYSTEM/ci/deploy").unwrap(), Some("system/ci/deploy".into()));
         assert_eq!(parse_kind("  Weather-Bot  ").unwrap(), Some("Weather-Bot".into()));
         assert_eq!(parse_kind("MCP Bridge").unwrap(), Some("MCP Bridge".into()));
         assert_eq!(parse_kind("ci/runner").unwrap(), Some("ci/runner".into()));
@@ -209,6 +213,8 @@ mod tests {
             "chat/org/",
             "chat/ORG/  ",
             "org/",
+            "system/",
+            "SYSTEM/   ",
             "foo\nbar",
             "foo\tbar",
             "foo\rbar",
@@ -238,6 +244,10 @@ mod tests {
         assert_eq!(base_kind("chat"), Some("agent"));
         assert_eq!(base_kind("org"), Some("agent"));
         assert_eq!(base_kind(""), Some("agent"));
+        assert_eq!(base_kind("system"), Some("system"));
+        assert_eq!(base_kind("SYSTEM"), Some("system"));
+        assert_eq!(base_kind("system/Weather"), Some("system"));
+        assert_eq!(base_kind("SYSTEM/ci/deploy"), Some("system"));
         assert_eq!(base_kind("weather-bot"), None);
         assert_eq!(base_kind("ci/runner"), None);
     }
@@ -251,6 +261,8 @@ mod tests {
         assert_eq!(legacy_kind("agent/claude-code"), "chat");
         assert_eq!(legacy_kind("person"), "person");
         assert_eq!(legacy_kind("person/vip"), "person");
+        assert_eq!(legacy_kind("system"), "system");
+        assert_eq!(legacy_kind("system/Weather"), "system/Weather");
         assert_eq!(legacy_kind("Bridge/CI"), "Bridge/CI");
     }
 }
