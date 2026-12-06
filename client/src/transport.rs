@@ -1,9 +1,12 @@
-//! HTTP transport layer: strict redirect refusal, optional direct-first proxy fallback,
-//! shared rustls configuration (native) / browser fetch (wasm32), and bounded body reads.
+//! HTTP transport layer: strict pre-dispatch redirect refusal on both native (`Policy::none()`)
+//! and `wasm32` (`RequestInit::set_redirect(RequestRedirect::Manual)`), optional direct-first
+//! proxy fallback, shared rustls configuration (native) / direct Fetch API (wasm32), and
+//! bounded body reads.
 
 use std::time::Duration;
 
 use bytes::Bytes;
+#[cfg(not(target_arch = "wasm32"))]
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -44,6 +47,9 @@ impl ProxyPolicy {
 
 #[derive(Clone)]
 pub(crate) struct Transport {
+    /// On native: executes requests with `redirect::Policy::none()`.
+    /// On `wasm32`: used ONLY as a `RequestBuilder` factory; actual dispatch goes through
+    /// `web_sys` Fetch with `RequestRedirect::Manual` set before dispatch.
     primary: reqwest::Client,
     #[cfg(not(target_arch = "wasm32"))]
     proxy_fallback: Option<reqwest::Client>,
@@ -113,53 +119,81 @@ impl Transport {
         self.tls.clone()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn max_json_bytes(&self) -> u64 {
         self.max_json_bytes
     }
 
-    /// Execute a request built on `self.client()`, enforcing no-redirect and optional
+    /// Execute a native request built on `self.client()`, enforcing no-redirect and optional
     /// direct-first proxy fallback ONLY on initial connect error.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn execute(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let req = builder.build().map_err(Error::Transport)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let resp = {
-            let url = req.url().clone();
-            let replay = if self.proxy_fallback.is_some() {
-                req.try_clone()
-            } else {
-                None
-            };
-            match Box::pin(self.primary.execute(req)).await {
-                Err(err)
-                    if err.is_connect()
-                        && err.url() == Some(&url)
-                        && replay.is_some() =>
-                {
-                    let proxy = self.proxy_fallback.as_ref().expect("checked");
-                    Box::pin(proxy.execute(replay.unwrap()))
-                        .await
-                        .map_err(Error::Transport)?
-                }
-                res => res.map_err(Error::Transport)?,
-            }
+        let url = req.url().clone();
+        let replay = if self.proxy_fallback.is_some() {
+            req.try_clone()
+        } else {
+            None
         };
-        #[cfg(target_arch = "wasm32")]
-        let resp = self.primary.execute(req).await.map_err(Error::Transport)?;
-
+        let resp = match Box::pin(self.primary.execute(req)).await {
+            Err(err)
+                if err.is_connect()
+                    && err.url() == Some(&url)
+                    && replay.is_some() =>
+            {
+                let proxy = self.proxy_fallback.as_ref().expect("checked");
+                Box::pin(proxy.execute(replay.unwrap()))
+                    .await
+                    .map_err(Error::Transport)?
+            }
+            res => res.map_err(Error::Transport)?,
+        };
         reject_redirect(resp)
     }
 
-    /// Execute a request and decode a bounded JSON response (or typed hub refusal).
+    /// Execute a request and return bounded raw bytes on 2xx (or a typed hub [`Error`] on non-2xx / redirect).
+    pub(crate) async fn execute_bytes(
+        &self,
+        builder: reqwest::RequestBuilder,
+        max_bytes: u64,
+    ) -> Result<Bytes> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let resp = self.execute(builder).await?;
+            if !resp.status().is_success() {
+                let _: Value = parse_json_response(resp, self.max_json_bytes).await?;
+                unreachable!("non-2xx always returns Err");
+            }
+            read_bounded(resp, max_bytes).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let req = builder.build().map_err(Error::Transport)?;
+            wasm_impl::execute_wasm_bytes(&req, max_bytes, self.max_json_bytes).await
+        }
+    }
+
+    /// Execute a request and decode a bounded JSON response (or typed hub refusal / redirect error).
     pub(crate) async fn execute_json<T: DeserializeOwned>(
         &self,
         builder: reqwest::RequestBuilder,
     ) -> Result<T> {
-        let resp = self.execute(builder).await?;
-        parse_json_response(resp, self.max_json_bytes).await
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let resp = self.execute(builder).await?;
+            parse_json_response(resp, self.max_json_bytes).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let bytes = self.execute_bytes(builder, self.max_json_bytes).await?;
+            serde_json::from_slice::<T>(&bytes)
+                .map_err(|e| Error::NotAHub(format!("invalid JSON response from hub: {e}")))
+        }
     }
 }
 
-/// Reject any 3xx redirect centrally so credentials and responses are never silently redirected.
+/// Reject any 3xx redirect centrally on native so credentials and responses are never silently redirected.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reject_redirect(resp: reqwest::Response) -> Result<reqwest::Response> {
     if resp.status().is_redirection() {
         return Err(Error::RedirectRefused {
@@ -169,7 +203,8 @@ pub(crate) fn reject_redirect(resp: reqwest::Response) -> Result<reqwest::Respon
     Ok(resp)
 }
 
-/// Read an HTTP response body into memory with a strict byte ceiling.
+/// Read an HTTP response body into memory with a strict byte ceiling (native).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn read_bounded(resp: reqwest::Response, max_bytes: u64) -> Result<Bytes> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes {
@@ -189,7 +224,21 @@ pub(crate) async fn read_bounded(resp: reqwest::Response, max_bytes: u64) -> Res
     Ok(Bytes::from(out))
 }
 
+/// Decode a non-2xx hub error body (JSON or fallback text) into a typed [`Error`].
+pub(crate) fn decode_error_body(status: u16, retry_after: Option<&str>, bytes: &[u8]) -> Error {
+    let body = serde_json::from_slice::<Value>(bytes).unwrap_or_else(|_| {
+        let text = String::from_utf8_lossy(bytes).trim().to_string();
+        if text.is_empty() {
+            Value::Null
+        } else {
+            Value::String(text)
+        }
+    });
+    classify_error(status, retry_after, body)
+}
+
 /// Check response status, read bounded bytes, and decode either `T` or a structured hub [`Error`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn parse_json_response<T: DeserializeOwned>(
     resp: reqwest::Response,
     max_bytes: u64,
@@ -203,21 +252,17 @@ pub(crate) async fn parse_json_response<T: DeserializeOwned>(
         .map(str::to_owned);
     let bytes = read_bounded(resp, max_bytes).await?;
     if !(200..300).contains(&status) {
-        let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
-            let text = String::from_utf8_lossy(&bytes).trim().to_string();
-            if text.is_empty() {
-                Value::Null
-            } else {
-                Value::String(text)
-            }
-        });
-        return Err(classify_error(status, retry_after.as_deref(), body));
+        return Err(decode_error_body(status, retry_after.as_deref(), &bytes));
     }
     serde_json::from_slice::<T>(&bytes)
         .map_err(|e| Error::NotAHub(format!("invalid JSON response from hub: {e}")))
 }
 
 /// Fetch API redirect mode configured on `web_sys::RequestInit` before dispatch on `wasm32`.
+///
+/// Production code only constructs [`FetchRedirectMode::Manual`]; `Follow` and `Error` remain
+/// modeled so `to_web_sys` and tests stay exhaustive over the Fetch spec values.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FetchRedirectMode {
     Follow,
@@ -226,6 +271,7 @@ pub(crate) enum FetchRedirectMode {
 }
 
 impl FetchRedirectMode {
+    #[allow(dead_code)]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             FetchRedirectMode::Follow => "follow",
@@ -233,9 +279,23 @@ impl FetchRedirectMode {
             FetchRedirectMode::Manual => "manual",
         }
     }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn to_web_sys(self) -> web_sys::RequestRedirect {
+        match self {
+            FetchRedirectMode::Follow => web_sys::RequestRedirect::Follow,
+            FetchRedirectMode::Error => web_sys::RequestRedirect::Error,
+            FetchRedirectMode::Manual => web_sys::RequestRedirect::Manual,
+        }
+    }
 }
 
 /// Target-independent snapshot of the Fetch request prepared for `wasm32` dispatch.
+///
+/// Built from `reqwest::Request` before handing off to `web_sys::RequestInit`, ensuring
+/// `redirect` is unconditionally [`FetchRedirectMode::Manual`] (`"manual"`) before any
+/// network dispatch occurs.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WasmFetchRequestSpec {
     pub(crate) method: String,
@@ -247,7 +307,9 @@ pub(crate) struct WasmFetchRequestSpec {
 }
 
 impl WasmFetchRequestSpec {
-    /// Extract the Fetch request plan from a built `reqwest::Request`.
+    /// Extract the Fetch request plan from a built `reqwest::Request`, enforcing pre-dispatch
+    /// `redirect: "manual"` so browsers never follow 3xx responses or forward `X-Org-Auth`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn from_request(req: &reqwest::Request) -> Result<Self> {
         let mut headers = Vec::with_capacity(req.headers().len());
         for (name, value) in req.headers() {
@@ -267,14 +329,13 @@ impl WasmFetchRequestSpec {
             headers,
             body,
             timeout: req.timeout().copied(),
-            // Pre-fix baseline: reqwest 0.12.28 wasm adapter omits RequestInit.redirect,
-            // defaulting to Fetch's Follow mode.
-            redirect: FetchRedirectMode::Follow,
+            redirect: FetchRedirectMode::Manual,
         })
     }
 }
 
 /// Fetch API `Response.type` classification used on `wasm32`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FetchResponseKind {
     Basic,
@@ -286,6 +347,7 @@ pub(crate) enum FetchResponseKind {
 }
 
 /// Metadata inspected immediately after `fetch()` resolves on `wasm32`.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WasmResponseMeta {
     pub(crate) kind: FetchResponseKind,
@@ -293,14 +355,251 @@ pub(crate) struct WasmResponseMeta {
     pub(crate) redirected: bool,
 }
 
-/// Pre-fix baseline classifier: only checks explicit 3xx status (mirrors old `reject_redirect`).
+/// Enforce redirect refusal on `wasm32` responses returned under `redirect: "manual"`.
+///
+/// Per WHATWG Fetch, a redirect response with `redirect: "manual"` yields an `opaqueredirect`
+/// filtered response (`status == 0`) with zero follow-up requests dispatched. We also reject
+/// explicit 3xx status codes and any response with `redirected == true` as defense-in-depth.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn reject_wasm_redirect(meta: WasmResponseMeta) -> Result<()> {
+    if meta.kind == FetchResponseKind::OpaqueRedirect {
+        return Err(Error::RedirectRefused { status: 0 });
+    }
     if (300..=399).contains(&meta.status) {
         return Err(Error::RedirectRefused {
             status: meta.status,
         });
     }
+    if meta.redirected {
+        return Err(Error::RedirectRefused {
+            status: meta.status,
+        });
+    }
     Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_impl {
+    use bytes::Bytes;
+    use wasm_bindgen::prelude::wasm_bindgen;
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+
+    use super::{
+        decode_error_body, reject_wasm_redirect, FetchResponseKind, WasmFetchRequestSpec,
+        WasmResponseMeta,
+    };
+    use crate::error::{Error, Result};
+    use crate::rt;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = fetch)]
+        fn global_fetch_with_request(input: &web_sys::Request) -> js_sys::Promise;
+    }
+
+    fn dispatch_fetch(req: &web_sys::Request) -> js_sys::Promise {
+        let global = js_sys::global();
+        if let Ok(true) =
+            js_sys::Reflect::has(&global, &JsValue::from_str("ServiceWorkerGlobalScope"))
+        {
+            global
+                .unchecked_into::<web_sys::ServiceWorkerGlobalScope>()
+                .fetch_with_request(req)
+        } else {
+            global_fetch_with_request(req)
+        }
+    }
+
+    fn js_err(val: JsValue) -> Error {
+        let msg = val
+            .as_string()
+            .or_else(|| js_sys::JSON::stringify(&val).ok().and_then(|s| s.as_string()))
+            .unwrap_or_else(|| format!("{val:?}"));
+        Error::Fetch(msg)
+    }
+
+    struct AbortGuard {
+        controller: web_sys::AbortController,
+        completed: bool,
+    }
+
+    impl AbortGuard {
+        fn new() -> Result<Self> {
+            let controller = web_sys::AbortController::new().map_err(js_err)?;
+            Ok(Self {
+                controller,
+                completed: false,
+            })
+        }
+
+        fn signal(&self) -> web_sys::AbortSignal {
+            self.controller.signal()
+        }
+
+        fn defuse(&mut self) {
+            self.completed = true;
+        }
+    }
+
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.controller.abort();
+            }
+        }
+    }
+
+    fn map_response_kind(rt: web_sys::ResponseType) -> FetchResponseKind {
+        match rt {
+            web_sys::ResponseType::Basic => FetchResponseKind::Basic,
+            web_sys::ResponseType::Cors => FetchResponseKind::Cors,
+            web_sys::ResponseType::Default => FetchResponseKind::Default,
+            web_sys::ResponseType::Error => FetchResponseKind::Error,
+            web_sys::ResponseType::Opaque => FetchResponseKind::Opaque,
+            web_sys::ResponseType::Opaqueredirect => FetchResponseKind::OpaqueRedirect,
+            _ => FetchResponseKind::Default,
+        }
+    }
+
+    pub(crate) async fn execute_wasm_bytes(
+        req: &reqwest::Request,
+        max_bytes: u64,
+        max_error_bytes: u64,
+    ) -> Result<Bytes> {
+        let spec = WasmFetchRequestSpec::from_request(req)?;
+        let mut abort = AbortGuard::new()?;
+
+        let js_headers = web_sys::Headers::new().map_err(js_err)?;
+        for (name, value) in &spec.headers {
+            js_headers.append(name, value).map_err(js_err)?;
+        }
+
+        let init = web_sys::RequestInit::new();
+        init.set_method(&spec.method);
+        init.set_headers(&js_headers.into());
+        // Pre-dispatch redirect refusal: browsers stop at the first 3xx and return
+        // type="opaqueredirect" without sending any follow-up request or leaking X-Org-Auth.
+        init.set_redirect(spec.redirect.to_web_sys());
+        let signal = abort.signal();
+        init.set_signal(Some(&signal));
+
+        if let Some(ref body_bytes) = spec.body {
+            let arr = js_sys::Uint8Array::from(body_bytes.as_slice());
+            init.set_body(arr.as_ref());
+        }
+
+        let js_req =
+            web_sys::Request::new_with_str_and_init(&spec.url, &init).map_err(js_err)?;
+
+        let fetch_fut = async {
+            let promise = dispatch_fetch(&js_req);
+            let val = JsFuture::from(promise).await.map_err(js_err)?;
+            val.dyn_into::<web_sys::Response>().map_err(js_err)
+        };
+
+        let js_resp = match spec.timeout {
+            Some(dur) => match rt::timeout(dur, fetch_fut).await {
+                Ok(res) => res?,
+                Err(()) => return Err(Error::Fetch(format!("request timed out after {dur:?}"))),
+            },
+            None => fetch_fut.await?,
+        };
+
+        let kind = map_response_kind(js_resp.type_());
+        let status = js_resp.status();
+        let redirected = js_resp.redirected();
+        reject_wasm_redirect(WasmResponseMeta {
+            kind,
+            status,
+            redirected,
+        })?;
+
+        match kind {
+            FetchResponseKind::Error => {
+                return Err(Error::Fetch("browser fetch returned a network error response".into()));
+            }
+            FetchResponseKind::Opaque => {
+                return Err(Error::Fetch(
+                    "browser fetch returned an opaque response (check hub CORS / HUB_WEB_ORIGIN)"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
+
+        let is_success = (200..300).contains(&status);
+        let limit = if is_success { max_bytes } else { max_error_bytes };
+        let resp_headers = js_resp.headers();
+
+        if let Ok(Some(cl)) = resp_headers.get("content-length") {
+            if let Ok(len) = cl.trim().parse::<u64>() {
+                if len > limit {
+                    return Err(Error::SizeLimitExceeded { limit });
+                }
+            }
+        }
+
+        let retry_after = resp_headers.get("retry-after").ok().flatten();
+
+        let body_fut = read_wasm_body_bounded(&js_resp, limit);
+        let bytes = match spec.timeout {
+            Some(dur) => match rt::timeout(dur, body_fut).await {
+                Ok(res) => res?,
+                Err(()) => return Err(Error::Fetch(format!("response body timed out after {dur:?}"))),
+            },
+            None => body_fut.await?,
+        };
+
+        abort.defuse();
+
+        if !is_success {
+            return Err(decode_error_body(status, retry_after.as_deref(), &bytes));
+        }
+        Ok(bytes)
+    }
+
+    async fn read_wasm_body_bounded(resp: &web_sys::Response, max_bytes: u64) -> Result<Bytes> {
+        if let Some(stream) = resp.body() {
+            let reader = stream
+                .get_reader()
+                .unchecked_into::<web_sys::ReadableStreamDefaultReader>();
+            let mut out = Vec::new();
+            loop {
+                let result = JsFuture::from(reader.read()).await.map_err(js_err)?;
+                let done = js_sys::Reflect::get(&result, &JsValue::from_str("done"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+                let value =
+                    js_sys::Reflect::get(&result, &JsValue::from_str("value")).map_err(js_err)?;
+                if !value.is_undefined() && !value.is_null() {
+                    let chunk = match value.dyn_into::<js_sys::Uint8Array>() {
+                        Ok(arr) => arr.to_vec(),
+                        Err(other) => js_sys::Uint8Array::new(&other).to_vec(),
+                    };
+                    let next_len = (out.len() as u64).saturating_add(chunk.len() as u64);
+                    if next_len > max_bytes {
+                        let _ = reader.cancel();
+                        return Err(Error::SizeLimitExceeded { limit: max_bytes });
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+            }
+            return Ok(Bytes::from(out));
+        }
+
+        let ab_promise = resp.array_buffer().map_err(js_err)?;
+        let ab = JsFuture::from(ab_promise).await.map_err(js_err)?;
+        let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+        if bytes.len() as u64 > max_bytes {
+            return Err(Error::SizeLimitExceeded { limit: max_bytes });
+        }
+        Ok(Bytes::from(bytes))
+    }
 }
 
 #[cfg(test)]

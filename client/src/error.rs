@@ -24,6 +24,8 @@ pub enum CancelRejectReason {
 pub enum Error {
     #[error("network/transport error: {0}")]
     Transport(#[source] reqwest::Error),
+    #[error("browser fetch transport error: {0}")]
+    Fetch(String),
     #[error("hub returned HTTP redirect ({status}); redirects are refused")]
     RedirectRefused { status: u16 },
     #[error("not a mail hub: {0}")]
@@ -55,7 +57,10 @@ impl Error {
     /// True for transient errors where retrying after a backoff is generally safe.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Error::Transport(_) | Error::RateLimited { .. } | Error::Stream(_) => true,
+            Error::Transport(_)
+            | Error::Fetch(_)
+            | Error::RateLimited { .. }
+            | Error::Stream(_) => true,
             Error::Refused(Refusal::ServerError { .. }) => true,
             _ => false,
         }

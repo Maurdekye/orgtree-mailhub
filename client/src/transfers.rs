@@ -16,8 +16,7 @@ use crate::error::{Error, Refusal, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::rt;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::transport::reject_redirect;
-use crate::transport::{parse_json_response, read_bounded};
+use crate::transport::{parse_json_response, reject_redirect};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::types::{DownloadOptions, DownloadOutcome};
 use crate::types::{CancelUploadResponse, DownloadCheckpoint, UploadStatus, UploadedAttachment};
@@ -171,12 +170,7 @@ impl HubClient {
                     .get(self.address().join(&path))
                     .header("X-Org-Auth", header)
                     .timeout(self.request_timeout);
-                let resp = self.transport.execute(req).await?;
-                if !resp.status().is_success() {
-                    let _: Value = parse_json_response(resp, self.transport.max_json_bytes()).await?;
-                    unreachable!("non-2xx always returns Err");
-                }
-                let bytes = read_bounded(resp, max_bytes).await?;
+                let bytes = self.transport.execute_bytes(req, max_bytes).await?;
                 String::from_utf8(bytes.to_vec())
                     .map_err(|e| Error::NotAHub(format!("message body is not valid UTF-8: {e}")))
             })
@@ -396,12 +390,7 @@ impl HubClient {
                     .get(self.address().join(&path))
                     .header("X-Org-Auth", header)
                     .timeout(UPLOAD_TIMEOUT);
-                let resp = self.transport.execute(req).await?;
-                if !resp.status().is_success() {
-                    let _: Value = parse_json_response(resp, self.transport.max_json_bytes()).await?;
-                    unreachable!("non-2xx returns Err");
-                }
-                read_bounded(resp, max_bytes).await
+                self.transport.execute_bytes(req, max_bytes).await
             })
             .await
     }

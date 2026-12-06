@@ -90,7 +90,7 @@ loop {
 
 - **Windows / macOS / Linux:** Uses `reqwest` + `rustls` (`ring` provider, no `aws-lc-sys`) + `tokio-tungstenite` + lazy OS root store (`TlsConfig::WebpkiAndNativeRoots`). `HubClient` is `Clone + Send + Sync`.
 - **Android (`aarch64-linux-android`):** Compiles cleanly with default features. Pass Android's platform trust store from the shell via `TlsConfig::WebpkiAndDeviceRoots(Arc::new(move || read_android_roots()))`.
-- **Browser (`wasm32-unknown-unknown`, e.g., Hubchat Web):** Uses browser `fetch` (via `reqwest`) and browser `web_sys::WebSocket` (sending credentials in the `hello` frame per `hub/src/api/stream.rs`, with automatic `fetch` long-poll fallback), `web-time`, `gloo-timers`, and `wasm-bindgen-futures`. No `tokio-tungstenite`, `rustls`, or native OS roots are compiled on `wasm32`. Use `MemoryCursorStore` (or a custom `CursorStore` backed by IndexedDB/OPFS) and `UploadSource::Bytes` / `download_attachment_bytes`.
+- **Browser (`wasm32-unknown-unknown`, e.g., Hubchat Web):** Uses direct browser Fetch (`web_sys::RequestInit::set_redirect(RequestRedirect::Manual)`, refusing redirects before any follow-up request and mapping `opaqueredirect`/3xx to `Error::RedirectRefused`) and browser `web_sys::WebSocket` (sending credentials in the `hello` frame per `hub/src/api/stream.rs`, with automatic Fetch long-poll fallback), `web-time`, `gloo-timers`, and `wasm-bindgen-futures`. No `tokio-tungstenite`, `rustls`, or native OS roots are compiled on `wasm32`. Use `MemoryCursorStore` (or a custom `CursorStore` backed by IndexedDB/OPFS) and `UploadSource::Bytes` / `download_attachment_bytes`.
 
 ---
 
