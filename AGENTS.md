@@ -51,6 +51,38 @@
   api/mail.rs, api/sync.rs, api/history.rs, push.rs, webpush.rs, sweep.rs;
   tests/cancel_send.rs, tests/webpush.rs]
 
+- 2026-12-06: Plain message reactions (feature `reactions`, 2.9.0, schema 24;
+  docs/v2-additions.md "Reactions"). Pure reaction state only — NO first-reaction
+  storage or treatment and NO synthetic `kind: "reaction"` messages on the hub
+  (USER 2026-12-06 15:11Z `m62b53813625d`).
+  - `hub/src/reactions.rs` owns the pure-Rust UTS #51 emoji validator &
+    canonicalizer (mirrored in Hubchat and Orgtree), rolling 60/min rate limiter,
+    cursors, coalesced `reaction_log` (`mailbox_heads.reaction_seq`), and batched
+    `for_messages` reads (zero N+1).
+  - `POST /api/reactions` (`hub/src/api/reactions.rs`) obeys global lock order:
+    `identities` (sorted slug) -> `messages FOR UPDATE` -> `message_reactions`
+    -> `push::queue_reaction` (peer add only, live peer copy, `push_reactions = true`)
+    -> `sync::lock_heads` + `reactions::log_changes` LAST. Enforces 10/actor &
+    20/message caps (422), two-way block & recipient lockdown (403), live copy
+    (404), Invisible frozen `last_seen`/`active_at`, and never reopens closed threads.
+  - NOT ASKING IS 2.8's ANSWER: `"reactions"` appears in `/api/sync`, `/api/poll`,
+    `/api/stream`, and `/api/history` only when requested; `POST /api/push`
+    defaults `push_reactions = false`. Web Push initializes
+    `reaction_notified_until = max(message_reactions.n)` when turning on,
+    coalesces unread mail + active peer reactions without inflating `app_badge`,
+    and leaks nothing when `preview = false`.
+  - Address takeover (`reactions::owner_changed`), copy deletion (`api/history.rs`),
+    and retention sweep (`sweep.rs`) clean up `reaction_log` (and `message_reactions`
+    cascades on message delete). A test rolling back schema below 22 must drop
+    `reaction_log`, `message_reactions`, `mailbox_heads.reaction_seq`,
+    `device_push.push_reactions`, and `device_push.reaction_notified_until`.
+  [decided: user 2026-12-06 15:11Z m62b53813625d, 15:17Z md912a2480367 via
+  Orgtree docket reactions-part-1-mail-hub-2-9-0-plain-reactions-h; verified:
+  hub/src/reactions.rs, api/reactions.rs, api/mail.rs, api/sync.rs,
+  api/history.rs, api/stream.rs, api/ops.rs, push.rs, webpush.rs, sweep.rs,
+  migrations/0024_reactions.sql, hubtool.py; tests/reactions.rs,
+  tests/reactions_push.rs, tests/test_hubtool_reactions.py]
+
 - 2026-12-05: Symmetric client kinds (feature `client_kinds`, 2.8.0, schema 21;
   docs/v2-additions.md "Symmetric client kinds").
   - `hub/src/kinds.rs` owns all kind validation, legacy alias translation

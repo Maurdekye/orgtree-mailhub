@@ -1994,3 +1994,50 @@ POST /api/messages/{id}/cancel[?slug=]
   no Web Push, and older browsers without `"cancel_send": true` are never sent
   a clear push they would turn into a fallback alert.
 - `/healthz` lists `cancel_send`. Schema 22 is one-way.
+
+## Reactions (feature `reactions`, v2.9.0, schema 24)
+
+Plain, mutable emoji reactions on existing messages. The hub stores and syncs
+reaction state only: zero first-reaction columns, zero synthetic messages, zero
+unread-count changes, and zero translation calls. Clients infer first-reaction
+wakes and notification policy locally.
+
+`POST /api/reactions`:
+
+```json
+{"message_id": "<hub message id>", "emoji": "👍", "op": "add" | "remove", "slug": "<optional>"}
+→ 200 {"ok": true, "message_id": "...", "changed": true, "reactions": [{"by": "<slug>", "emoji": "👍", "at": "<iso-utc-ms>"}]}
+```
+
+- **Canonical Unicode emoji**: accepts one valid Unicode emoji grapheme cluster
+  (≤ 64 UTF-8 bytes, ≤ 32 scalars; UTS #51 single/keycap/flag/tag/ZWJ),
+  canonicalized before storage (`U+FE0E` stripped, `U+FE0F` normalized on
+  text-default emoji and dropped before Fitzpatrick skin tones). Invalid emojis
+  or ops return `422`.
+- **Idempotent & capped**: repeating an existing `add` or absent `remove`
+  returns `200` with `"changed": false` and writes nothing to `reaction_log`.
+  Caps: 10 emojis per actor per message, 20 distinct emojis per message
+  (`422 {"detail": "reaction limit reached", "max_reactions": 20}`), and 60
+  reaction writes per address per rolling minute (`429` + `Retry-After`).
+- **Authorization & privacy**: caller must be `from_slug` or `to_slug` with a
+  live (non-deleted) copy, else `404` (never leaks foreign IDs). Self-messages
+  are allowed. Two-way blocking and recipient lockdown refuse both `add` and
+  `remove` with `403`. Reacting while `invisible` keeps `last_seen`/`active_at`
+  frozen; reacting inside a closed thread never reopens it.
+- **Opt-in delivery (not asking is 2.8's answer)**:
+  - `POST /api/sync` (and `/api/stream` `sync`) accepts `"reactions": "<cursor>" | ""`
+    and returns `"reactions": {"cursor", "changes": [{"message_id", "reactions"}], "more", "reset"?}`.
+    With `"start": "now"`, initializes the cursor at the current `reaction_seq`.
+  - `POST /api/poll` (and `/api/stream` `poll`) accepts `"reactions": {"<slug>": "<cursor>"}`
+    and returns per-slug `"reactions"` objects.
+  - `GET /api/history?...&reactions=1` attaches `"reactions"` to messages that
+    have at least one reaction (batched, zero N+1).
+  - `POST /api/push` accepts optional `"reactions": true | false` (default
+    `false`) on both `unifiedpush` and `webpush` registrations. When `true`,
+    peer `add`s queue a coalesced push wake (never removals; retracted mis-taps
+    auto-cancel before delivery; Web Push respects `preview`, DND, and active
+    devices, and never inflates `app_badge`).
+- **Lifecycle**: address takeover (`POST /api/register` by a new owner) clears
+  prior `reaction_log` rows; copy deletion removes the viewer's `reaction_log`
+  entry; message deletion/retention sweep cascades `message_reactions` and
+  cleans `reaction_log`.
