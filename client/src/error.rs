@@ -120,7 +120,150 @@ pub enum Refusal {
     },
 }
 
+fn detail_of(status: u16, body: &Value) -> String {
+    match body.get("detail") {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(other) if !other.is_null() => other.to_string(),
+        _ => match body {
+            Value::String(s) if !s.is_empty() => s.clone(),
+            _ => format!("HTTP {status}"),
+        },
+    }
+}
+
+fn parse_retry_after(header: Option<&str>, body: &Value) -> Duration {
+    if let Some(h) = header {
+        if let Ok(secs) = h.trim().parse::<u64>() {
+            return Duration::from_secs(secs);
+        }
+    }
+    if let Some(secs) = body.get("retry_after").and_then(Value::as_u64) {
+        return Duration::from_secs(secs);
+    }
+    if let Some(secs) = body.get("retry_after").and_then(Value::as_f64) {
+        if secs.is_finite() && secs >= 0.0 {
+            return Duration::from_secs_f64(secs);
+        }
+    }
+    Duration::from_secs(5)
+}
+
 /// Classify a non-2xx HTTP status + optional `Retry-After` header + parsed JSON body into a typed [`Error`].
-pub fn classify_error(_status: u16, _retry_after_header: Option<&str>, _body: Value) -> Error {
-    todo!("implement classify_error")
+pub fn classify_error(status: u16, retry_after_header: Option<&str>, body: Value) -> Error {
+    let detail = detail_of(status, &body);
+    match status {
+        401 => Error::Unauthorized { detail },
+        429 => Error::RateLimited {
+            retry_after: parse_retry_after(retry_after_header, &body),
+            detail,
+        },
+        403 => {
+            if let Some(peer) = body.get("blocked_by").and_then(Value::as_str) {
+                return Error::Refused(Refusal::BlockedBy {
+                    peer: peer.to_string(),
+                    detail,
+                });
+            }
+            if let Some(peer) = body.get("blocking").and_then(Value::as_str) {
+                return Error::Refused(Refusal::Blocking {
+                    peer: peer.to_string(),
+                    detail,
+                });
+            }
+            if let Some(peer) = body.get("locked").and_then(Value::as_str) {
+                return Error::Refused(Refusal::Locked {
+                    peer: peer.to_string(),
+                    detail,
+                });
+            }
+            if detail.contains("owned by another identity") {
+                return Error::Refused(Refusal::SlugOwnedByAnother { detail });
+            }
+            Error::Refused(Refusal::Forbidden { detail })
+        }
+        404 => Error::Refused(Refusal::NotFound { detail }),
+        410 => Error::Refused(Refusal::Gone { detail }),
+        413 => {
+            let max_bytes = body
+                .get("max_message_bytes")
+                .and_then(Value::as_u64)
+                .or_else(|| body.get("max_attachment_bytes").and_then(Value::as_u64));
+            Error::Refused(Refusal::PayloadTooLarge { max_bytes, detail })
+        }
+        422 => {
+            if let Some(thread) = body.get("unknown_thread").and_then(Value::as_str) {
+                return Error::Refused(Refusal::UnknownThread {
+                    thread: thread.to_string(),
+                    detail,
+                });
+            }
+            if let Some(max_per_pair) = body.get("max_threads_per_pair").and_then(Value::as_u64) {
+                return Error::Refused(Refusal::ThreadLimitReached {
+                    max_per_pair,
+                    detail,
+                });
+            }
+            if body.get("offset").and_then(Value::as_u64) == Some(0) && detail.contains("sha256") {
+                return Error::Refused(Refusal::UploadHashMismatch { detail });
+            }
+            Error::Refused(Refusal::Validation { detail })
+        }
+        409 => {
+            if let Some(thread_val) = body.get("thread") {
+                if let Ok(current) = serde_json::from_value::<Thread>(thread_val.clone()) {
+                    return Error::Refused(Refusal::ThreadConflict {
+                        current: Box::new(current),
+                        detail,
+                    });
+                }
+            }
+            if let Some(current_rev) = body.get("rev").and_then(Value::as_i64) {
+                return Error::Refused(Refusal::LockdownConflict {
+                    current_rev,
+                    detail,
+                });
+            }
+            if let Some(offset) = body.get("offset").and_then(Value::as_u64) {
+                return Error::Refused(Refusal::UploadOffsetMismatch {
+                    offset: Some(offset),
+                    detail,
+                });
+            }
+            if detail.contains("another request is writing to this upload") {
+                return Error::Refused(Refusal::UploadOffsetMismatch {
+                    offset: None,
+                    detail,
+                });
+            }
+            if let Some(reason_str) = body.get("reason").and_then(Value::as_str) {
+                let reason = match reason_str {
+                    "already_read" => CancelRejectReason::AlreadyRead,
+                    "already_delivered" => CancelRejectReason::AlreadyDelivered,
+                    other => CancelRejectReason::Other(other.to_string()),
+                };
+                return Error::Refused(Refusal::CancelRejected { reason, detail });
+            }
+            if detail.contains("already used by another message") {
+                return Error::Refused(Refusal::DuplicateIdConflict { detail });
+            }
+            if detail.contains("was unsent") {
+                return Error::Refused(Refusal::MessageUnsent { detail });
+            }
+            if detail.contains("picture revision already has different content") {
+                return Error::Refused(Refusal::PictureRevisionConflict { detail });
+            }
+            Error::Refused(Refusal::Other {
+                status,
+                detail,
+                raw: body,
+            })
+        }
+        400 => Error::Refused(Refusal::Validation { detail }),
+        500..=599 => Error::Refused(Refusal::ServerError { status, detail }),
+        _ => Error::Refused(Refusal::Other {
+            status,
+            detail,
+            raw: body,
+        }),
+    }
 }

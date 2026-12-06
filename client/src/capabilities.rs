@@ -99,13 +99,60 @@ pub struct Capabilities {
 
 impl Capabilities {
     /// Build typed [`Capabilities`] from a `/healthz` payload and local probe timestamps (`asked_ms`, `answered_ms`).
-    pub fn from_health(_health: Health, _asked_ms: i64, _answered_ms: i64) -> Self {
-        todo!("implement Capabilities::from_health")
+    pub fn from_health(health: Health, asked_ms: i64, answered_ms: i64) -> Self {
+        let features: BTreeSet<String> = health.features.iter().cloned().collect();
+        let has = |k: &str| features.contains(k);
+        let midpoint = asked_ms.saturating_add(answered_ms.saturating_sub(asked_ms) / 2);
+        let clock_offset_ms = health.now.map(|hub_now| hub_now.saturating_sub(midpoint));
+
+        Self {
+            person: has("person"),
+            profile: has("profile"),
+            profile_pictures: has("profile_pictures"),
+            reply_to: has("reply_to"),
+            sync: has("sync"),
+            devices: has("devices"),
+            history: has("history"),
+            delete: has("delete"),
+            long_messages: has("long_messages"),
+            message_limit: has("message_limit"),
+            directory: has("directory"),
+            uploads: has("uploads"),
+            link: has("link"),
+            device_keys: has("device_keys"),
+            active: has("active"),
+            lazy_history: has("lazy_history"),
+            door: has("door"),
+            unifiedpush: has("unifiedpush"),
+            meta: has("meta"),
+            typing: has("typing"),
+            busy: has("busy"),
+            dnd: has("dnd"),
+            status: has("status"),
+            invisible: has("invisible"),
+            translate: has("translate"),
+            webpush: has("webpush"),
+            last_active: has("last_active"),
+            blocking: has("blocking"),
+            lockdown: has("lockdown"),
+            profile_at: has("profile_at"),
+            attachment_copy: has("attachment-copy"),
+            threads: has("threads"),
+            private_read: has("private_read"),
+            client_kinds: has("client_kinds"),
+            cancel_send: has("cancel_send"),
+            thread_pictures: has("thread_pictures"),
+            stream: has("stream"),
+            reactions: has("reactions"),
+            health,
+            features,
+            clock_offset_ms,
+        }
     }
 
     /// Forward-compatible check for any feature flag string advertised in `/healthz`.
-    pub fn has(&self, _feature: &str) -> bool {
-        todo!("implement Capabilities::has")
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.contains(feature)
     }
 
     pub fn version(&self) -> Option<&str> {

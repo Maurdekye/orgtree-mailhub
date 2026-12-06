@@ -31,8 +31,12 @@ impl MessageId {
     /// Derive a deterministic idempotency key from a connector namespace and source message id.
     ///
     /// Useful for bots and bridges so crash-retries never send duplicate replies.
-    pub fn deterministic(_namespace: &str, _source_id: &str) -> Self {
-        todo!("implement MessageId::deterministic")
+    pub fn deterministic(namespace: &str, source_id: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(
+            format!("orgtree-mailhub-msgid-v1\0{namespace}\0{source_id}").as_bytes(),
+        );
+        Self(hex::encode(&digest[..16]))
     }
 
     pub fn as_str(&self) -> &str {
