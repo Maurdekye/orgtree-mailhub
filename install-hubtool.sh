@@ -32,7 +32,7 @@ set -eu
 # The hubtool.py this installer accepts: the SHA-256 of the file released
 # beside it. tests/test_install_hubtool.py keeps it equal to the repo's
 # hubtool.py; tools/hubtool-assets.py refuses to build a release otherwise.
-HUBTOOL_SHA256=eb1f316b671f4cd243401c6918ebe210e5817b638df64b38986ce3186e493331
+HUBTOOL_SHA256=93434cc051ef3617129a6b6bf7b894dc044033697e8a45709b72904ece28268f
 SERVER=mailhub
 
 say() { printf '%s\n' "$*"; }
