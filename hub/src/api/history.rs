@@ -538,8 +538,9 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         &[&id, &from_slug, &now],
     )
     .await?;
-    // Cascades to translate_jobs and message_translations.
+    // Cascades to translate_jobs, message_translations, and message_reactions.
     db::execute(&tx, "DELETE FROM messages WHERE n = $1", &[&n]).await?;
+    db::execute(&tx, "DELETE FROM reaction_log WHERE message_n = $1", &[&n]).await?;
     if !recipient_deleted && to_slug != from_slug {
         crate::push::queue_cancel(&tx, &to_slug, n, &from_slug, thread_name.as_deref()).await?;
     }
