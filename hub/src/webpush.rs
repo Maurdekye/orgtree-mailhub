@@ -78,6 +78,30 @@ pub fn cut(text: &str, max: usize) -> String {
 /// address's unread count. The member names are WebKit's (Declarative Web
 /// Push); a service worker reads the same JSON.
 pub fn payload(notes: &[Note], navigate: &str, preview: bool, unread: i64) -> String {
+    payload_with_silent(notes, navigate, preview, unread, false)
+}
+
+/// Like `payload`, with `silent: true` so a browser updates an existing
+/// notification tag quietly after a newer message was cancelled (v2.9.0,
+/// feature `cancel_send`), carrying no "Message cancelled" wording.
+pub fn payload_silent(notes: &[Note], navigate: &str, preview: bool, unread: i64) -> String {
+    payload_with_silent(notes, navigate, preview, unread, true)
+}
+
+/// Clear previously pushed notifications matching `tags` after all unread
+/// mail in that scope was cancelled (v2.9.0, feature `cancel_send`), updating
+/// `app_badge` without displaying any cancellation notice.
+pub fn clear_payload(tags: &[String], unread: i64) -> String {
+    json!({
+        "web_push": 8030,
+        "clear": true,
+        "tags": tags,
+        "app_badge": unread.clamp(0, BADGE_MAX),
+    })
+    .to_string()
+}
+
+fn payload_with_silent(notes: &[Note], navigate: &str, preview: bool, unread: i64, silent: bool) -> String {
     let newest = &notes[0];
     let one_sender = notes.iter().all(|n| n.from == newest.from);
     let count = notes.len();
@@ -126,7 +150,7 @@ pub fn payload(notes: &[Note], navigate: &str, preview: bool, unread: i64) -> St
     let build = |body: &str| {
         json!({
             "web_push": 8030,
-            "notification": { "title": cut(&title, TITLE_MAX), "body": body, "navigate": to, "tag": tag, "silent": false },
+            "notification": { "title": cut(&title, TITLE_MAX), "body": body, "navigate": to, "tag": tag, "silent": silent },
             "app_badge": unread.clamp(0, BADGE_MAX),
         })
         .to_string()
@@ -315,6 +339,17 @@ mod tests {
         let two = payload(&[note("ann.3f9c2a", "Ann", "x", &[]), note("bo.222222", "Bo", "y", &[])], APP, false, 2);
         assert_eq!(parsed(&two)["notification"]["body"], "2 new messages");
         assert!(!two.contains("Bo"), "{two}");
+    }
+
+    #[test]
+    fn cancel_retraction_payloads_have_no_cancelled_text() {
+        let rep = parsed(&payload_silent(&[note("ann.3f9c2a", "Ann", "earlier unread", &[])], APP, true, 1));
+        assert_eq!(rep["notification"]["silent"], true);
+        assert_eq!(rep["notification"]["body"], "earlier unread");
+        assert_eq!(rep["app_badge"], 1);
+        assert!(!rep.to_string().to_lowercase().contains("cancelled"));
+        let clr = parsed(&clear_payload(&["hc-ann.3f9c2a".into(), "hc-many".into()], 0));
+        assert_eq!(clr, json!({"web_push": 8030, "clear": true, "tags": ["hc-ann.3f9c2a", "hc-many"], "app_badge": 0}));
     }
 
     #[test]

@@ -99,6 +99,20 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
                 break;
             }
         }
+        loop {
+            let n = db::execute(
+                &c,
+                &format!(
+                    "DELETE FROM cancelled_messages WHERE id IN
+                       (SELECT id FROM cancelled_messages WHERE cancelled_at < $1 ORDER BY cancelled_at LIMIT {BATCH})"
+                ),
+                &[&cut],
+            )
+            .await?;
+            if (n as i64) < BATCH {
+                break;
+            }
+        }
     }
     // v2.7.0: closed threads without mail that stayed closed long enough
     let threads = crate::threads::sweep(hub, cutoff(hub.cfg.retention_days.unwrap_or(crate::threads::CLOSED_DAYS_WITHOUT_RETENTION))?).await?;

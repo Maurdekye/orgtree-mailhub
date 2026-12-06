@@ -297,7 +297,11 @@ async fn schema_21_migrates_legacy_kinds_and_preserves_custom_and_person() {
     // Roll back to schema 20 with legacy stored kinds
     let sql = sql_client(&url).await;
     sql.batch_execute(&format!(
-        "ALTER TABLE identities DROP COLUMN kind_at;
+        "DROP TABLE IF EXISTS cancelled_messages;
+         ALTER TABLE messages DROP COLUMN IF EXISTS delivered_no_read_receipts, DROP COLUMN IF EXISTS polled_at;
+         ALTER TABLE mailbox_log DROP COLUMN IF EXISTS deleted_from, DROP COLUMN IF EXISTS deleted_thread;
+         ALTER TABLE device_push DROP COLUMN IF EXISTS cancel_send, DROP COLUMN IF EXISTS retract_pending, DROP COLUMN IF EXISTS retract_seq;
+         ALTER TABLE identities DROP COLUMN kind_at;
          ALTER TABLE identities ALTER COLUMN kind SET DEFAULT 'org';
          ALTER TABLE threads DROP COLUMN lo_active_at, DROP COLUMN hi_active_at;
          UPDATE identities SET kind = 'person' WHERE slug = '{p}';

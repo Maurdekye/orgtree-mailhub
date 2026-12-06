@@ -1,5 +1,39 @@
 # Mail hub development invariants
 
+- 2026-12-06: Unsend an unread message (feature `cancel_send`, 2.9.0,
+  schema 22; docs/v2-additions.md "Cancel sending an unread message").
+  - `POST /api/messages/{id}/cancel` (`history::cancel_message`) locks
+    `messages` (`FOR UPDATE`) -> `attachments` (`ORDER BY id FOR UPDATE`) ->
+    `device_push` -> `mailbox_heads` (sorted slug order via
+    `sync::lock_heads`).
+  - Window boundaries: `read_at` -> 409 `already_read` (`"Already read, so it
+    can't be unsent"`); `delivered_at` with `delivered_no_read_receipts`,
+    `seen_at`, or `polled_at` -> 409 `already_delivered` (`"Already delivered,
+    so it can't be unsent"`). `POST /api/receipts` records
+    `messages.delivered_no_read_receipts` from optional boolean `read_receipts`
+    on `state: "delivered"` (latched silently if a second no-rr device delivers).
+    `poll_check` locks due queued rows `ORDER BY n FOR UPDATE` and stamps
+    `messages.polled_at`; `/api/sync` custody (`state = 'fetched'`) never sets
+    `polled_at`.
+  - Complete removal ("nothing left behind"): deletes attachments + long-body
+    blobs, deletes message row (cascading `translate_jobs` /
+    `message_translations`), inserts `cancelled_messages` tombstone (idempotent
+    sender retry & 409 in `send_core` preventing resurrection; pruned with
+    `HUB_RETENTION_DAYS`), queues UnifiedPush wake + opt-in Web Push retraction
+    (`device_push.cancel_send = true`, silent replacement or `clear: true`,
+    never `"Message cancelled"` text), and logs `deleted` sync tombstones for
+    both sides (recipient carries optional `deleted_from` and, only when caller
+    asked for threads, `deleted_thread`).
+  - A test that fakes an older schema must drop `cancelled_messages`,
+    `messages.delivered_no_read_receipts`, `messages.polled_at`,
+    `mailbox_log.deleted_from`, `mailbox_log.deleted_thread`, and
+    `device_push.{cancel_send,retract_pending,retract_seq}` too.
+  [decided: user 2026-12-06 m1bfb0bfa0d89, m31895bdefcf9 via Orgtree docket
+  cancel-sending-a-message-until-it-is-read-mail-h; verified:
+  hub/migrations/0022_cancel_send.sql, hub/src/db.rs, api/ops.rs, api/mod.rs,
+  api/mail.rs, api/sync.rs, api/history.rs, push.rs, webpush.rs, sweep.rs;
+  tests/cancel_send.rs, tests/webpush.rs]
+
 - 2026-12-05: Symmetric client kinds (feature `client_kinds`, 2.8.0, schema 21;
   docs/v2-additions.md "Symmetric client kinds").
   - `hub/src/kinds.rs` owns all kind validation, legacy alias translation

@@ -1902,3 +1902,63 @@ messages stops at 50.
 The push service (Apple's, Google's, Mozilla's) sees the endpoint, the
 time and the size of an encrypted payload, never the sender, the text or
 the count.
+
+## Cancel sending an unread message (feature `cancel_send`, v2.9.0, schema 22)
+
+A sender may cancel a sent message while it is still unread by the recipient
+(user rulings 2026-12-06 `m1bfb0bfa0d89`, `m31895bdefcf9`; Orgtree docket
+`cancel-sending-a-message-until-it-is-read-mail-h`). Nothing is left behind on
+either side, as though the message were never sent.
+
+```
+POST /api/messages/{id}/cancel[?slug=]
+→ 200 {"cancelled": true}
+→ 200 {"cancelled": true, "already_cancelled": true}           (idempotent retry by sender)
+→ 409 {"detail": "Already read, so it can't be unsent", "reason": "already_read"}
+→ 409 {"detail": "Already delivered, so it can't be unsent", "reason": "already_delivered"}
+→ 404 {"detail": "no such message"}                            (unknown id, non-sender, or sender already deleted it)
+```
+
+- **Atomic race resolution.** `POST /api/messages/{id}/cancel`, `POST /api/receipts`,
+  `POST /api/poll` and `POST /api/ack` all serialize on the message row in `n`
+  order (`FOR UPDATE`). Either the cancel deletes the row first (later receipts
+  answer `recorded: 0` and concurrent polls never return the row) or the
+  delivery/read commits first and the cancel returns `409 Conflict` with the
+  exact reason.
+- **Read receipts OFF (`messages.delivered_no_read_receipts`).** When a
+  recipient sends a `delivered` receipt on `POST /api/receipts`, it may carry
+  optional `"read_receipts": true | false` (default `true` when omitted). The
+  hub records `messages.delivered_no_read_receipts = true` when delivered to a
+  client with Read receipts OFF (a second no-read-receipts device of the same
+  recipient latches it silently without waking the sender). Once
+  `delivered_no_read_receipts` is true (or `seen_at` is set on older clients
+  using `private_read`), the unsend window ends at delivery (`409`
+  `"Already delivered, so it can't be unsent"`, `reason: "already_delivered"`),
+  eliminating any read oracle. With Read receipts ON, the window stays open
+  until `read_at` is set (`409` `"Already read, so it can't be unsent"`,
+  `reason: "already_read"`).
+- **Legacy `/api/poll` custody (`messages.polled_at`).** Polling clients such
+  as Orgtree never send read receipts; `poll_check` (and `ack`) stamp
+  `messages.polled_at` atomically under `FOR UPDATE`. Once pulled by `/api/poll`,
+  unsend refuses with `409` `"Already delivered, so it can't be unsent"`.
+  `/api/sync` custody (`state = 'fetched'`) does not set `polled_at`.
+- **Complete removal & tombstones.** On cancel, the hub locks and deletes the
+  message's attachments and long-body blob, deletes the message row (cascading
+  pending translations), records the id in `cancelled_messages` (making sender
+  retries idempotent and refusing late `POST /api/send` retries with `409` so
+  a cancelled message is never resurrected), and writes sync `deleted` entries
+  for both sender and recipient (`{"type": "deleted", "id": "..."}`, with
+  optional `"from"` and—only for sync callers that asked for threads—`"thread"`
+  on the recipient's tombstone so lazy-history clients can decrement
+  `old_unread`). Older clients ignore the extra fields and remove the row.
+- **Push retraction.** Cancel wakes UnifiedPush devices so they sync and drop
+  the notification. For Web Push browsers that registered `"cancel_send": true`
+  on `POST /api/push`, if the message had already been announced
+  (`notified_until >= m.n`), the hub queues a quiet retraction: a silent
+  replacement (`notification.silent: true`) showing the remaining newest unread
+  in that conversation/scope, or `{"web_push": 8030, "clear": true, "tags":
+  [...], "app_badge": N}` when no unread remains there—never any `"Message
+  cancelled"` text. Messages cancelled before any Web Push announced them send
+  no Web Push, and older browsers without `"cancel_send": true` are never sent
+  a clear push they would turn into a fallback alert.
+- `/healthz` lists `cancel_send`. Schema 22 is one-way.

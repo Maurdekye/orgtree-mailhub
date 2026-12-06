@@ -1,0 +1,538 @@
+//! Cancel sending an unread message (Mail hub 2.9.0, feature `cancel_send`;
+//! schema 22; docket cancel-sending-a-message-until-it-is-read-mail-h).
+//!
+//! User rulings 2026-12-06 (m1bfb0bfa0d89, m31895bdefcf9):
+//! - Only up until unread may a message be cancelled, otherwise it is
+//!   permanently delivered; if cancel races delivery/read, the race resolves
+//!   atomically and a lost cancel is refused with the reason.
+//! - "nothing left behind, as though it was never sent": no placeholder on
+//!   either side; the row, files and pending translation go, sync emits
+//!   `{"type":"deleted"}`, chat preview falls back and unread drops.
+//! - With Read receipts OFF on the recipient (`read_receipts: false` on the
+//!   `delivered` receipt), the cancel window ends at delivery (`delivered_at`,
+//!   "Already delivered, so it can't be unsent"), eliminating any read
+//!   oracle. Legacy `/api/poll` clients end the window at pull (`polled_at`).
+//!
+//!     HUB_TEST_PG=<folder> cargo test --test cancel_send -- --nocapture
+
+mod support;
+
+use std::sync::Arc;
+
+use mailhub::api::sync::presence_loop;
+use mailhub::Hub;
+use serde_json::{json, Value};
+use support::*;
+
+type Id = (String, String);
+
+async fn register(hub: &Arc<Hub>, name: &str, kind: &str) -> Id {
+    let id = (format!("{name}.cs.{}", token_hex3()), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&id.0, &id.1))
+        .json(json!({ "slug": id.0, "org_name": name, "username": "cs", "kind": kind }))
+        .send(hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    id
+}
+
+async fn post(hub: &Arc<Hub>, who: &Id, path: &str, body: Value) -> Resp {
+    Call::new("POST", path).auth(pair(&who.0, &who.1)).json(body).send(hub).await
+}
+
+async fn post_empty(hub: &Arc<Hub>, who: &Id, path: &str) -> Resp {
+    Call::new("POST", path).auth(pair(&who.0, &who.1)).send(hub).await
+}
+
+async fn get(hub: &Arc<Hub>, who: &Id, path: &str) -> Resp {
+    Call::new("GET", path).auth(pair(&who.0, &who.1)).send(hub).await
+}
+
+async fn del(hub: &Arc<Hub>, who: &Id, path: &str) -> Resp {
+    Call::new("DELETE", path).auth(pair(&who.0, &who.1)).send(hub).await
+}
+
+async fn send_msg(hub: &Arc<Hub>, from: &Id, to: &str, id: &str, body: &str) -> Resp {
+    post(hub, from, "/api/send", json!({ "id": id, "to": to, "body": body })).await
+}
+
+async fn cancel(hub: &Arc<Hub>, who: &Id, id: &str) -> Resp {
+    post_empty(hub, who, &format!("/api/messages/{id}/cancel")).await
+}
+
+async fn drain_raw(hub: &Arc<Hub>, who: &Id, device: &str, cursor: &Value) -> (Vec<Value>, Value) {
+    let mut cursor = cursor.clone();
+    let mut out = Vec::new();
+    loop {
+        let r = post(hub, who, "/api/sync", json!({ "device_id": device, "cursor": cursor, "wait": 0, "threads": "" })).await;
+        assert_eq!(r.code(), 200, "{}", r.text());
+        let a = r.json();
+        out.extend(a["changes"].as_array().unwrap().iter().cloned());
+        cursor = a["cursor"].clone();
+        if a["more"] != json!(true) {
+            return (out, cursor);
+        }
+    }
+}
+
+async fn receipt(hub: &Arc<Hub>, who: &Id, entry: Value) -> i64 {
+    let r = post(hub, who, "/api/receipts", json!({ "receipts": [entry] })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    r.json()["recorded"].as_i64().unwrap()
+}
+
+fn has_deleted(changes: &[Value], id: &str) -> bool {
+    changes.iter().any(|c| c["type"] == "deleted" && c["id"] == id)
+}
+
+#[tokio::test]
+async fn control_send_read_and_delete_still_work() {
+    let pg = TestPg::start();
+    let url = pg.fresh_db("hubcsctrl").await;
+    let data = std::env::temp_dir().join(format!("orgtree-hub-cs-ctrl-{}", token_hex16()));
+    std::fs::create_dir_all(&data).unwrap();
+    let hub = hub(&url, &data, &[]).await;
+    tokio::spawn(presence_loop(hub.clone()));
+
+    let ann = register(&hub, "ann", "person").await;
+    let bob = register(&hub, "bob", "person").await;
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "ctrl1", "hello").await.code(), 200);
+    assert_eq!(receipt(&hub, &ann, json!({ "id": "ctrl1", "state": "read", "at": "2026-12-06T12:00:00.000Z" })).await, 1);
+    let hist = get(&hub, &ann, &format!("/api/history?with={}", bob.0)).await.json();
+    assert_eq!(hist["messages"][0]["id"], "ctrl1");
+    assert_eq!(del(&hub, &bob, "/api/messages/ctrl1").await.json()["deleted"], 1);
+    // per-copy delete leaves recipient's copy intact
+    let hist = get(&hub, &ann, &format!("/api/history?with={}", bob.0)).await.json();
+    assert_eq!(hist["messages"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn cancel_before_and_after_delivery_with_read_receipts_on() {
+    let pg = TestPg::start();
+    let url = pg.fresh_db("hubcson").await;
+    let data = std::env::temp_dir().join(format!("orgtree-hub-cs-on-{}", token_hex16()));
+    std::fs::create_dir_all(&data).unwrap();
+    let hub = hub(&url, &data, &[]).await;
+    tokio::spawn(presence_loop(hub.clone()));
+
+    // Feature advertised in /healthz
+    let h = Call::new("GET", "/healthz").send(&hub).await.json();
+    assert!(
+        h["features"].as_array().unwrap().contains(&json!("cancel_send")),
+        "/healthz missing cancel_send feature: {h}"
+    );
+
+    let ann = register(&hub, "ann", "person").await;
+    let bob = register(&hub, "bob", "person").await;
+    let carol = register(&hub, "carol", "person").await;
+    let org = register(&hub, "orgbot", "agent/org").await;
+
+    let (_, mut ann_cur) = drain_raw(&hub, &ann, "ann-pc", &Value::Null).await;
+    let (_, mut bob_pc) = drain_raw(&hub, &bob, "bob-pc", &Value::Null).await;
+    let (_, mut bob_phone) = drain_raw(&hub, &bob, "bob-phone", &Value::Null).await;
+
+    // Earlier message stays as fallback preview
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-keep", "earlier hello").await.code(), 200);
+    assert_eq!(receipt(&hub, &ann, json!({ "id": "m-keep", "state": "read", "at": "2026-12-06T12:00:00.000Z" })).await, 1);
+    let (_, c) = drain_raw(&hub, &ann, "ann-pc", &ann_cur).await; ann_cur = c;
+    let (_, c) = drain_raw(&hub, &bob, "bob-pc", &bob_pc).await; bob_pc = c;
+    let (_, c) = drain_raw(&hub, &bob, "bob-phone", &bob_phone).await; bob_phone = c;
+
+    // 1. Cancel before delivery (queued, recipient has not synced yet)
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-queued", "secret draft").await.code(), 200);
+    let h1 = Call::new("GET", "/healthz").send(&hub).await.json();
+    assert!(h1["queued"].as_i64().unwrap() >= 1);
+
+    // Non-senders (recipient and third party) get 404
+    assert_eq!(cancel(&hub, &ann, "m-queued").await.code(), 404);
+    assert_eq!(cancel(&hub, &carol, "m-queued").await.code(), 404);
+
+    // Sender cancels
+    let r = cancel(&hub, &bob, "m-queued").await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    assert_eq!(r.json()["cancelled"], json!(true));
+
+    // Idempotent retry by same sender -> 200 already_cancelled
+    let r2 = cancel(&hub, &bob, "m-queued").await;
+    assert_eq!(r2.code(), 200, "{}", r2.text());
+    assert_eq!(r2.json()["cancelled"], json!(true));
+    assert_eq!(r2.json()["already_cancelled"], json!(true));
+    // Non-sender still gets 404 on cancelled id
+    assert_eq!(cancel(&hub, &ann, "m-queued").await.code(), 404);
+
+    // Late retry of POST /api/send with the cancelled id must not resurrect it
+    let res = send_msg(&hub, &bob, &ann.0, "m-queued", "secret draft").await;
+    assert_eq!(res.code(), 409, "resurrected cancelled id: {}", res.text());
+
+    // Nothing left behind: history, conversations, /ui/messages, body, queued count
+    let (ann_ch, c) = drain_raw(&hub, &ann, "ann-pc", &ann_cur).await; ann_cur = c;
+    assert!(has_deleted(&ann_ch, "m-queued"), "recipient sync missing deleted: {ann_ch:?}");
+    let (bob_ch, c) = drain_raw(&hub, &bob, "bob-phone", &bob_phone).await; bob_phone = c;
+    assert!(has_deleted(&bob_ch, "m-queued"), "sender other device missing deleted: {bob_ch:?}");
+    let (_, c) = drain_raw(&hub, &bob, "bob-pc", &bob_pc).await; bob_pc = c;
+
+    for who in [&ann, &bob] {
+        let other = if who.0 == ann.0 { &bob.0 } else { &ann.0 };
+        let hist = get(&hub, who, &format!("/api/history?with={other}")).await.json();
+        let ids: Vec<&str> = hist["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["m-keep"], "history should only have m-keep for {}: {hist}", who.0);
+    }
+    let ui = Call::new("GET", "/ui/messages").send(&hub).await.json();
+    assert!(ui["messages"].as_array().unwrap().iter().all(|m| m["id"] != "m-queued"), "operator view kept cancelled msg: {ui}");
+    assert_eq!(get(&hub, &bob, "/api/messages/m-queued/body").await.code(), 404);
+    assert_eq!(get(&hub, &ann, "/api/messages/m-queued/body").await.code(), 404);
+    let conv_ann = get(&hub, &ann, "/api/conversations").await.json();
+    let row_ann = conv_ann["conversations"].as_array().unwrap().iter().find(|c| c["with"] == bob.0).unwrap();
+    assert_eq!(row_ann["unread"], json!(0));
+    assert_eq!(row_ann["last"]["id"], json!("m-keep"), "preview must fall back to m-keep");
+
+    // 2. Cancel AFTER delivery with Read receipts ON (read_receipts: true)
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-deliv-on", "delivered unread").await.code(), 200);
+    let (_, c) = drain_raw(&hub, &ann, "ann-pc", &ann_cur).await; ann_cur = c;
+    assert_eq!(
+        receipt(&hub, &ann, json!({ "id": "m-deliv-on", "state": "delivered", "at": "2026-12-06T12:01:00.000Z", "read_receipts": true })).await,
+        1
+    );
+    let (_, _) = drain_raw(&hub, &bob, "bob-pc", &bob_pc).await;
+    let (_, _) = drain_raw(&hub, &bob, "bob-phone", &bob_phone).await;
+
+    let r = cancel(&hub, &bob, "m-deliv-on").await;
+    assert_eq!(r.code(), 200, "cancel after delivered (read_receipts ON) must succeed: {}", r.text());
+    assert_eq!(r.json()["cancelled"], json!(true));
+    // Subsequent read receipt from recipient is a clean no-op
+    assert_eq!(receipt(&hub, &ann, json!({ "id": "m-deliv-on", "state": "read", "at": "2026-12-06T12:01:05.000Z" })).await, 0);
+    let (ann_ch, _) = drain_raw(&hub, &ann, "ann-pc", &ann_cur).await;
+    assert!(has_deleted(&ann_ch, "m-deliv-on"), "recipient sync missing deleted: {ann_ch:?}");
+    let conv_ann = get(&hub, &ann, "/api/conversations").await.json();
+    let row_ann = conv_ann["conversations"].as_array().unwrap().iter().find(|c| c["with"] == bob.0).unwrap();
+    assert_eq!(row_ann["unread"], json!(0));
+    assert_eq!(row_ann["last"]["id"], json!("m-keep"));
+
+    // 3. Sender deleted their own copy first -> cannot cancel (404), recipient copy stays
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-selfdel", "self deleted").await.code(), 200);
+    assert_eq!(del(&hub, &bob, "/api/messages/m-selfdel").await.json()["deleted"], 1);
+    assert_eq!(cancel(&hub, &bob, "m-selfdel").await.code(), 404);
+    let hist = get(&hub, &ann, &format!("/api/history?with={}", bob.0)).await.json();
+    assert!(hist["messages"].as_array().unwrap().iter().any(|m| m["id"] == "m-selfdel"));
+
+    // 4. Hub Client Symmetry: agent/org sender can also cancel its own unread message (and with ?slug=/body slug)
+    assert_eq!(send_msg(&hub, &org, &ann.0, "m-org-send", "from org").await.code(), 200);
+    let r = post(&hub, &org, "/api/messages/m-org-send/cancel", json!({ "slug": org.0 })).await;
+    assert_eq!(r.code(), 200, "agent/org cancel must work symmetrically: {}", r.text());
+    assert_eq!(r.json()["cancelled"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn cancel_refused_after_read_and_after_no_read_receipts_delivery() {
+    let pg = TestPg::start();
+    let url = pg.fresh_db("hubcsrefuse").await;
+    let data = std::env::temp_dir().join(format!("orgtree-hub-cs-ref-{}", token_hex16()));
+    std::fs::create_dir_all(&data).unwrap();
+    let hub = hub(&url, &data, &[]).await;
+    tokio::spawn(presence_loop(hub.clone()));
+
+    let ann = register(&hub, "ann", "person").await;
+    let bob = register(&hub, "bob", "person").await;
+    let (_, mut bob_cur) = drain_raw(&hub, &bob, "bob-pc", &Value::Null).await;
+
+    // 1. Read receipts ON -> read -> refused 409 "Already read, so it can't be unsent"
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-read", "read me").await.code(), 200);
+    assert_eq!(receipt(&hub, &ann, json!({ "id": "m-read", "state": "delivered", "at": "2026-12-06T12:00:00.000Z", "read_receipts": true })).await, 1);
+    assert_eq!(receipt(&hub, &ann, json!({ "id": "m-read", "state": "read", "at": "2026-12-06T12:00:05.000Z" })).await, 1);
+    let r = cancel(&hub, &bob, "m-read").await;
+    assert_eq!(r.code(), 409, "{}", r.text());
+    assert_eq!(r.json()["reason"], json!("already_read"));
+    assert_eq!(r.json()["detail"], json!("Already read, so it can't be unsent"));
+
+    // 2. Read receipts OFF -> cancellable BEFORE delivery, refused AT delivery (before reading!)
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-off-pre", "before delivery").await.code(), 200);
+    assert_eq!(cancel(&hub, &bob, "m-off-pre").await.code(), 200);
+
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-off-deliv", "delivered to no-rr client").await.code(), 200);
+    assert_eq!(
+        receipt(&hub, &ann, json!({ "id": "m-off-deliv", "state": "delivered", "at": "2026-12-06T12:01:00.000Z", "read_receipts": false })).await,
+        1
+    );
+    // Sender's sync & history must NOT passively expose delivered_no_read_receipts
+    let (bob_ch, c) = drain_raw(&hub, &bob, "bob-pc", &bob_cur).await; bob_cur = c;
+    let m_sync = bob_ch.iter().find(|x| x["message"]["id"] == "m-off-deliv").unwrap();
+    assert!(m_sync["message"].get("delivered_no_read_receipts").is_none());
+    assert!(m_sync["message"].get("read_receipts").is_none());
+    assert_eq!(m_sync["message"]["read_at"], Value::Null);
+    assert_eq!(m_sync["message"]["delivered_at"], json!("2026-12-06T12:01:00.000Z"));
+
+    // Unsend BEFORE recipient reads -> refused 409 "Already delivered, so it can't be unsent"
+    let r_before_read = cancel(&hub, &bob, "m-off-deliv").await;
+    assert_eq!(r_before_read.code(), 409, "must refuse after delivery to no-read-receipts client: {}", r_before_read.text());
+    assert_eq!(r_before_read.json()["reason"], json!("already_delivered"));
+    assert_eq!(r_before_read.json()["detail"], json!("Already delivered, so it can't be unsent"));
+
+    // Now recipient reads privately (`seen`) -> cancel gives the EXACT SAME 409 (zero oracle!)
+    assert_eq!(receipt(&hub, &ann, json!({ "id": "m-off-deliv", "state": "seen", "at": "2026-12-06T12:01:10.000Z" })).await, 1);
+    let r_after_seen = cancel(&hub, &bob, "m-off-deliv").await;
+    assert_eq!(r_after_seen.code(), 409);
+    assert_eq!(r_after_seen.json(), r_before_read.json(), "response must be identical before and after private read");
+    // Message remains intact on both sides
+    let hist_ann = get(&hub, &ann, &format!("/api/history?with={}", bob.0)).await.json();
+    assert!(hist_ann["messages"].as_array().unwrap().iter().any(|m| m["id"] == "m-off-deliv"));
+
+    // 3. Multi-device: Device 1 delivers with read_receipts: true, Device 2 delivers with read_receipts: false -> locked!
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-multi", "two devices").await.code(), 200);
+    assert_eq!(
+        receipt(&hub, &ann, json!({ "id": "m-multi", "state": "delivered", "at": "2026-12-06T12:02:00.000Z", "read_receipts": true })).await,
+        1
+    );
+    let (_, c) = drain_raw(&hub, &bob, "bob-pc", &bob_cur).await; bob_cur = c;
+    // Device 2 (read_receipts: false) reports delivered: recorded stays 0 (no duplicate receipt to sender), no sender sync noise, but locks cancel!
+    assert_eq!(
+        receipt(&hub, &ann, json!({ "id": "m-multi", "state": "delivered", "at": "2026-12-06T12:02:01.000Z", "read_receipts": false })).await,
+        0
+    );
+    let (bob_ch, c) = drain_raw(&hub, &bob, "bob-pc", &bob_cur).await; bob_cur = c;
+    assert!(bob_ch.is_empty(), "latching no-rr must not emit extra sync change to sender: {bob_ch:?}");
+    let r_multi = cancel(&hub, &bob, "m-multi").await;
+    assert_eq!(r_multi.code(), 409, "{}", r_multi.text());
+    assert_eq!(r_multi.json()["reason"], json!("already_delivered"));
+
+    // 4. Fallback: delivered with read_receipts: true, then recipient toggled off and sent `seen` -> still refused as already_delivered
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-toggle", "toggled off later").await.code(), 200);
+    assert_eq!(
+        receipt(&hub, &ann, json!({ "id": "m-toggle", "state": "delivered", "at": "2026-12-06T12:03:00.000Z", "read_receipts": true })).await,
+        1
+    );
+    assert_eq!(receipt(&hub, &ann, json!({ "id": "m-toggle", "state": "seen", "at": "2026-12-06T12:03:05.000Z" })).await, 1);
+    let r_toggle = cancel(&hub, &bob, "m-toggle").await;
+    assert_eq!(r_toggle.code(), 409, "{}", r_toggle.text());
+    assert_eq!(r_toggle.json()["reason"], json!("already_delivered"));
+    let _ = bob_cur;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn atomic_races_cancel_vs_read_delivered_and_poll() {
+    let pg = TestPg::start();
+    let url = pg.fresh_db("hubcsrace").await;
+    let data = std::env::temp_dir().join(format!("orgtree-hub-cs-race-{}", token_hex16()));
+    std::fs::create_dir_all(&data).unwrap();
+    let hub = hub(&url, &data, &[]).await;
+    let sql = sql_client(&url).await;
+    tokio::spawn(presence_loop(hub.clone()));
+
+    let ann = register(&hub, "ann", "person").await;
+    let bob = register(&hub, "bob", "person").await;
+    let org = register(&hub, "orgpeer", "agent/org").await;
+
+    // Race 1: cancel vs read receipt (read_receipts ON)
+    let (mut cancel_wins, mut read_wins) = (0usize, 0usize);
+    for i in 0..20 {
+        let mid = format!("race-read-{i}");
+        assert_eq!(send_msg(&hub, &bob, &ann.0, &mid, "race read").await.code(), 200);
+        assert_eq!(
+            receipt(&hub, &ann, json!({ "id": mid, "state": "delivered", "at": "2026-12-06T12:00:00.000Z", "read_receipts": true })).await,
+            1
+        );
+        let h1 = hub.clone();
+        let h2 = hub.clone();
+        let b = bob.clone();
+        let a = ann.clone();
+        let m1 = mid.clone();
+        let m2 = mid.clone();
+        let (cr, rr) = tokio::join!(
+            tokio::spawn(async move { cancel(&h1, &b, &m1).await }),
+            tokio::spawn(async move {
+                post(&h2, &a, "/api/receipts", json!({ "receipts": [{ "id": m2, "state": "read", "at": "2026-12-06T12:00:01.000Z" }] })).await
+            })
+        );
+        let (cr, rr) = (cr.unwrap(), rr.unwrap());
+        assert_eq!(rr.code(), 200, "{}", rr.text());
+        let recorded = rr.json()["recorded"].as_i64().unwrap();
+        let exists = sql.query_opt("SELECT read_at FROM messages WHERE id = $1", &[&mid]).await.unwrap();
+        match (cr.code(), recorded) {
+            (200, 0) => {
+                assert!(exists.is_none(), "cancel won so row must be gone ({mid})");
+                cancel_wins += 1;
+            }
+            (409, 1) => {
+                assert_eq!(cr.json()["reason"], json!("already_read"));
+                assert!(exists.and_then(|r| r.get::<_, Option<String>>(0)).is_some(), "read won so read_at must be set ({mid})");
+                read_wins += 1;
+            }
+            other => panic!("non-atomic cancel-vs-read outcome for {mid}: {other:?} cancel={} read={}", cr.text(), rr.text()),
+        }
+    }
+    println!("  ok  cancel-vs-read race: 20/20 atomic (cancel_wins={cancel_wins}, read_wins={read_wins})");
+
+    // Race 2: cancel vs delivered receipt (read_receipts: false)
+    let (mut cancel_wins, mut deliv_wins) = (0usize, 0usize);
+    for i in 0..20 {
+        let mid = format!("race-deliv-{i}");
+        assert_eq!(send_msg(&hub, &bob, &ann.0, &mid, "race deliv").await.code(), 200);
+        let h1 = hub.clone();
+        let h2 = hub.clone();
+        let b = bob.clone();
+        let a = ann.clone();
+        let m1 = mid.clone();
+        let m2 = mid.clone();
+        let (cr, dr) = tokio::join!(
+            tokio::spawn(async move { cancel(&h1, &b, &m1).await }),
+            tokio::spawn(async move {
+                post(&h2, &a, "/api/receipts", json!({ "receipts": [{ "id": m2, "state": "delivered", "at": "2026-12-06T12:00:01.000Z", "read_receipts": false }] })).await
+            })
+        );
+        let (cr, dr) = (cr.unwrap(), dr.unwrap());
+        assert_eq!(dr.code(), 200, "{}", dr.text());
+        let recorded = dr.json()["recorded"].as_i64().unwrap();
+        let exists = sql.query_opt("SELECT delivered_at FROM messages WHERE id = $1", &[&mid]).await.unwrap();
+        match (cr.code(), recorded) {
+            (200, 0) => {
+                assert!(exists.is_none(), "cancel won so row must be gone ({mid})");
+                cancel_wins += 1;
+            }
+            (409, 1) => {
+                assert_eq!(cr.json()["reason"], json!("already_delivered"));
+                assert_eq!(cr.json()["detail"], json!("Already delivered, so it can't be unsent"));
+                assert!(exists.and_then(|r| r.get::<_, Option<String>>(0)).is_some(), "delivered won so delivered_at must be set ({mid})");
+                deliv_wins += 1;
+            }
+            other => panic!("non-atomic cancel-vs-delivered(no-rr) outcome for {mid}: {other:?} cancel={} deliv={}", cr.text(), dr.text()),
+        }
+    }
+    println!("  ok  cancel-vs-delivered(no-rr) race: 20/20 atomic (cancel_wins={cancel_wins}, deliv_wins={deliv_wins})");
+
+    // Race 3: cancel vs legacy /api/poll
+    let (mut cancel_wins, mut poll_wins) = (0usize, 0usize);
+    for i in 0..20 {
+        let mid = format!("race-poll-{i}");
+        assert_eq!(send_msg(&hub, &bob, &org.0, &mid, "race poll").await.code(), 200);
+        let h1 = hub.clone();
+        let h2 = hub.clone();
+        let b = bob.clone();
+        let o = org.clone();
+        let m1 = mid.clone();
+        let (cr, pr) = tokio::join!(
+            tokio::spawn(async move { cancel(&h1, &b, &m1).await }),
+            tokio::spawn(async move { post(&h2, &o, "/api/poll?wait=0", json!({})).await })
+        );
+        let (cr, pr) = (cr.unwrap(), pr.unwrap());
+        assert_eq!(pr.code(), 200, "{}", pr.text());
+        let pulled = pr.json()["messages"].as_array().unwrap().iter().any(|m| m["id"] == mid);
+        let exists = sql.query_opt("SELECT 1 FROM messages WHERE id = $1", &[&mid]).await.unwrap();
+        match (cr.code(), pulled) {
+            (200, false) => {
+                assert!(exists.is_none(), "cancel won so row must be gone ({mid})");
+                cancel_wins += 1;
+            }
+            (409, true) => {
+                assert_eq!(cr.json()["reason"], json!("already_delivered"));
+                assert!(exists.is_some(), "poll won so row must stay ({mid})");
+                // ack so it doesn't show up in the next round's poll
+                let _ = post(&hub, &org, "/api/ack", json!({ "ids": [mid] })).await;
+                poll_wins += 1;
+            }
+            other => panic!("non-atomic cancel-vs-poll outcome for {mid}: {other:?} cancel={} poll={}", cr.text(), pr.text()),
+        }
+    }
+    println!("  ok  cancel-vs-poll race: 20/20 atomic (cancel_wins={cancel_wins}, poll_wins={poll_wins})");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn cancel_attachments_long_body_threads_poll_and_push() {
+    let pg = TestPg::start();
+    let url = pg.fresh_db("hubcsall").await;
+    let data = std::env::temp_dir().join(format!("orgtree-hub-cs-all-{}", token_hex16()));
+    std::fs::create_dir_all(&data).unwrap();
+    let hub = hub(&url, &data, &[]).await;
+    let sql = sql_client(&url).await;
+    tokio::spawn(presence_loop(hub.clone()));
+
+    let ann = register(&hub, "ann", "person").await;
+    let bob = register(&hub, "bob", "person").await;
+    let org = register(&hub, "orgrecv", "agent/org").await;
+
+    // 1. Attachments + long body (> 64 KiB body_part) + attachment copy survival
+    let up = Call::new("POST", "/api/attachments?name=secret.bin")
+        .auth(pair(&bob.0, &bob.1))
+        .content(b"top secret bytes".to_vec())
+        .send(&hub)
+        .await;
+    assert_eq!(up.code(), 200, "{}", up.text());
+    let aid = up.json()["id"].as_str().unwrap().to_string();
+    let copy = post(&hub, &bob, "/api/attachments/copy", json!({ "from": aid })).await;
+    assert_eq!(copy.code(), 200, "{}", copy.text());
+    let copy_id = copy.json()["id"].as_str().unwrap().to_string();
+
+    let long_body = "x".repeat(70 * 1024);
+    let r = post(&hub, &bob, "/api/send", json!({ "id": "m-files", "to": ann.0, "body": long_body, "attachments": [aid] })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let body_part: String = sql.query_one("SELECT body_part FROM messages WHERE id = 'm-files'", &[]).await.unwrap().get(0);
+    let att_path = data.join("blobs").join(&aid);
+    let part_path = data.join("blobs").join(&body_part);
+    assert!(att_path.exists() && part_path.exists());
+
+    assert_eq!(cancel(&hub, &bob, "m-files").await.code(), 200);
+    assert!(!att_path.exists(), "attachment blob must be removed on cancel");
+    assert!(!part_path.exists(), "long body blob must be removed on cancel");
+    assert_eq!(get(&hub, &bob, &format!("/api/attachments/{aid}")).await.code(), 404);
+    assert_eq!(get(&hub, &ann, &format!("/api/attachments/{aid}")).await.code(), 404);
+    assert_eq!(get(&hub, &bob, "/api/messages/m-files/body").await.code(), 404);
+    // Copied attachment is unaffected
+    let dl = get(&hub, &bob, &format!("/api/attachments/{copy_id}")).await;
+    assert_eq!(dl.code(), 200);
+    assert_eq!(dl.body.as_ref(), b"top secret bytes");
+
+    // 2. Threads: cancel drops thread message, updates unread & last, keeps thread open
+    assert_eq!(post(&hub, &bob, "/api/threads", json!({ "with": ann.0, "thread": "plans" })).await.code(), 200);
+    assert_eq!(post(&hub, &bob, "/api/threads/send", json!({ "id": "t1", "to": ann.0, "body": "first", "thread_id": "plans" })).await.code(), 200);
+    assert_eq!(post(&hub, &bob, "/api/threads/send", json!({ "id": "t2", "to": ann.0, "body": "oops", "thread_id": "plans" })).await.code(), 200);
+    assert_eq!(cancel(&hub, &bob, "t2").await.code(), 200);
+    let tl = get(&hub, &ann, &format!("/api/threads?with={}", bob.0)).await.json();
+    assert_eq!(tl["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(tl["threads"][0]["state"], json!("open"));
+    assert_eq!(tl["threads"][0]["unread"], json!(1));
+    assert_eq!(tl["threads"][0]["last"]["id"], json!("t1"));
+    assert_eq!(cancel(&hub, &bob, "t1").await.code(), 200);
+    let tl = get(&hub, &ann, &format!("/api/threads?with={}", bob.0)).await.json();
+    assert_eq!(tl["threads"][0]["state"], json!("open"));
+    assert_eq!(tl["threads"][0]["unread"], json!(0));
+    assert_eq!(tl["threads"][0]["last"], Value::Null);
+
+    // 3. Legacy /api/poll custody (Orgtree 4.9.0 / hubtool.py): before poll cancels, after poll refuses 409
+    assert_eq!(send_msg(&hub, &bob, &org.0, "org-pre", "before org polls").await.code(), 200);
+    assert_eq!(cancel(&hub, &bob, "org-pre").await.code(), 200);
+    let p0 = post(&hub, &org, "/api/poll?wait=0", json!({})).await.json();
+    assert!(p0["messages"].as_array().unwrap().is_empty(), "cancelled msg reached poll: {p0}");
+
+    assert_eq!(send_msg(&hub, &bob, &org.0, "org-pulled", "org pulled me").await.code(), 200);
+    let p1 = post(&hub, &org, "/api/poll?wait=0", json!({})).await.json();
+    assert_eq!(p1["messages"].as_array().unwrap().len(), 1);
+    let r = cancel(&hub, &bob, "org-pulled").await;
+    assert_eq!(r.code(), 409, "cancel after /api/poll must refuse: {}", r.text());
+    assert_eq!(r.json()["reason"], json!("already_delivered"));
+    assert_eq!(r.json()["detail"], json!("Already delivered, so it can't be unsent"));
+
+    // 4. UnifiedPush wake queued on cancel
+    assert_eq!(post(&hub, &ann, "/api/sync", json!({ "device_id": "phone", "wait": 0 })).await.code(), 200);
+    // Insert a UnifiedPush row directly in DB (avoiding external DNS) so we can observe pending increment on cancel
+    let sub_key = vec![7u8; 65];
+    let sub_auth = vec![9u8; 16];
+    sql.execute(
+        "INSERT INTO device_push (slug, device_id, registration, endpoint, p256dh, auth, destination, pending, next_attempt, kind)
+         VALUES ($1, 'phone', 'reg1', 'https://push.example/sub', $2, $3, 'dest1', 0, NULL, 'unifiedpush')",
+        &[&ann.0, &sub_key, &sub_auth],
+    )
+    .await
+    .unwrap();
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-up", "wake me").await.code(), 200);
+    sql.execute("UPDATE device_push SET pending = 0, next_attempt = NULL WHERE slug = $1", &[&ann.0]).await.unwrap();
+    assert_eq!(cancel(&hub, &bob, "m-up").await.code(), 200);
+    let row = sql.query_one("SELECT pending, next_attempt IS NOT NULL FROM device_push WHERE slug = $1", &[&ann.0]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1, "UnifiedPush pending should bump on cancel");
+    assert!(row.get::<_, bool>(1), "UnifiedPush next_attempt should be armed on cancel");
+
+    let _ = std::fs::remove_dir_all(&data);
+}

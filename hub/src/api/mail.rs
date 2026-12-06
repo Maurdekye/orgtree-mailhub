@@ -732,15 +732,27 @@ async fn poll_check(
     asked: Option<&[(String, i64)]>,
 ) -> ApiResult<(Vec<Value>, Vec<(String, Value)>, Vec<(String, crate::threads::News)>)> {
     let c = hub.db.get().await?;
-    // v2.7.0: `thread` in the envelope, for a poll that asked
+    // v2.7.0: `thread` in the envelope, for a poll that asked.
+    // v2.9.0 (`cancel_send`): lock queued rows in message order (`ORDER BY n FOR UPDATE`)
+    // and stamp `polled_at` atomically so `/api/poll` and `POST /api/messages/{id}/cancel`
+    // serialize cleanly; once a legacy poll client pulls a message, cancel refuses.
     let thread_col = if asked.is_some() { format!(", {}", thread_name("messages")) } else { String::new() };
     let msgs = db::query(
         &c,
         &format!(
-            "SELECT {ENVELOPE_COLS}{thread_col} FROM messages WHERE state = 'queued' AND to_slug = ANY($1)
-             ORDER BY received_at, n LIMIT {POLL_BATCH}"
+            "WITH due AS (
+                SELECT n FROM messages WHERE state = 'queued' AND to_slug = ANY($1)
+                 ORDER BY received_at, n LIMIT {POLL_BATCH}),
+              locked AS (
+                SELECT n AS ln FROM messages WHERE n IN (SELECT n FROM due) AND state = 'queued'
+                 ORDER BY n FOR UPDATE),
+              updated AS (
+                UPDATE messages SET polled_at = COALESCE(polled_at, $2)
+                  FROM locked WHERE messages.n = locked.ln AND messages.state = 'queued'
+                RETURNING {ENVELOPE_COLS}{thread_col})
+             SELECT * FROM updated ORDER BY received_at, n"
         ),
-        &[&slugs],
+        &[&slugs, &clock::now()],
     )
     .await?;
     // claimed and marked pushed in one statement: two parked polls for the
@@ -925,7 +937,7 @@ pub async fn ack(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         &c,
         "WITH due AS (
             SELECT n FROM messages WHERE id = ANY($2) AND state = 'queued' AND to_slug = ANY($3) ORDER BY n FOR UPDATE)
-         UPDATE messages m SET state = 'fetched', fetched_at = $1, receipts_pushed = false
+         UPDATE messages m SET state = 'fetched', fetched_at = $1, polled_at = COALESCE(m.polled_at, $1), receipts_pushed = false
            FROM due WHERE m.n = due.n AND m.state = 'queued'
          RETURNING m.from_slug",
         &[&clock::now(), &ids, &slugs],
@@ -1185,6 +1197,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         if taken {
             return refuse(StatusCode::CONFLICT, "this message id is already used by another message");
         }
+        // v2.9.0 (`cancel_send`): a late send retry never resurrects a cancelled message
+        if db::query_opt(&tx, "SELECT 1 FROM cancelled_messages WHERE id = $1", &[&mid]).await?.is_some() {
+            return refuse(StatusCode::CONFLICT, "this message was unsent");
+        }
         // G8: the limit bounds one message, its body and files together
         let Ok(limit) = crate::blobs::attachment_limit(&hub.cfg) else {
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "attachment limit configuration is invalid");
@@ -1411,7 +1427,12 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let mut senders: Vec<String> = Vec::new();
     let mut recipients: Vec<String> = Vec::new();
     let mut changed: Vec<(String, i64)> = Vec::new();
-    let mut todo: Vec<(String, &str, String, bool)> = Vec::new();
+    enum ReceiptKind {
+        Delivered { no_rr: bool },
+        Read,
+        Seen,
+    }
+    let mut todo: Vec<(String, ReceiptKind, String)> = Vec::new();
     for r in &items {
         let Value::Object(r) = r else { return crash("receipts: an entry is not an object") };
         let mid = str_field(r, "id");
@@ -1419,35 +1440,75 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             continue; // matches no stored message
         }
         let state = str_field(r, "state");
-        let sql = match state.as_str() {
+        let kind = match state.as_str() {
             "delivered" => {
-                "UPDATE messages SET delivered_at = $1, receipts_pushed = false
-                  WHERE id = $2 AND delivered_at IS NULL AND to_slug = ANY($3)
-                  RETURNING from_slug, to_slug, n, sender_deleted_at IS NULL, recipient_deleted_at IS NULL"
+                // v2.9.0 (`cancel_send`): when the recipient has read receipts
+                // OFF at delivery (`read_receipts: false`), record that so the
+                // cancel window ends at delivery without any read oracle.
+                let no_rr = matches!(r.get("read_receipts"), Some(Value::Bool(false)));
+                ReceiptKind::Delivered { no_rr }
             }
-            "read" => {
-                "UPDATE messages SET read_at = $1, receipts_pushed = false
-                  WHERE id = $2 AND read_at IS NULL AND to_slug = ANY($3)
-                  RETURNING from_slug, to_slug, n, sender_deleted_at IS NULL, recipient_deleted_at IS NULL"
-            }
-            // the sender is not told: its change is never logged (`false`)
-            "seen" => {
-                "UPDATE messages SET seen_at = $1
-                  WHERE id = $2 AND seen_at IS NULL AND read_at IS NULL AND to_slug = ANY($3)
-                  RETURNING from_slug, to_slug, n, false, recipient_deleted_at IS NULL"
-            }
+            "read" => ReceiptKind::Read,
+            "seen" => ReceiptKind::Seen,
             _ => continue,
         };
         let at = pg_text(get_or(r, "at").map(py_str).unwrap_or_else(clock::now_iso));
-        todo.push((mid, sql, at, state == "seen"));
+        todo.push((mid, kind, at));
     }
     // every row these receipts can touch is locked first, in message order
     // (the order every writer of message rows takes them in), so two devices
-    // of one reader, or a receipt and a delete, cannot deadlock
+    // of one reader, or a receipt and a delete/cancel, cannot deadlock
     let ids: Vec<&str> = todo.iter().map(|t| t.0.as_str()).collect();
     db::query(&tx, "SELECT n FROM messages WHERE id = ANY($1) AND to_slug = ANY($2) ORDER BY n FOR UPDATE", &[&ids, &slugs]).await?;
-    for (mid, sql, at, private) in &todo {
-        let rows = db::query(&tx, sql, &[at, mid, &slugs]).await?;
+    for (mid, kind, at) in &todo {
+        let (rows, private) = match *kind {
+            ReceiptKind::Delivered { no_rr } => {
+                let rows = db::query(
+                    &tx,
+                    "UPDATE messages SET delivered_at = $1, delivered_no_read_receipts = $4, receipts_pushed = false
+                      WHERE id = $2 AND delivered_at IS NULL AND to_slug = ANY($3)
+                      RETURNING from_slug, to_slug, n, sender_deleted_at IS NULL, recipient_deleted_at IS NULL",
+                    &[at, mid, &slugs, &no_rr],
+                )
+                .await?;
+                if rows.is_empty() && no_rr {
+                    // A second device of the recipient with read receipts OFF
+                    // latches `delivered_no_read_receipts` silently (no sender
+                    // wake or change log entry).
+                    db::execute(
+                        &tx,
+                        "UPDATE messages SET delivered_no_read_receipts = true
+                          WHERE id = $1 AND to_slug = ANY($2) AND delivered_at IS NOT NULL AND NOT delivered_no_read_receipts",
+                        &[mid, &slugs],
+                    )
+                    .await?;
+                }
+                (rows, false)
+            }
+            ReceiptKind::Read => {
+                let rows = db::query(
+                    &tx,
+                    "UPDATE messages SET read_at = $1, receipts_pushed = false
+                      WHERE id = $2 AND read_at IS NULL AND to_slug = ANY($3)
+                      RETURNING from_slug, to_slug, n, sender_deleted_at IS NULL, recipient_deleted_at IS NULL",
+                    &[at, mid, &slugs],
+                )
+                .await?;
+                (rows, false)
+            }
+            // the sender is not told: its change is never logged (`false`)
+            ReceiptKind::Seen => {
+                let rows = db::query(
+                    &tx,
+                    "UPDATE messages SET seen_at = $1
+                      WHERE id = $2 AND seen_at IS NULL AND read_at IS NULL AND to_slug = ANY($3)
+                      RETURNING from_slug, to_slug, n, false, recipient_deleted_at IS NULL",
+                    &[at, mid, &slugs],
+                )
+                .await?;
+                (rows, true)
+            }
+        };
         recorded += rows.len();
         for row in &rows {
             let (from, to, n): (String, String, i64) = (row.get(0), row.get(1), row.get(2));

@@ -300,6 +300,7 @@ enum Route {
     Directory,
     History,
     DeleteMessage,
+    CancelMessage,
     MessageBody,
     DeleteConversation,
     UploadStart,
@@ -410,13 +411,17 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
                 (Download, Method::GET)
             } else if let Some(id) = p.strip_prefix("/api/messages/") {
                 // a message id is the client's: everything after the prefix
-                // (G6: `.../body` read with GET is the message's whole body)
+                // (G6: `.../body` read with GET is the message's whole body;
+                // v2.9.0: `.../cancel` with POST cancels an unread sent message)
                 if id.is_empty() {
                     return None;
                 }
                 match id.strip_suffix("/body") {
                     Some(mid) if !mid.is_empty() && *method == Method::GET => (MessageBody, Method::GET),
-                    _ => (DeleteMessage, Method::DELETE),
+                    _ => match id.strip_suffix("/cancel") {
+                        Some(mid) if !mid.is_empty() && *method != Method::DELETE => (CancelMessage, Method::POST),
+                        _ => (DeleteMessage, Method::DELETE),
+                    },
                 }
             } else if let Some(with) = p.strip_prefix("/api/conversations/") {
                 if with.is_empty() || with.contains('/') {
@@ -588,6 +593,10 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
             let id = req.path.strip_prefix("/api/messages/").unwrap_or_default().to_string();
             history::delete_message(hub, req, &id).await
         }
+        Route::CancelMessage => {
+            let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/cancel")).unwrap_or_default().to_string();
+            history::cancel_message(hub, req, &id).await
+        }
         Route::MessageBody => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/body")).unwrap_or_default().to_string();
             files::message_body(hub, req, &id).await
@@ -642,5 +651,9 @@ mod tests {
         assert_eq!(route(&Method::POST, "/api/threads/send"), Some(Ok(Route::ThreadsSend)));
         assert_eq!(route(&Method::GET, "/api/threads/send"), Some(Err("POST")));
         assert_eq!(route(&Method::POST, "/api/threads/other"), None);
+        // v2.9.0
+        assert_eq!(route(&Method::POST, "/api/messages/abc/cancel"), Some(Ok(Route::CancelMessage)));
+        assert_eq!(route(&Method::GET, "/api/messages/abc/cancel"), Some(Err("POST")));
+        assert_eq!(route(&Method::DELETE, "/api/messages/abc/cancel"), Some(Ok(Route::DeleteMessage)));
     }
 }

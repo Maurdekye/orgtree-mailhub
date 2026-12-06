@@ -114,6 +114,48 @@ pub async fn log_deletions(tx: &impl GenericClient, slug: &str, gone: &[(i64, St
     Ok(())
 }
 
+/// A sender cancelled an unread message (v2.9.0, `cancel_send`): write deletion
+/// tombstones to the sender's change log (plain, identical to self-delete) and,
+/// when `notify_recipient` is true and `to_slug != from_slug`, to the recipient's
+/// change log (carrying `deleted_from` and optional `deleted_thread` so lazy-history
+/// clients can decrement `old_unread`). Call LAST in the transaction: locks
+/// `mailbox_heads` in sorted slug order.
+#[tracing::instrument(level = "debug", skip(tx), err(level = "debug", Debug))]
+pub async fn log_cancel_deletions(
+    tx: &impl GenericClient,
+    from_slug: &str,
+    to_slug: &str,
+    n: i64,
+    id: &str,
+    notify_recipient: bool,
+    thread_name: Option<&str>,
+) -> Result<(), tokio_postgres::Error> {
+    let mut heads = vec![from_slug.to_string()];
+    if notify_recipient && to_slug != from_slug {
+        heads.push(to_slug.to_string());
+    }
+    lock_heads(tx, heads).await?;
+    let from_gone = [(n, id.to_string())];
+    log_deletions(tx, from_slug, &from_gone).await?;
+    if notify_recipient && to_slug != from_slug {
+        db::execute(
+            tx,
+            "WITH head AS (
+                INSERT INTO mailbox_heads (slug, seq) VALUES ($1, 1)
+                ON CONFLICT (slug) DO UPDATE SET seq = mailbox_heads.seq + 1
+                RETURNING seq)
+             INSERT INTO mailbox_log (slug, seq, message_n, deleted_id, deleted_from, deleted_thread)
+             VALUES ($1, (SELECT seq FROM head), $2, $3, $4, $5)
+             ON CONFLICT (slug, message_n) DO UPDATE
+               SET seq = EXCLUDED.seq, deleted_id = EXCLUDED.deleted_id,
+                   deleted_from = EXCLUDED.deleted_from, deleted_thread = EXCLUDED.deleted_thread",
+            &[&to_slug, &n, &id, &from_slug, &thread_name],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// The roster is about to change: order this transaction's change after
 /// every earlier one (see `db::ROSTER_LOCK`).
 pub async fn roster_lock(tx: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
@@ -482,7 +524,7 @@ async fn sync_check(hub: &Hub, slug: &str, viewer_fp: &str, cur: Cursor, threads
     let rows = db::query(
         &c,
         &format!(
-            "SELECT l.seq AS log_seq, l.deleted_id, m.sender_deleted_at, m.recipient_deleted_at, {ENVELOPE_COLS}, {}{thread_col}
+            "SELECT l.seq AS log_seq, l.deleted_id, l.deleted_from, l.deleted_thread, m.sender_deleted_at, m.recipient_deleted_at, {ENVELOPE_COLS}, {}{thread_col}
                FROM mailbox_log l LEFT JOIN messages m ON m.n = l.message_n
               WHERE l.slug = $1 AND l.seq > $2 ORDER BY l.seq LIMIT {}",
             crate::translate::columns("m"),
@@ -496,9 +538,20 @@ async fn sync_check(hub: &Hub, slug: &str, viewer_fp: &str, cur: Cursor, threads
     let mut changes = Vec::new();
     for r in rows.iter().take(SYNC_BATCH) {
         to.mail = r.get("log_seq");
-        // G4: this address deleted its copy (the row may be gone by now)
+        // G4 / v2.9.0: this address deleted its copy, or the sender cancelled it
         if let Some(id) = r.get::<_, Option<String>>("deleted_id") {
-            changes.push(json!({ "type": "deleted", "id": id }));
+            let mut ev = serde_json::Map::new();
+            ev.insert("type".into(), json!("deleted"));
+            ev.insert("id".into(), json!(id));
+            if let Some(df) = r.get::<_, Option<String>>("deleted_from") {
+                ev.insert("from".into(), json!(df));
+            }
+            if threads_after.is_some() {
+                if let Some(dt) = r.get::<_, Option<String>>("deleted_thread") {
+                    ev.insert("thread".into(), json!(dt));
+                }
+            }
+            changes.push(Value::Object(ev));
             continue;
         }
         // a message the retention sweep took between the two reads

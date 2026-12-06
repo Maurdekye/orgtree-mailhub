@@ -107,6 +107,9 @@ struct Web {
     /// the browser can open a thread (`threads: true`, v2.7.0): only then
     /// does a notification name one
     threads: bool,
+    /// the browser's service worker supports clear/silent retraction pushes
+    /// (`cancel_send: true`, v2.9.0): older browsers would show a fallback notice
+    cancel_send: bool,
 }
 
 /// tokio-postgres logs parameters at DEBUG even though our SQL wrapper does
@@ -303,6 +306,11 @@ fn subscription(body: &serde_json::Map<String, Value>) -> Result<Subscription, &
                 Some(Value::Bool(on)) => *on,
                 Some(_) => return Err("threads must be true or false"),
             },
+            cancel_send: match body.get("cancel_send") {
+                None => false,
+                Some(Value::Bool(on)) => *on,
+                Some(_) => return Err("cancel_send must be true or false"),
+            },
         }),
         Some(_) => return Err("kind must be unifiedpush or webpush"),
     };
@@ -448,9 +456,9 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
             // from before the registration is not announced. The same
             // subscription registered again keeps what it has announced.
             "INSERT INTO device_push (slug, device_id, registration, endpoint, p256dh, auth, next_attempt, destination,
-                                      kind, vapid, navigate, preview, notified_until, threads)
+                                      kind, vapid, navigate, preview, notified_until, threads, cancel_send)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                     CASE WHEN $9 = 'webpush' THEN (SELECT COALESCE(max(n), 0) FROM messages) END, $13)
+                     CASE WHEN $9 = 'webpush' THEN (SELECT COALESCE(max(n), 0) FROM messages) END, $13, $14)
              ON CONFLICT (slug, device_id) DO UPDATE SET
                registration = CASE WHEN (device_push.endpoint, device_push.p256dh, device_push.auth, device_push.kind, device_push.vapid)
                  IS DISTINCT FROM (EXCLUDED.endpoint, EXCLUDED.p256dh, EXCLUDED.auth, EXCLUDED.kind, EXCLUDED.vapid)
@@ -463,7 +471,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                  THEN device_push.notified_until ELSE EXCLUDED.notified_until END,
                endpoint = EXCLUDED.endpoint, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth,
                kind = EXCLUDED.kind, vapid = EXCLUDED.vapid, navigate = EXCLUDED.navigate, preview = EXCLUDED.preview,
-               threads = EXCLUDED.threads,
+               threads = EXCLUDED.threads, cancel_send = EXCLUDED.cancel_send,
                destination = EXCLUDED.destination, attempts = 0",
             &[
                 &slug,
@@ -479,6 +487,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                 &s.web.as_ref().map(|w| &w.navigate),
                 &s.web.as_ref().is_none_or(|w| w.preview),
                 &s.web.as_ref().is_some_and(|w| w.threads),
+                &s.web.as_ref().is_some_and(|w| w.cancel_send),
             ],
         )
         .await?;
@@ -520,6 +529,56 @@ pub async fn hurry(c: &impl GenericClient, slug: &str) -> Result<(), tokio_postg
     Ok(())
 }
 
+/// Called in the cancel-send transaction, before mailbox head locks (v2.9.0):
+/// wakes UnifiedPush apps so they sync and drop the cancelled row, and queues
+/// a silent replacement or clear push for browsers that registered
+/// `cancel_send: true` and had already announced `msg_n`.
+pub async fn queue_cancel(
+    tx: &impl GenericClient,
+    slug: &str,
+    msg_n: i64,
+    from_slug: &str,
+    thread: Option<&str>,
+) -> Result<(), tokio_postgres::Error> {
+    let now = clock::now();
+    db::execute(
+        tx,
+        "UPDATE device_push SET pending = pending + 1,
+           next_attempt = COALESCE(next_attempt, GREATEST($2::timestamptz, last_sent + interval '5 seconds')),
+           attempts = CASE WHEN next_attempt IS NULL THEN 0 ELSE attempts END
+         WHERE slug = $1 AND kind <> 'webpush'",
+        &[&slug, &now],
+    )
+    .await?;
+    let entry = json!({ "from": from_slug, "thread": thread });
+    db::execute(
+        tx,
+        "UPDATE device_push
+            SET pending = pending + 1,
+                retract_seq = retract_seq + 1,
+                retract_pending = (
+                  SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb)
+                    FROM (
+                      SELECT elem FROM (
+                        SELECT elem, ord FROM jsonb_array_elements(COALESCE(device_push.retract_pending, '[]'::jsonb)) WITH ORDINALITY AS t(elem, ord)
+                        UNION ALL
+                        SELECT $4::jsonb, 999999
+                      ) u
+                      GROUP BY elem
+                      ORDER BY max(ord) DESC
+                      LIMIT 20
+                    ) trimmed
+                ),
+                next_attempt = COALESCE(next_attempt, GREATEST($2::timestamptz, last_sent + interval '5 seconds')),
+                attempts = CASE WHEN next_attempt IS NULL THEN 0 ELSE attempts END
+          WHERE slug = $1 AND kind = 'webpush' AND cancel_send
+            AND notified_until IS NOT NULL AND notified_until >= $3",
+        &[&slug, &now, &msg_n, &entry],
+    )
+    .await?;
+    Ok(())
+}
+
 struct Wake {
     slug: String,
     device: String,
@@ -530,6 +589,9 @@ struct Wake {
     subscription: Subscription,
     /// A browser's row: the newest message it has announced (`messages.n`).
     notified_until: Option<i64>,
+    /// Retraction targets queued by cancelled messages that this browser had already announced.
+    retract_pending: Option<Value>,
+    retract_seq: i64,
 }
 
 /// Lease a small batch, then release the DB connection before any HTTP.
@@ -543,7 +605,8 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
              AND (d.active_until IS NULL OR d.active_until <= $1) AND NOT (p.destination = ANY($3))
              -- an app decides for itself whether another device is in use; a
              -- browser cannot (it is not running), so its push is held here
-             AND (p.kind <> 'webpush' OR NOT EXISTS (SELECT 1 FROM devices o
+             -- (except a cancel retraction, which quietly updates/clears an older alert)
+             AND (p.kind <> 'webpush' OR p.retract_pending IS NOT NULL OR NOT EXISTS (SELECT 1 FROM devices o
                     WHERE o.slug = p.slug AND o.revoked_at IS NULL AND o.active_until > $1))
            ORDER BY p.destination, p.next_attempt, p.slug, p.device_id),
          due AS (SELECT p.slug, p.device_id FROM device_push p JOIN candidates c USING (slug, device_id)
@@ -551,7 +614,7 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
          UPDATE device_push p SET next_attempt = $1::timestamptz + interval '60 seconds', last_attempt = $1
            FROM due WHERE p.slug = due.slug AND p.device_id = due.device_id
          RETURNING p.slug, p.device_id, p.registration, p.pending, p.attempts, p.endpoint, p.p256dh, p.auth, p.destination,
-                   p.vapid, p.navigate, p.preview, p.notified_until, p.threads",
+                   p.vapid, p.navigate, p.preview, p.notified_until, p.threads, p.cancel_send, p.retract_pending, p.retract_seq",
         &[&clock::now(), &(slots as i64), &busy],
     )
     .await?;
@@ -569,11 +632,19 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
                 p256dh: r.get(6),
                 auth: r.get(7),
                 web: match (r.get::<_, Option<Vec<u8>>>(9), r.get::<_, Option<String>>(10)) {
-                    (Some(vapid), Some(navigate)) => Some(Web { vapid, navigate, preview: r.get(11), threads: r.get(13) }),
+                    (Some(vapid), Some(navigate)) => Some(Web {
+                        vapid,
+                        navigate,
+                        preview: r.get(11),
+                        threads: r.get(13),
+                        cancel_send: r.get(14),
+                    }),
                     _ => None,
                 },
             },
             notified_until: r.get(12),
+            retract_pending: r.get(15),
+            retract_seq: r.get(16),
         })
         .collect())
 }
@@ -700,20 +771,171 @@ async fn deliver(s: &Subscription, hub: &Hub, notification: Option<&str>) -> Del
         .unwrap_or(Delivery::Retry)
 }
 
+/// Build a Web Push retraction payload for a browser that registered
+/// `cancel_send: true`: silently replaces the notification with remaining
+/// unread mail in that scope when any exists, or sends a `clear: true` payload
+/// with affected tags and updated `app_badge` (never any "Message cancelled" text).
+async fn retraction(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<String>> {
+    if !web.cancel_send {
+        return Ok(None);
+    }
+    let targets: Vec<(String, Option<String>)> = wake
+        .retract_pending
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let from = v.get("from").and_then(Value::as_str)?.to_string();
+                    let thread = v.get("thread").and_then(Value::as_str).map(str::to_string);
+                    Some((from, thread))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let c = hub.db.get().await?;
+    let unread: i64 = db::query_one(
+        &c,
+        "SELECT count(*) FROM (SELECT 1 FROM messages WHERE to_slug = $1 AND from_slug <> $1
+            AND read_at IS NULL AND seen_at IS NULL AND recipient_deleted_at IS NULL LIMIT 1000) unread",
+        &[&wake.slug],
+    )
+    .await?
+    .get(0);
+    if !web.preview {
+        if unread == 0 {
+            return Ok(Some(webpush::clear_payload(&["hc-new".to_string()], 0)));
+        }
+        let rows = db::query(
+            &c,
+            "SELECT m.n, m.from_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), COALESCE(t.body, m.body), m.attachments,
+                    (SELECT th.thread FROM threads th WHERE th.n = m.thread_n)
+               FROM messages m
+               LEFT JOIN identities i ON i.slug = m.from_slug
+               LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
+              WHERE m.to_slug = $1 AND m.from_slug <> $1
+                AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
+              ORDER BY m.n DESC LIMIT 50",
+            &[&wake.slug],
+        )
+        .await?;
+        let notes = rows_to_notes(&rows, web.threads);
+        if notes.is_empty() {
+            return Ok(Some(webpush::clear_payload(&["hc-new".to_string()], 0)));
+        }
+        return Ok(Some(webpush::payload_silent(&notes, &web.navigate, false, unread)));
+    }
+    let mut tags: Vec<String> = Vec::new();
+    let mut push_tag = |t: String| {
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
+    };
+    for (from, thread) in &targets {
+        push_tag(format!("hc-{from}"));
+        if web.threads {
+            if let Some(th) = thread {
+                push_tag(format!("hc-{from}/{th}"));
+            }
+        }
+    }
+    push_tag("hc-many".to_string());
+
+    if targets.len() == 1 {
+        let (from, thread) = &targets[0];
+        let rows = if web.threads {
+            if let Some(th) = thread {
+                db::query(
+                    &c,
+                    "SELECT m.n, m.from_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), COALESCE(t.body, m.body), m.attachments,
+                            (SELECT th.thread FROM threads th WHERE th.n = m.thread_n)
+                       FROM messages m
+                       LEFT JOIN identities i ON i.slug = m.from_slug
+                       LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
+                      WHERE m.to_slug = $1 AND m.from_slug = $2
+                        AND EXISTS (SELECT 1 FROM threads th WHERE th.n = m.thread_n AND th.thread = $3)
+                        AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
+                      ORDER BY m.n DESC LIMIT 50",
+                    &[&wake.slug, from, th],
+                )
+                .await?
+            } else {
+                db::query(
+                    &c,
+                    "SELECT m.n, m.from_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), COALESCE(t.body, m.body), m.attachments,
+                            (SELECT th.thread FROM threads th WHERE th.n = m.thread_n)
+                       FROM messages m
+                       LEFT JOIN identities i ON i.slug = m.from_slug
+                       LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
+                      WHERE m.to_slug = $1 AND m.from_slug = $2 AND m.thread_n IS NULL
+                        AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
+                      ORDER BY m.n DESC LIMIT 50",
+                    &[&wake.slug, from],
+                )
+                .await?
+            }
+        } else {
+            db::query(
+                &c,
+                "SELECT m.n, m.from_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), COALESCE(t.body, m.body), m.attachments,
+                        (SELECT th.thread FROM threads th WHERE th.n = m.thread_n)
+                   FROM messages m
+                   LEFT JOIN identities i ON i.slug = m.from_slug
+                   LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
+                  WHERE m.to_slug = $1 AND m.from_slug = $2
+                    AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
+                  ORDER BY m.n DESC LIMIT 50",
+                &[&wake.slug, from],
+            )
+            .await?
+        };
+        let notes = rows_to_notes(&rows, web.threads);
+        if !notes.is_empty() {
+            return Ok(Some(webpush::payload_silent(&notes, &web.navigate, true, unread)));
+        }
+    }
+    Ok(Some(webpush::clear_payload(&tags, unread)))
+}
+
+fn rows_to_notes(rows: &[tokio_postgres::Row], threads: bool) -> Vec<webpush::Note> {
+    rows.iter()
+        .map(|r| webpush::Note {
+            from: r.get(1),
+            name: r.get(2),
+            text: r.get(3),
+            files: r
+                .get::<_, Value>(4)
+                .as_array()
+                .map(|files| files.iter().filter_map(|f| f.get("name").and_then(Value::as_str).map(str::to_string)).collect())
+                .unwrap_or_default(),
+            thread: r.get::<_, Option<String>>(5).filter(|_| threads),
+        })
+        .collect()
+}
+
 /// One claimed wake, from what it says to its record.
 async fn handle(hub: &Hub, wake: &Wake) -> anyhow::Result<()> {
-    let (result, announced) = match &wake.subscription.web {
-        None => (deliver(&wake.subscription, hub, None).await, None),
-        Some(web) => match notification(hub, wake, web).await? {
-            None => (Delivery::Nothing, None),
-            Some((payload, newest)) => (deliver(&wake.subscription, hub, Some(&payload)).await, Some(newest)),
-        },
+    let (result, announced, retracted) = match &wake.subscription.web {
+        None => (deliver(&wake.subscription, hub, None).await, None, false),
+        Some(web) => {
+            let new_mail = notification(hub, wake, web).await?;
+            if let Some((payload, newest)) = new_mail {
+                (deliver(&wake.subscription, hub, Some(&payload)).await, Some(newest), false)
+            } else if let Some(payload) = retraction(hub, wake, web).await? {
+                (deliver(&wake.subscription, hub, Some(&payload)).await, None, true)
+            } else {
+                (Delivery::Nothing, None, false)
+            }
+        }
     };
-    finish(hub, wake, result, announced).await
+    finish(hub, wake, result, announced, retracted).await
 }
 
 /// `announced`: the newest message a browser's accepted push told of.
-async fn finish(hub: &Hub, wake: &Wake, result: Delivery, announced: Option<i64>) -> anyhow::Result<()> {
+async fn finish(hub: &Hub, wake: &Wake, result: Delivery, announced: Option<i64>, retracted: bool) -> anyhow::Result<()> {
     let c = hub.db.get().await?;
     let now = clock::now();
     match result {
@@ -732,21 +954,33 @@ async fn finish(hub: &Hub, wake: &Wake, result: Delivery, announced: Option<i64>
             .await?;
         }
         Delivery::Accepted => {
-            db::execute(
-                &c,
-                "UPDATE device_push SET last_sent = $5, attempts = 0, notified_until = COALESCE($6, notified_until),
-                   next_attempt = CASE WHEN pending = $4 THEN NULL ELSE $5::timestamptz + interval '5 seconds' END
-                 WHERE slug = $1 AND device_id = $2 AND registration = $3",
-                &[&wake.slug, &wake.device, &wake.registration, &wake.pending, &now, &announced],
-            )
-            .await?;
+            if retracted {
+                db::execute(
+                    &c,
+                    "UPDATE device_push SET last_sent = $5, attempts = 0,
+                       retract_pending = CASE WHEN retract_seq = $6 THEN NULL ELSE retract_pending END,
+                       next_attempt = CASE WHEN pending = $4 AND retract_seq = $6 THEN NULL ELSE $5::timestamptz + interval '5 seconds' END
+                     WHERE slug = $1 AND device_id = $2 AND registration = $3",
+                    &[&wake.slug, &wake.device, &wake.registration, &wake.pending, &now, &wake.retract_seq],
+                )
+                .await?;
+            } else {
+                db::execute(
+                    &c,
+                    "UPDATE device_push SET last_sent = $5, attempts = 0, notified_until = COALESCE($6, notified_until),
+                       next_attempt = CASE WHEN pending = $4 AND retract_pending IS NULL THEN NULL ELSE $5::timestamptz + interval '5 seconds' END
+                     WHERE slug = $1 AND device_id = $2 AND registration = $3",
+                    &[&wake.slug, &wake.device, &wake.registration, &wake.pending, &now, &announced],
+                )
+                .await?;
+            }
         }
         Delivery::Nothing => {
             // Mail that came meanwhile bumped `pending`: look again then.
             db::execute(
                 &c,
                 "UPDATE device_push SET attempts = 0,
-                   next_attempt = CASE WHEN pending = $4 THEN NULL ELSE $5::timestamptz + interval '5 seconds' END
+                   next_attempt = CASE WHEN pending = $4 AND retract_pending IS NULL THEN NULL ELSE $5::timestamptz + interval '5 seconds' END
                  WHERE slug = $1 AND device_id = $2 AND registration = $3",
                 &[&wake.slug, &wake.device, &wake.registration, &wake.pending, &now],
             )
