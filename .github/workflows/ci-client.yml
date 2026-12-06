@@ -1,0 +1,173 @@
+# Phase 1 CI for orgtree-mailhub-client (mailhub_client):
+#   native  — feature-matrix checks, example command_bot, rustdoc (-D warnings),
+#             hermetic unit/mock-hub tests (incl. wasm32 Fetch redirect spec),
+#             and real PostgreSQL 18 fixture_hub contract tests.
+#   wasm32  — cross-compile check for Hubchat Web (wasm32-unknown-unknown, default + no-default).
+#   android — cross-compile check for Android arm64 (aarch64-linux-android, default + no-default).
+#
+# Strictly read-only (no pushes, tags, releases, or image writes). Existing
+# server/image workflows (build-image.yml, ci-test-image.yml, release.yml,
+# release-image.yml) remain unchanged.
+name: ci-client
+
+on:
+  push:
+    branches: ['main', 'integ/**']
+    tags: ['client-v*']
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'client/**'
+      - 'hub/**'
+      - '.github/workflows/ci-client.yml'
+  workflow_dispatch:
+
+permissions: {contents: read}
+
+concurrency:
+  group: ci-client-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: Native check, docs, example & tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain info
+        run: rustc -Vv && cargo -V
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: client-native-ubuntu-24.04-${{ hashFiles('Cargo.lock') }}
+          restore-keys: client-native-ubuntu-24.04-
+
+      - name: Check native feature matrix and command_bot example
+        run: |
+          cargo check --locked -p orgtree-mailhub-client --all-features --all-targets
+          cargo check --locked -p orgtree-mailhub-client --no-default-features
+          cargo check --locked -p orgtree-mailhub-client --example command_bot
+
+      - name: Check rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps -p orgtree-mailhub-client --all-features
+
+      - name: Hermetic unit and mock-hub tests (no PostgreSQL)
+        run: cargo test --locked -p orgtree-mailhub-client --features mock-hub,pictures --lib --test unit_core --test unit_protocol
+
+      - name: Fixture hub contract tests against PostgreSQL 18
+        env:
+          HUB_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+        run: cargo test --locked -p orgtree-mailhub-client --features mock-hub,pictures --test fixture_hub
+
+  wasm32:
+    name: Cross-compile wasm32-unknown-unknown
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add wasm32-unknown-unknown target
+        run: |
+          rustup target add wasm32-unknown-unknown
+          rustc -Vv && cargo -V
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: client-wasm32-ubuntu-24.04-${{ hashFiles('Cargo.lock') }}
+          restore-keys: client-wasm32-ubuntu-24.04-
+
+      - name: Check wasm32-unknown-unknown (default and --no-default-features)
+        run: |
+          cargo check --locked -p orgtree-mailhub-client --target wasm32-unknown-unknown
+          cargo check --locked -p orgtree-mailhub-client --target wasm32-unknown-unknown --no-default-features
+
+  android:
+    name: Cross-compile aarch64-linux-android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      NDK_FALLBACK_VERSION: 27.3.13750724
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add aarch64-linux-android target
+        run: |
+          rustup target add aarch64-linux-android
+          rustc -Vv && cargo -V
+
+      - name: Resolve Android NDK clang toolchain
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            ndk="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            sdkm="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$sdkm" --licenses >/dev/null || true
+            "$sdkm" --install "ndk;$NDK_FALLBACK_VERSION" >/dev/null
+            ndk="${ANDROID_HOME}/ndk/$NDK_FALLBACK_VERSION"
+          fi
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc="$bin/aarch64-linux-android24-clang"
+          ar="$bin/llvm-ar"
+          [ -x "$cc" ] || { echo "::error::missing Android NDK clang at $cc"; exit 1; }
+          [ -x "$ar" ] || { echo "::error::missing Android NDK llvm-ar at $ar"; exit 1; }
+          echo "Using NDK at $ndk"
+          {
+            echo "CC_aarch64_linux_android=$cc"
+            echo "AR_aarch64_linux_android=$ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$cc"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: client-android-ubuntu-24.04-${{ hashFiles('Cargo.lock') }}
+          restore-keys: client-android-ubuntu-24.04-
+
+      - name: Check aarch64-linux-android (default and --no-default-features)
+        run: |
+          cargo check --locked -p orgtree-mailhub-client --target aarch64-linux-android
+          cargo check --locked -p orgtree-mailhub-client --target aarch64-linux-android --no-default-features
