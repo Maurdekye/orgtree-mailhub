@@ -1957,7 +1957,7 @@ either side, as though the message were never sent.
 POST /api/messages/{id}/cancel[?slug=]
 → 200 {"cancelled": true}
 → 200 {"cancelled": true, "already_cancelled": true}           (idempotent retry by sender)
-→ 409 {"detail": "Already read, so it can't be unsent", "reason": "already_read"}
+→ 409 {"detail": "Already read, so it can't be unsent", "reason": "already_read", "read_at": "<iso>", "now": <unix_ms>}
 → 409 {"detail": "Already delivered, so it can't be unsent", "reason": "already_delivered"}
 → 404 {"detail": "no such message"}                            (unknown id, non-sender, or sender already deleted it)
 ```

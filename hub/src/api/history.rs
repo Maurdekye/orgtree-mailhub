@@ -505,12 +505,14 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         return refuse(StatusCode::NOT_FOUND, "no such message");
     }
     let is_set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
-    if is_set(&read_at) {
+    if let Some(read_at) = read_at.as_deref().filter(|s| !s.is_empty()) {
         return Err(ApiError::Body(
             StatusCode::CONFLICT,
             json!({
                 "detail": "Already read, so it can't be unsent",
                 "reason": "already_read",
+                "read_at": read_at,
+                "now": clock::now().timestamp_millis(),
             }),
         ));
     }

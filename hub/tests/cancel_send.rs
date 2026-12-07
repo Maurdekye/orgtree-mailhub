@@ -1024,3 +1024,82 @@ async fn schema_25_migration_backfills_pre_25_tombstones_for_read_claims() {
     let _ = bob;
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[tokio::test]
+async fn cancel_already_read_returns_read_at_and_now_while_already_delivered_omits_read_at() {
+    let pg = TestPg::start();
+    let url = pg.fresh_db("hubcsreadat").await;
+    let data = std::env::temp_dir().join(format!("orgtree-hub-cs-readat-{}", token_hex16()));
+    std::fs::create_dir_all(&data).unwrap();
+    let hub = hub(&url, &data, &[]).await;
+    tokio::spawn(presence_loop(hub.clone()));
+
+    let ann = register(&hub, "ann", "person").await;
+    let bob = register(&hub, "bob", "person").await;
+
+    // 1. Explicit read receipt timestamp -> 409 already_read returns `read_at` and hub `now` (unix ms).
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-read-old", "read 90s ago").await.code(), 200);
+    let read_at_iso = "2026-12-06T12:00:05.123Z";
+    assert_eq!(
+        receipt(&hub, &ann, json!({ "id": "m-read-old", "state": "read", "at": read_at_iso })).await,
+        1
+    );
+    let r = cancel(&hub, &bob, "m-read-old").await;
+    assert_eq!(r.code(), 409, "{}", r.text());
+    let body = r.json();
+    assert_eq!(body["reason"], json!("already_read"));
+    assert_eq!(body["detail"], json!("Already read, so it can't be unsent"));
+    assert_eq!(body["read_at"], json!(read_at_iso), "409 already_read must return read_at: {body}");
+    let hub_now_ms = body["now"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("409 already_read must return numeric hub `now` (unix ms): {body}"));
+    let read_ms = chrono::DateTime::parse_from_rfc3339(read_at_iso).unwrap().timestamp_millis();
+    assert!(hub_now_ms > read_ms + 60_000, "hub `now` ({hub_now_ms}) must reflect current hub clock past {read_ms}");
+
+    // 2. Atomic claim read without client `at` (hub stamps `read_at`) -> 409 already_read returns `read_at` + `now`.
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-read-claim", "claimed now").await.code(), 200);
+    let claim_r = post(
+        &hub,
+        &ann,
+        "/api/receipts",
+        json!({ "claim": true, "receipts": [{ "id": "m-read-claim", "state": "read" }] }),
+    )
+    .await;
+    assert_eq!(claim_r.code(), 200, "{}", claim_r.text());
+    let r_claim = cancel(&hub, &bob, "m-read-claim").await;
+    assert_eq!(r_claim.code(), 409, "{}", r_claim.text());
+    let body_claim = r_claim.json();
+    assert_eq!(body_claim["reason"], json!("already_read"));
+    let claim_read_at = body_claim["read_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("claim-read 409 must include RFC3339 read_at: {body_claim}"));
+    let claim_read_ms = chrono::DateTime::parse_from_rfc3339(claim_read_at)
+        .expect("read_at must parse as RFC3339")
+        .timestamp_millis();
+    let claim_now_ms = body_claim["now"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("claim-read 409 must include numeric `now`: {body_claim}"));
+    assert!(
+        claim_now_ms >= claim_read_ms && claim_now_ms - claim_read_ms <= 60_000,
+        "fresh claim read_at ({claim_read_ms}) vs now ({claim_now_ms}) must be within 60 s"
+    );
+
+    // 3. `already_delivered` (read receipts OFF, unread) must NOT return `read_at`.
+    assert_eq!(send_msg(&hub, &bob, &ann.0, "m-deliv-norr", "delivered no rr").await.code(), 200);
+    assert_eq!(
+        receipt(
+            &hub,
+            &ann,
+            json!({ "id": "m-deliv-norr", "state": "delivered", "at": "2026-12-06T12:00:00.000Z", "read_receipts": false }),
+        )
+        .await,
+        1
+    );
+    let r_deliv = cancel(&hub, &bob, "m-deliv-norr").await;
+    assert_eq!(r_deliv.code(), 409, "{}", r_deliv.text());
+    let body_deliv = r_deliv.json();
+    assert_eq!(body_deliv["reason"], json!("already_delivered"));
+    assert!(body_deliv.get("read_at").is_none(), "already_delivered must omit read_at: {body_deliv}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
