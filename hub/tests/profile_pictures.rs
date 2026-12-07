@@ -132,6 +132,25 @@ async fn picture_authority_convergence_and_lifetime() {
     let c=sql_client(&url).await;
     assert_eq!(c.query_one("SELECT count(*) FROM mailhub.messages",&[]).await.unwrap().get::<_,i64>(0),0);
     assert_eq!(c.query_one("SELECT count(*) FROM mailhub.attachments",&[]).await.unwrap().get::<_,i64>(0),0);
-    assert_eq!(mailhub::db::latest_schema(),24,"pictures add no schema: 10 is the reserved question-card message meta, 11 a person's status, 12 Invisible, 13 translation, 14 Web Push, 15 last active, 16 blocks, 17 lockdown, 18 profile times, 19 threads, 20 private read, 21 client kinds, 22 cancel send, 23 thread pictures, 24 reactions");
+    // Profile pictures live in existing hub_meta (`profile_picture:<slug>:<fp>`),
+    // never in a dedicated table or column, so unrelated schema migrations do not
+    // require editing this test.
+    assert_eq!(
+        c.query_one("SELECT count(*) FROM mailhub.hub_meta WHERE k LIKE 'profile_picture:%'",&[]).await.unwrap().get::<_,i64>(0),
+        3,
+        "expected one hub_meta profile_picture record per live identity (and the unregistered first owner's image removed)",
+    );
+    assert_eq!(
+        c.query_one("SELECT count(*) FROM pg_tables WHERE schemaname = 'mailhub' AND tablename LIKE '%profile_picture%'",&[]).await.unwrap().get::<_,i64>(0),
+        0,
+        "profile pictures must not add a dedicated table",
+    );
+    assert_eq!(
+        c.query_one("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'mailhub' AND column_name LIKE '%profile_picture%'",&[]).await.unwrap().get::<_,i64>(0),
+        0,
+        "profile pictures must not add dedicated columns",
+    );
+    let schema_version: i64 = c.query_one("SELECT (v #>> '{}')::bigint FROM mailhub.hub_meta WHERE k = 'schema_version'",&[]).await.unwrap().get(0);
+    assert_eq!(schema_version,mailhub::db::latest_schema());
     drop(hub); drop(c); drop(pg); std::fs::remove_dir_all(data).unwrap();
 }
