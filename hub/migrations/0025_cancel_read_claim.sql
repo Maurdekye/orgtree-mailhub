@@ -11,3 +11,18 @@
 ALTER TABLE cancelled_messages
   ADD COLUMN IF NOT EXISTS to_slug text COLLATE "C",
   ADD COLUMN IF NOT EXISTS late_read_at text;
+
+-- Backfill `to_slug` on pre-25 tombstones from schema-22 recipient cancel
+-- entries in `mailbox_log` (which record `slug = to_slug`, `deleted_id = id`,
+-- and `deleted_from = from_slug`).
+UPDATE cancelled_messages cm
+   SET to_slug = l.slug
+  FROM (
+    SELECT DISTINCT ON (deleted_id, deleted_from) deleted_id, deleted_from, slug
+      FROM mailbox_log
+     WHERE deleted_id IS NOT NULL AND deleted_from IS NOT NULL
+     ORDER BY deleted_id, deleted_from, seq DESC
+  ) l
+ WHERE cm.to_slug IS NULL
+   AND l.deleted_id = cm.id
+   AND l.deleted_from = cm.from_slug;

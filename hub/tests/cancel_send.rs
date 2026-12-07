@@ -913,3 +913,114 @@ async fn atomic_read_claim_cancel_before_racing_after_and_late_read() {
 
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[tokio::test]
+async fn schema_25_migration_backfills_pre_25_tombstones_for_read_claims() {
+    let pg = TestPg::start();
+    let url = pg.fresh_db("hubcs25mig").await;
+    let data = std::env::temp_dir().join(format!("orgtree-hub-cs-25mig-{}", token_hex16()));
+    std::fs::create_dir_all(&data).unwrap();
+    let sql = sql_client(&url).await;
+
+    let (bob, org, carol) = {
+        let h = hub(&url, &data, &[]).await;
+        let bob = register(&h, "bob", "person").await;
+        let org = register(&h, "org", "org").await;
+        let carol = register(&h, "carol", "person").await;
+
+        assert_eq!(send_msg(&h, &bob, &org.0, "pre25-tomb", "cancelled before upgrade").await.code(), 200);
+        assert_eq!(send_msg(&h, &bob, &org.0, "pre25-orphan", "no recipient log").await.code(), 200);
+        assert_eq!(cancel(&h, &bob, "pre25-tomb").await.code(), 200);
+        assert_eq!(cancel(&h, &bob, "pre25-orphan").await.code(), 200);
+        (bob, org, carol)
+    };
+
+    // Roll the database back to exact schema-24 state: drop schema-25 columns on
+    // `cancelled_messages` and set `schema_version = 24`, keeping schema-22's
+    // recipient `mailbox_log` cancel entry (`slug`, `deleted_id`, `deleted_from`)
+    // for `pre25-tomb` while removing it for `pre25-orphan` (control).
+    sql.batch_execute(
+        "ALTER TABLE cancelled_messages DROP COLUMN to_slug, DROP COLUMN late_read_at;
+         UPDATE hub_meta SET v = to_jsonb(24::bigint) WHERE k = 'schema_version';
+         DELETE FROM mailbox_log WHERE deleted_id = 'pre25-orphan' AND deleted_from IS NOT NULL;",
+    )
+    .await
+    .unwrap();
+
+    // Re-open the hub, running real migration 25 (`0025_cancel_read_claim.sql`).
+    let hub = hub(&url, &data, &[]).await;
+
+    // Backfill populated `to_slug` for `pre25-tomb` from `mailbox_log` and left
+    // `pre25-orphan` NULL (no recipient log).
+    let tomb_to: Option<String> = sql
+        .query_one("SELECT to_slug FROM cancelled_messages WHERE id = 'pre25-tomb'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        tomb_to.as_deref(),
+        Some(org.0.as_str()),
+        "schema 25 migration must backfill to_slug from schema-22 recipient mailbox_log entries"
+    );
+    let orphan_to: Option<String> = sql
+        .query_one("SELECT to_slug FROM cancelled_messages WHERE id = 'pre25-orphan'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(orphan_to, None, "tombstone without recipient mailbox_log entry stays NULL");
+
+    // Pre-delivery read claim by intended recipient on pre-25 tombstone -> "cancelled"!
+    let r_tomb = post(
+        &hub,
+        &org,
+        "/api/receipts",
+        json!({ "claim": true, "receipts": [{ "id": "pre25-tomb", "state": "read", "at": "2026-12-07T15:10:00.000Z" }] }),
+    )
+    .await;
+    assert_eq!(r_tomb.code(), 200, "{}", r_tomb.text());
+    assert_eq!(r_tomb.json()["recorded"], json!(0));
+    assert_eq!(
+        r_tomb.json()["results"],
+        json!([{ "id": "pre25-tomb", "status": "cancelled" }]),
+        "pre-25 cancelled tombstone must answer cancelled to its intended recipient: {}",
+        r_tomb.text()
+    );
+
+    // Unrelated third party still sees "not_found" (no cross-recipient leak).
+    let r_carol = post(
+        &hub,
+        &carol,
+        "/api/receipts",
+        json!({ "claim": true, "receipts": [{ "id": "pre25-tomb", "state": "read", "at": "2026-12-07T15:10:00.000Z" }] }),
+    )
+    .await;
+    assert_eq!(r_carol.code(), 200, "{}", r_carol.text());
+    assert_eq!(r_carol.json()["results"], json!([{ "id": "pre25-tomb", "status": "not_found" }]));
+
+    // Orphan tombstone without recipient log still answers "not_found".
+    let r_orphan = post(
+        &hub,
+        &org,
+        "/api/receipts",
+        json!({ "claim": true, "receipts": [{ "id": "pre25-orphan", "state": "read", "at": "2026-12-07T15:10:00.000Z" }] }),
+    )
+    .await;
+    assert_eq!(r_orphan.code(), 200, "{}", r_orphan.text());
+    assert_eq!(r_orphan.json()["results"], json!([{ "id": "pre25-orphan", "status": "not_found" }]));
+
+    // Non-claim late read on the backfilled pre-25 tombstone records `late_read_at`.
+    let r_late = post(
+        &hub,
+        &org,
+        "/api/receipts",
+        json!({ "receipts": [{ "id": "pre25-tomb", "state": "read", "at": "2026-12-07T15:11:00.000Z" }] }),
+    )
+    .await;
+    assert_eq!(r_late.code(), 200, "{}", r_late.text());
+    assert_eq!(
+        r_late.json()["late_reads"],
+        json!([{ "id": "pre25-tomb", "late_read_at": "2026-12-07T15:11:00.000Z" }])
+    );
+    let _ = bob;
+    let _ = std::fs::remove_dir_all(&data);
+}

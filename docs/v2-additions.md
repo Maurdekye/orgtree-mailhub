@@ -1975,9 +1975,11 @@ POST /api/messages/{id}/cancel[?slug=]
     still live and unread, and returns per-message `"results": [{"id", "status"}]`
     where `status` is `"read"` (newly claimed; subsequent cancels refuse `409`
     `"already_read"`), `"already_read"` (live row already had `read_at`),
-    `"cancelled"` (row is in `cancelled_messages` for this addressee; client
-    withdraws its local copy without reading and `late_read_at` stays unset),
-    or `"not_found"` (unknown id or not addressed to the caller).
+    `"cancelled"` (row is in `cancelled_messages` for this addressee — schema 25
+    backfills `to_slug` on pre-25 tombstones from surviving schema-22 recipient
+    `mailbox_log` cancel entries; client withdraws its local copy without reading
+    and `late_read_at` stays unset), or `"not_found"` (unknown id or not addressed
+    to the caller).
   - If a recipient delivers locally during a hub outage and later retries a
     non-claim `"read"` receipt for a message that was cancelled during the
     outage, the hub records the first timestamp in
