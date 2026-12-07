@@ -476,12 +476,16 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
     else {
         let prev = db::query_opt(
             &tx,
-            "SELECT 1 FROM cancelled_messages WHERE id = $1 AND from_slug = $2",
+            "SELECT late_read_at FROM cancelled_messages WHERE id = $1 AND from_slug = $2",
             &[&id, &me],
         )
         .await?;
-        if prev.is_some() {
-            return ok(json!({ "cancelled": true, "already_cancelled": true }));
+        if let Some(prev) = prev {
+            let mut ans = json!({ "cancelled": true, "already_cancelled": true });
+            if let Some(late) = prev.get::<_, Option<String>>(0).filter(|s| !s.is_empty()) {
+                ans["late_read_at"] = json!(late);
+            }
+            return ok(ans);
         }
         return refuse(StatusCode::NOT_FOUND, "no such message");
     };
@@ -534,8 +538,8 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
     let now = clock::now();
     db::execute(
         &tx,
-        "INSERT INTO cancelled_messages (id, from_slug, cancelled_at) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING",
-        &[&id, &from_slug, &now],
+        "INSERT INTO cancelled_messages (id, from_slug, to_slug, cancelled_at) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
+        &[&id, &from_slug, &to_slug, &now],
     )
     .await?;
     // Cascades to translate_jobs, message_translations, and message_reactions.

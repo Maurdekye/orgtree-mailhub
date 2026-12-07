@@ -1643,6 +1643,15 @@ impl LongBody {
 /// read on the addressee's own devices only. It is written while neither
 /// `seen_at` nor `read_at` is set, and only the addressee's devices hear of
 /// it: no change for the sender, no wake, no receipt to push.
+///
+/// v2.9.0 (`cancel_send`, schema 25): optional `"claim": true` performs an
+/// atomic pre-delivery read claim and returns per-message `"results"` with
+/// status `"read"`, `"already_read"`, `"cancelled"` (when the sender already
+/// cancelled the message to this addressee; leaves `late_read_at` unset), or
+/// `"not_found"`. Non-claim `"read"` receipts arriving for an already-cancelled
+/// message to this addressee (e.g. after a client-side hub outage) record the
+/// first `late_read_at` on `cancelled_messages`, log a warning, and surface
+/// `"late_reads"` in the response rather than hiding the event.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let body = req.json_object().await?;
@@ -1650,6 +1659,7 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if slugs.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
+    let claim = matches!(body.get("claim"), Some(Value::Bool(true)));
     let Ok(items) = py_iter(body.get("receipts")) else { return crash("receipts: `receipts` is not iterable") };
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
@@ -1657,6 +1667,8 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let mut senders: Vec<String> = Vec::new();
     let mut recipients: Vec<String> = Vec::new();
     let mut changed: Vec<(String, i64)> = Vec::new();
+    let mut results: Vec<Value> = Vec::new();
+    let mut late_candidates: Vec<(String, String)> = Vec::new();
     enum ReceiptKind {
         Delivered { no_rr: bool },
         Read,
@@ -1689,7 +1701,16 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // (the order every writer of message rows takes them in), so two devices
     // of one reader, or a receipt and a delete/cancel, cannot deadlock
     let ids: Vec<&str> = todo.iter().map(|t| t.0.as_str()).collect();
-    db::query(&tx, "SELECT n FROM messages WHERE id = ANY($1) AND to_slug = ANY($2) ORDER BY n FOR UPDATE", &[&ids, &slugs]).await?;
+    let locked_rows = db::query(
+        &tx,
+        "SELECT n, id, read_at FROM messages WHERE id = ANY($1) AND to_slug = ANY($2) ORDER BY n FOR UPDATE",
+        &[&ids, &slugs],
+    )
+    .await?;
+    let mut locked_live: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(locked_rows.len());
+    for row in &locked_rows {
+        locked_live.insert(row.get::<_, String>(1));
+    }
     for (mid, kind, at) in &todo {
         let (rows, private) = match *kind {
             ReceiptKind::Delivered { no_rr } => {
@@ -1724,6 +1745,25 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                     &[at, mid, &slugs],
                 )
                 .await?;
+                if claim {
+                    let status = if !rows.is_empty() {
+                        "read"
+                    } else if locked_live.contains(mid) {
+                        "already_read"
+                    } else {
+                        let cancelled = db::query_opt(
+                            &tx,
+                            "SELECT 1 FROM cancelled_messages WHERE id = $1 AND to_slug = ANY($2)",
+                            &[mid, &slugs],
+                        )
+                        .await?
+                        .is_some();
+                        if cancelled { "cancelled" } else { "not_found" }
+                    };
+                    results.push(json!({ "id": mid, "status": status }));
+                } else if rows.is_empty() && !locked_live.contains(mid) {
+                    late_candidates.push((mid.clone(), at.clone()));
+                }
                 (rows, false)
             }
             // the sender is not told: its change is never logged (`false`)
@@ -1756,6 +1796,38 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             recipients.push(to);
         }
     }
+    // Non-claim late reads on already-cancelled messages (hub outage fallback):
+    // lock `cancelled_messages` in sorted `id` order AFTER `messages` (deadlock-free),
+    // keep the first `late_read_at`, log loudly, and report them in `late_reads`.
+    let mut late_reads: Vec<Value> = Vec::new();
+    if !late_candidates.is_empty() {
+        late_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        late_candidates.dedup_by(|a, b| a.0 == b.0);
+        for (mid, at) in &late_candidates {
+            if let Some(row) = db::query_opt(
+                &tx,
+                "UPDATE cancelled_messages
+                    SET late_read_at = COALESCE(late_read_at, $1)
+                  WHERE id = $2 AND to_slug = ANY($3)
+                  RETURNING from_slug, to_slug, late_read_at",
+                &[at, mid, &slugs],
+            )
+            .await?
+            {
+                let from_slug: String = row.get(0);
+                let to_slug: String = row.get(1);
+                let recorded_at: String = row.get(2);
+                tracing::warn!(
+                    message_id = %mid,
+                    from = %from_slug,
+                    to = %to_slug,
+                    late_read_at = %recorded_at,
+                    "late read receipt arrived for an already-cancelled message"
+                );
+                late_reads.push(json!({ "id": mid, "late_read_at": recorded_at }));
+            }
+        }
+    }
     // G1: the receipt reaches the sender's devices and the reader's other
     // devices (read on one is read on all)
     sync::log_changes(&tx, changed).await?;
@@ -1763,7 +1835,14 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     mark_seen(hub, &c, &slugs).await?;
     hub.presence.wake(senders.iter().map(String::as_str));
     hub.presence.wake_sync(recipients.iter().map(String::as_str));
-    ok(json!({ "recorded": recorded }))
+    let mut ans = json!({ "recorded": recorded });
+    if claim {
+        ans["results"] = Value::Array(results);
+    }
+    if !late_reads.is_empty() {
+        ans["late_reads"] = Value::Array(late_reads);
+    }
+    ok(ans)
 }
 
 // -------------------------------------------------------------------- roster

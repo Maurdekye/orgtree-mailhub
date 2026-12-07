@@ -1962,12 +1962,29 @@ POST /api/messages/{id}/cancel[?slug=]
 → 404 {"detail": "no such message"}                            (unknown id, non-sender, or sender already deleted it)
 ```
 
-- **Atomic race resolution.** `POST /api/messages/{id}/cancel`, `POST /api/receipts`,
-  `POST /api/poll` and `POST /api/ack` all serialize on the message row in `n`
-  order (`FOR UPDATE`). Either the cancel deletes the row first (later receipts
-  answer `recorded: 0` and concurrent polls never return the row) or the
-  delivery/read commits first and the cancel returns `409 Conflict` with the
-  exact reason.
+- **Atomic race resolution & pre-delivery read claim (schema 25).**
+  `POST /api/messages/{id}/cancel`, `POST /api/receipts`, `POST /api/poll` and
+  `POST /api/ack` all serialize on the message row in `n` order (`FOR UPDATE`).
+  Either the cancel deletes the row first (later receipts answer `recorded: 0`
+  and concurrent polls never return the row) or the delivery/read commits first
+  and the cancel returns `409 Conflict` with the exact reason.
+  - A recipient client (such as Orgtree, before copying a locally stored message
+    into an agent turn) may send `"claim": true` on `POST /api/receipts`:
+    `{"claim": true, "receipts": [{"id": "...", "state": "read", "at": "..."}]}`.
+    Atomically under `FOR UPDATE`, the hub sets `read_at` if the message is
+    still live and unread, and returns per-message `"results": [{"id", "status"}]`
+    where `status` is `"read"` (newly claimed; subsequent cancels refuse `409`
+    `"already_read"`), `"already_read"` (live row already had `read_at`),
+    `"cancelled"` (row is in `cancelled_messages` for this addressee; client
+    withdraws its local copy without reading and `late_read_at` stays unset),
+    or `"not_found"` (unknown id or not addressed to the caller).
+  - If a recipient delivers locally during a hub outage and later retries a
+    non-claim `"read"` receipt for a message that was cancelled during the
+    outage, the hub records the first timestamp in
+    `cancelled_messages.late_read_at` (`COALESCE`), logs a warning, returns
+    `"late_reads": [{"id", "late_read_at"}]` alongside `"recorded": 0`, and
+    surfaces `"late_read_at"` on idempotent sender `POST /api/messages/{id}/cancel`
+    retries rather than hiding it.
 - **Read receipts OFF (`messages.delivered_no_read_receipts`).** When a
   recipient sends a `delivered` receipt on `POST /api/receipts`, it may carry
   optional `"read_receipts": true | false` (default `true` when omitted). The

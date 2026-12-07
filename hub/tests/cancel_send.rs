@@ -631,3 +631,285 @@ async fn cancel_aware_poll_client_allows_unsend_until_read_and_delivers_cancel_n
 
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn atomic_read_claim_cancel_before_racing_after_and_late_read() {
+    let pg = TestPg::start();
+    let url = pg.fresh_db("hubcsclaim").await;
+    let data = std::env::temp_dir().join(format!("orgtree-hub-cs-claim-{}", token_hex16()));
+    std::fs::create_dir_all(&data).unwrap();
+    let hub = hub(&url, &data, &[]).await;
+    let sql = sql_client(&url).await;
+    tokio::spawn(presence_loop(hub.clone()));
+
+    let bob = register(&hub, "bob", "person").await;
+    let carol = register(&hub, "carol", "person").await;
+    let org = register(&hub, "orgclaim", "agent/org").await;
+
+    // Bootstrap cancel cursor so all polls below are cancel-aware (leaving polled_at NULL).
+    let p0 = post(&hub, &org, "/api/poll?wait=0", json!({ "cancels": { &org.0: "" } })).await;
+    assert_eq!(p0.code(), 200, "{}", p0.text());
+    let mut cursor = p0.json()["cancels"][&org.0]["cursor"].as_str().unwrap().to_string();
+
+    let pull_and_ack = |hub: Arc<Hub>, org: Id, cur: String, mid: String| async move {
+        let p = post(&hub, &org, "/api/poll?wait=0", json!({ "cancels": { &org.0: cur } })).await;
+        assert_eq!(p.code(), 200, "{}", p.text());
+        let next = p.json()["cancels"][&org.0]["cursor"].as_str().unwrap().to_string();
+        let a = post(&hub, &org, "/api/ack", json!({ "ids": [mid], "cancel_send": true })).await;
+        assert_eq!(a.code(), 200, "{}", a.text());
+        next
+    };
+
+    // 1. Cancel BEFORE the claim: claim answers status="cancelled", recorded=0, late_read_at stays NULL.
+    assert_eq!(send_msg(&hub, &bob, &org.0, "claim-pre", "before claim").await.code(), 200);
+    cursor = pull_and_ack(hub.clone(), org.clone(), cursor, "claim-pre".into()).await;
+    assert_eq!(cancel(&hub, &bob, "claim-pre").await.code(), 200);
+
+    let r_pre = post(
+        &hub,
+        &org,
+        "/api/receipts",
+        json!({ "claim": true, "receipts": [{ "id": "claim-pre", "state": "read", "at": "2026-12-07T13:20:00.000Z" }] }),
+    )
+    .await;
+    assert_eq!(r_pre.code(), 200, "{}", r_pre.text());
+    assert_eq!(r_pre.json()["recorded"], json!(0));
+    assert_eq!(
+        r_pre.json()["results"],
+        json!([{ "id": "claim-pre", "status": "cancelled" }]),
+        "claim on cancelled message must report cancelled: {}",
+        r_pre.text()
+    );
+    // Pre-delivery rejected claim must NOT stamp late_read_at on cancelled_messages.
+    let pre_row = sql
+        .query_one("SELECT to_slug, late_read_at FROM cancelled_messages WHERE id = 'claim-pre'", &[])
+        .await
+        .expect("cancelled_messages must store to_slug and late_read_at");
+    assert_eq!(pre_row.get::<_, Option<String>>(0).as_deref(), Some(org.0.as_str()));
+    assert_eq!(pre_row.get::<_, Option<String>>(1), None);
+    // Third party cannot probe cancelled ids.
+    let r_third = post(
+        &hub,
+        &carol,
+        "/api/receipts",
+        json!({ "claim": true, "receipts": [{ "id": "claim-pre", "state": "read", "at": "2026-12-07T13:20:00.000Z" }] }),
+    )
+    .await;
+    assert_eq!(r_third.code(), 200, "{}", r_third.text());
+    assert_eq!(r_third.json()["results"], json!([{ "id": "claim-pre", "status": "not_found" }]));
+
+    // 2a. Cancel RACING the claim — deterministic PG lock race, Way A: cancel acquires lock first.
+    assert_eq!(send_msg(&hub, &bob, &org.0, "claim-race-cancel", "race cancel wins").await.code(), 200);
+    cursor = pull_and_ack(hub.clone(), org.clone(), cursor, "claim-race-cancel".into()).await;
+    let mut locker = sql_client(&url).await;
+    {
+        let tx = locker.transaction().await.unwrap();
+        tx.query_one("SELECT n FROM messages WHERE id = 'claim-race-cancel' FOR UPDATE", &[]).await.unwrap();
+        let h1 = hub.clone();
+        let b1 = bob.clone();
+        let c_fut = tokio::spawn(async move { cancel(&h1, &b1, "claim-race-cancel").await });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let h2 = hub.clone();
+        let o2 = org.clone();
+        let r_fut = tokio::spawn(async move {
+            post(
+                &h2,
+                &o2,
+                "/api/receipts",
+                json!({ "claim": true, "receipts": [{ "id": "claim-race-cancel", "state": "read", "at": "2026-12-07T13:20:10.000Z" }] }),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        tx.rollback().await.unwrap();
+        let (cr, rr) = (c_fut.await.unwrap(), r_fut.await.unwrap());
+        assert_eq!(cr.code(), 200, "cancel should win Way A: {}", cr.text());
+        assert_eq!(cr.json()["cancelled"], json!(true));
+        assert_eq!(rr.code(), 200, "{}", rr.text());
+        assert_eq!(rr.json()["recorded"], json!(0));
+        assert_eq!(rr.json()["results"], json!([{ "id": "claim-race-cancel", "status": "cancelled" }]));
+        assert!(sql.query_opt("SELECT 1 FROM messages WHERE id = 'claim-race-cancel'", &[]).await.unwrap().is_none());
+        let late: Option<String> = sql
+            .query_one("SELECT late_read_at FROM cancelled_messages WHERE id = 'claim-race-cancel'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(late, None);
+    }
+
+    // 2b. Cancel RACING the claim — deterministic PG lock race, Way B: claim acquires lock first.
+    assert_eq!(send_msg(&hub, &bob, &org.0, "claim-race-read", "race claim wins").await.code(), 200);
+    cursor = pull_and_ack(hub.clone(), org.clone(), cursor, "claim-race-read".into()).await;
+    {
+        let tx = locker.transaction().await.unwrap();
+        tx.query_one("SELECT n FROM messages WHERE id = 'claim-race-read' FOR UPDATE", &[]).await.unwrap();
+        let h2 = hub.clone();
+        let o2 = org.clone();
+        let r_fut = tokio::spawn(async move {
+            post(
+                &h2,
+                &o2,
+                "/api/receipts",
+                json!({ "claim": true, "receipts": [{ "id": "claim-race-read", "state": "read", "at": "2026-12-07T13:20:20.000Z" }] }),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let h1 = hub.clone();
+        let b1 = bob.clone();
+        let c_fut = tokio::spawn(async move { cancel(&h1, &b1, "claim-race-read").await });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        tx.rollback().await.unwrap();
+        let (cr, rr) = (c_fut.await.unwrap(), r_fut.await.unwrap());
+        assert_eq!(rr.code(), 200, "{}", rr.text());
+        assert_eq!(rr.json()["recorded"], json!(1));
+        assert_eq!(rr.json()["results"], json!([{ "id": "claim-race-read", "status": "read" }]));
+        assert_eq!(cr.code(), 409, "cancel must refuse already_read in Way B: {}", cr.text());
+        assert_eq!(cr.json()["reason"], json!("already_read"));
+        assert_eq!(cr.json()["detail"], json!("Already read, so it can't be unsent"));
+        let read_at: Option<String> = sql
+            .query_one("SELECT read_at FROM messages WHERE id = 'claim-race-read'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(read_at.is_some());
+        assert!(sql.query_opt("SELECT 1 FROM cancelled_messages WHERE id = 'claim-race-read'", &[]).await.unwrap().is_none());
+    }
+
+    // 2c. 16 unassisted concurrent cancel-vs-claim races: strictly atomic on every round.
+    for i in 0..16 {
+        let mid = format!("claim-race-free-{i}");
+        assert_eq!(send_msg(&hub, &bob, &org.0, &mid, "free race").await.code(), 200);
+        cursor = pull_and_ack(hub.clone(), org.clone(), cursor, mid.clone()).await;
+        let (h1, h2, b1, o2, m1, m2) = (hub.clone(), hub.clone(), bob.clone(), org.clone(), mid.clone(), mid.clone());
+        let (cr, rr) = tokio::join!(
+            tokio::spawn(async move { cancel(&h1, &b1, &m1).await }),
+            tokio::spawn(async move {
+                post(
+                    &h2,
+                    &o2,
+                    "/api/receipts",
+                    json!({ "claim": true, "receipts": [{ "id": m2, "state": "read", "at": "2026-12-07T13:20:30.000Z" }] }),
+                )
+                .await
+            })
+        );
+        let (cr, rr) = (cr.unwrap(), rr.unwrap());
+        assert_eq!(rr.code(), 200, "{}", rr.text());
+        let st = rr.json()["results"][0]["status"].as_str().unwrap_or("").to_string();
+        match (cr.code(), rr.json()["recorded"].as_i64().unwrap(), st.as_str()) {
+            (200, 0, "cancelled") => {
+                assert!(sql.query_opt("SELECT 1 FROM messages WHERE id = $1", &[&mid]).await.unwrap().is_none());
+            }
+            (409, 1, "read") => {
+                assert_eq!(cr.json()["reason"], json!("already_read"));
+                let ra: Option<String> = sql.query_one("SELECT read_at FROM messages WHERE id = $1", &[&mid]).await.unwrap().get(0);
+                assert!(ra.is_some());
+            }
+            other => panic!("non-atomic cancel-vs-claim for {mid}: {other:?} cancel={} claim={}", cr.text(), rr.text()),
+        }
+    }
+
+    // 3. Cancel AFTER the claim: Already read, repeat claim returns already_read, mixed batch works.
+    assert_eq!(send_msg(&hub, &bob, &org.0, "claim-after", "after claim").await.code(), 200);
+    cursor = pull_and_ack(hub.clone(), org.clone(), cursor, "claim-after".into()).await;
+    let r_first = post(
+        &hub,
+        &org,
+        "/api/receipts",
+        json!({ "claim": true, "receipts": [{ "id": "claim-after", "state": "read", "at": "2026-12-07T13:21:00.000Z" }] }),
+    )
+    .await;
+    assert_eq!(r_first.code(), 200);
+    assert_eq!(r_first.json()["recorded"], json!(1));
+    assert_eq!(r_first.json()["results"], json!([{ "id": "claim-after", "status": "read" }]));
+    let r_again = post(
+        &hub,
+        &org,
+        "/api/receipts",
+        json!({ "claim": true, "receipts": [{ "id": "claim-after", "state": "read", "at": "2026-12-07T13:21:01.000Z" }] }),
+    )
+    .await;
+    assert_eq!(r_again.code(), 200);
+    assert_eq!(r_again.json()["recorded"], json!(0));
+    assert_eq!(r_again.json()["results"], json!([{ "id": "claim-after", "status": "already_read" }]));
+    let cr_after = cancel(&hub, &bob, "claim-after").await;
+    assert_eq!(cr_after.code(), 409, "{}", cr_after.text());
+    assert_eq!(cr_after.json()["reason"], json!("already_read"));
+    assert_eq!(cr_after.json()["detail"], json!("Already read, so it can't be unsent"));
+
+    assert_eq!(send_msg(&hub, &bob, &org.0, "claim-mix-live", "live").await.code(), 200);
+    assert_eq!(send_msg(&hub, &bob, &org.0, "claim-mix-gone", "gone").await.code(), 200);
+    cursor = pull_and_ack(hub.clone(), org.clone(), cursor, "claim-mix-live".into()).await;
+    cursor = pull_and_ack(hub.clone(), org.clone(), cursor, "claim-mix-gone".into()).await;
+    assert_eq!(cancel(&hub, &bob, "claim-mix-gone").await.code(), 200);
+    let r_mix = post(
+        &hub,
+        &org,
+        "/api/receipts",
+        json!({
+            "claim": true,
+            "receipts": [
+                { "id": "claim-mix-live", "state": "read", "at": "2026-12-07T13:21:10.000Z" },
+                { "id": "claim-mix-gone", "state": "read", "at": "2026-12-07T13:21:10.000Z" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(r_mix.code(), 200, "{}", r_mix.text());
+    assert_eq!(r_mix.json()["recorded"], json!(1));
+    assert_eq!(
+        r_mix.json()["results"],
+        json!([
+            { "id": "claim-mix-live", "status": "read" },
+            { "id": "claim-mix-gone", "status": "cancelled" }
+        ])
+    );
+
+    // 4. Late read on a cancelled message (hub outage fallback retry): recorded and NOT hidden.
+    assert_eq!(send_msg(&hub, &bob, &org.0, "claim-outage", "delivered offline").await.code(), 200);
+    let _ = pull_and_ack(hub.clone(), org.clone(), cursor, "claim-outage".into()).await;
+    assert_eq!(cancel(&hub, &bob, "claim-outage").await.code(), 200);
+    let r_late = post(
+        &hub,
+        &org,
+        "/api/receipts",
+        json!({ "receipts": [{ "id": "claim-outage", "state": "read", "at": "2026-12-07T13:22:00.000Z" }] }),
+    )
+    .await;
+    assert_eq!(r_late.code(), 200, "{}", r_late.text());
+    assert_eq!(r_late.json()["recorded"], json!(0));
+    assert_eq!(
+        r_late.json()["late_reads"],
+        json!([{ "id": "claim-outage", "late_read_at": "2026-12-07T13:22:00.000Z" }]),
+        "hub must surface late read on cancelled message: {}",
+        r_late.text()
+    );
+    let late_db: Option<String> = sql
+        .query_one("SELECT late_read_at FROM cancelled_messages WHERE id = 'claim-outage'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(late_db.as_deref(), Some("2026-12-07T13:22:00.000Z"));
+    // Idempotent cancel surfaces late_read_at rather than hiding it.
+    let cr_late = cancel(&hub, &bob, "claim-outage").await;
+    assert_eq!(cr_late.code(), 200, "{}", cr_late.text());
+    assert_eq!(cr_late.json()["already_cancelled"], json!(true));
+    assert_eq!(cr_late.json()["late_read_at"], json!("2026-12-07T13:22:00.000Z"));
+    // Second late read keeps the first recorded timestamp (COALESCE).
+    let _ = post(
+        &hub,
+        &org,
+        "/api/receipts",
+        json!({ "receipts": [{ "id": "claim-outage", "state": "read", "at": "2026-12-07T13:25:00.000Z" }] }),
+    )
+    .await;
+    let late_db2: Option<String> = sql
+        .query_one("SELECT late_read_at FROM cancelled_messages WHERE id = 'claim-outage'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(late_db2.as_deref(), Some("2026-12-07T13:22:00.000Z"));
+
+    let _ = std::fs::remove_dir_all(&data);
+}
