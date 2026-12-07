@@ -558,7 +558,12 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
 
     remove_files(hub, &files).await;
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
-    hub.presence.wake_sync([from_slug.as_str(), to_slug.as_str()]);
+    // Wake both parked polls (cancel-aware /api/poll recipients) and syncs for
+    // `to_slug`, plus the sender's own synced devices.
+    hub.presence.wake([to_slug.as_str()]);
+    if from_slug != to_slug {
+        hub.presence.wake_sync([from_slug.as_str()]);
+    }
     ok(json!({ "cancelled": true }))
 }
 

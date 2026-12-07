@@ -1980,11 +1980,20 @@ POST /api/messages/{id}/cancel[?slug=]
   eliminating any read oracle. With Read receipts ON, the window stays open
   until `read_at` is set (`409` `"Already read, so it can't be unsent"`,
   `reason: "already_read"`).
-- **Legacy `/api/poll` custody (`messages.polled_at`).** Polling clients such
-  as Orgtree never send read receipts; `poll_check` (and `ack`) stamp
-  `messages.polled_at` atomically under `FOR UPDATE`. Once pulled by `/api/poll`,
-  unsend refuses with `409` `"Already delivered, so it can't be unsent"`.
-  `/api/sync` custody (`state = 'fetched'`) does not set `polled_at`.
+- **Poll custody (`messages.polled_at`) vs cancel-aware `/api/poll` clients.**
+  Legacy `/api/poll` clients (that do not opt into cancel news) cannot receive
+  cancel notifications once they pull a message, so `poll_check` and `ack`
+  stamp `messages.polled_at` atomically under `FOR UPDATE` and close the
+  window at delivery (`409` `"Already delivered, so it can't be unsent"`).
+  Cancel-aware `/api/poll` clients (such as Orgtree) include `"cancels":
+  {"<slug>": "<cursor>"}` in the poll body (HTTP or `/api/stream`; `""`
+  bootstraps to the current `mailbox_heads.seq` before reading messages) and
+  `"cancel_send": true` on `POST /api/ack`: the hub leaves `polled_at` unset
+  so unsend stays open until `read_at` (with read receipts ON) or
+  `delivered_no_read_receipts` (if `read_receipts: false` is sent), wakes
+  parked polls on cancel, and delivers recipient cancel tombstones as
+  `cancels.<slug> = {ids, cursor, more[, reset]}`. `/api/sync` custody
+  (`state = 'fetched'`) never sets `polled_at`.
 - **Complete removal & tombstones.** On cancel, the hub locks and deletes the
   message's attachments and long-body blob, deletes the message row (cascading
   pending translations), records the id in `cancelled_messages` (making sender

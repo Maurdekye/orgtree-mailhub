@@ -536,3 +536,98 @@ async fn cancel_attachments_long_body_threads_poll_and_push() {
 
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[tokio::test]
+async fn cancel_aware_poll_client_allows_unsend_until_read_and_delivers_cancel_news() {
+    let pg = TestPg::start();
+    let url = pg.fresh_db("hubcspollopt").await;
+    let data = std::env::temp_dir().join(format!("orgtree-hub-cs-pollopt-{}", token_hex16()));
+    std::fs::create_dir_all(&data).unwrap();
+    let hub = hub(&url, &data, &[]).await;
+    tokio::spawn(presence_loop(hub.clone()));
+
+    let bob = register(&hub, "bob", "person").await;
+    let org = register(&hub, "orgcancel", "agent/org").await;
+
+    // 1. Bootstrap cancel cursor via /api/poll with cancels: { org: "" }.
+    let p0 = post(&hub, &org, "/api/poll?wait=0", json!({ "cancels": { &org.0: "" } })).await;
+    assert_eq!(p0.code(), 200, "{}", p0.text());
+    let cursor0 = p0.json()["cancels"][&org.0]["cursor"]
+        .as_str()
+        .expect("cancel-aware poll must return cancels.<slug>.cursor")
+        .to_string();
+
+    // 2. Bob sends an unread message; org pulls with cancels cursor, acks with cancel_send: true,
+    //    and sends a `delivered` receipt (read receipts ON, no read_receipts: false).
+    assert_eq!(send_msg(&hub, &bob, &org.0, "org-unread", "unsend me before read").await.code(), 200);
+    let p1 = post(&hub, &org, "/api/poll?wait=0", json!({ "cancels": { &org.0: cursor0 } })).await;
+    assert_eq!(p1.code(), 200, "{}", p1.text());
+    assert_eq!(p1.json()["messages"].as_array().unwrap().len(), 1);
+    let cursor1 = p1.json()["cancels"][&org.0]["cursor"].as_str().unwrap().to_string();
+    assert_eq!(post(&hub, &org, "/api/ack", json!({ "ids": ["org-unread"], "cancel_send": true })).await.code(), 200);
+    assert_eq!(
+        post(&hub, &org, "/api/receipts", json!({ "receipts": [{ "id": "org-unread", "state": "delivered" }] })).await.code(),
+        200,
+    );
+
+    // Park org's next poll waiting for cancel news, then Bob unsends BEFORE org sends read receipt.
+    let hub_p = hub.clone();
+    let org_p = org.clone();
+    let c1 = cursor1.clone();
+    let parked = tokio::spawn(async move {
+        post(&hub_p, &org_p, "/api/poll?wait=10", json!({ "cancels": { &org_p.0: c1 } })).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let cr = cancel(&hub, &bob, "org-unread").await;
+    assert_eq!(cr.code(), 200, "unsend before read with read receipts ON must succeed: {}", cr.text());
+    assert_eq!(cr.json()["cancelled"], json!(true));
+
+    // Parked poll must wake promptly and deliver the cancelled message id.
+    let p2 = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+        .await
+        .expect("parked cancel-aware poll must wake on cancel")
+        .unwrap();
+    assert_eq!(p2.code(), 200, "{}", p2.text());
+    let c_news = &p2.json()["cancels"][&org.0];
+    assert_eq!(c_news["ids"], json!(["org-unread"]));
+    assert_eq!(c_news["more"], json!(false));
+    let cursor2 = c_news["cursor"].as_str().unwrap().to_string();
+    assert_ne!(cursor2, cursor1, "cancel cursor must advance after cancel event");
+
+    // 3. Once org sends a `read` receipt, unsend MUST refuse with 409 already_read (NOT already_delivered).
+    assert_eq!(send_msg(&hub, &bob, &org.0, "org-read", "agent read this").await.code(), 200);
+    let p3 = post(&hub, &org, "/api/poll?wait=0", json!({ "cancels": { &org.0: cursor2 } })).await;
+    assert_eq!(p3.code(), 200, "{}", p3.text());
+    assert_eq!(post(&hub, &org, "/api/ack", json!({ "ids": ["org-read"], "cancel_send": true })).await.code(), 200);
+    assert_eq!(
+        post(&hub, &org, "/api/receipts", json!({
+            "receipts": [
+                { "id": "org-read", "state": "delivered" },
+                { "id": "org-read", "state": "read" }
+            ]
+        })).await.code(),
+        200,
+    );
+    let cr_read = cancel(&hub, &bob, "org-read").await;
+    assert_eq!(cr_read.code(), 409, "{}", cr_read.text());
+    assert_eq!(cr_read.json()["reason"], json!("already_read"));
+    assert_eq!(cr_read.json()["detail"], json!("Already read, so it can't be unsent"));
+
+    // 4. Explicit read_receipts: false on delivered still refuses as already_delivered.
+    assert_eq!(send_msg(&hub, &bob, &org.0, "org-norr", "no read receipts").await.code(), 200);
+    assert_eq!(post(&hub, &org, "/api/poll?wait=0", json!({ "cancels": { &org.0: cursor2 } })).await.code(), 200);
+    assert_eq!(post(&hub, &org, "/api/ack", json!({ "ids": ["org-norr"], "cancel_send": true })).await.code(), 200);
+    assert_eq!(
+        post(&hub, &org, "/api/receipts", json!({
+            "receipts": [{ "id": "org-norr", "state": "delivered", "read_receipts": false }]
+        })).await.code(),
+        200,
+    );
+    let cr_norr = cancel(&hub, &bob, "org-norr").await;
+    assert_eq!(cr_norr.code(), 409, "{}", cr_norr.text());
+    assert_eq!(cr_norr.json()["reason"], json!("already_delivered"));
+    assert_eq!(cr_norr.json()["detail"], json!("Already delivered, so it can't be unsent"));
+
+    let _ = std::fs::remove_dir_all(&data);
+}

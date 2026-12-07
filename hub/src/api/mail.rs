@@ -583,23 +583,23 @@ pub async fn poll(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let wait = req.query_float("wait", 25.0)?;
     let query_ck = wants_client_kinds_query(req);
     // v2.7.0 / v2.8.0 / v2.9.0: a poll that asks for thread news, reaction news,
-    // or canonical client kinds says so in a JSON body. A poll never read its
-    // body before: no body, or one that is not a JSON object, is the poll it
-    // always was.
-    let (threads, reactions, body_ck) = {
+    // cancel news, or canonical client kinds says so in a JSON body. A poll never
+    // read its body before: no body, or one that is not a JSON object, is the poll
+    // it always was.
+    let (threads, reactions, cancels, body_ck) = {
         let body = std::mem::take(&mut req.body);
         match super::read_limited(body, POLL_BODY_MAX).await {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(mut o)) => {
                     let ck = parse_client_kinds(o.get("client_kinds"))?;
-                    (o.remove("threads"), o.remove("reactions"), ck)
+                    (o.remove("threads"), o.remove("reactions"), o.remove("cancels"), ck)
                 }
-                _ => (None, None, false),
+                _ => (None, None, None, false),
             },
-            Err(_) => (None, None, false),
+            Err(_) => (None, None, None, false),
         }
     };
-    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, query_ck || body_ck).await
+    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, cancels, query_ck || body_ck).await
 }
 
 /// The largest body a poll reads (its thread cursors; anything larger is
@@ -663,6 +663,71 @@ fn poll_reactions(slugs: &[String], reactions: Option<Value>) -> ApiResult<Optio
     }
 }
 
+/// Cancel tombstones carried by one `/api/poll` answer per asking address.
+const CANCEL_NEWS_BATCH: usize = 200;
+
+/// Recipient cancel news for one cancel-aware `/api/poll` address (v2.9.0).
+struct CancelNews {
+    cursor: i64,
+    ids: Vec<String>,
+    more: bool,
+    reset: bool,
+    bootstrapped: bool,
+}
+
+impl CancelNews {
+    fn any(&self) -> bool {
+        !self.ids.is_empty() || self.more || self.reset || self.bootstrapped
+    }
+
+    fn json(&self) -> Value {
+        let mut o = json!({
+            "ids": self.ids,
+            "cursor": self.cursor.to_string(),
+            "more": self.more,
+        });
+        if self.reset {
+            o["reset"] = json!(true);
+        }
+        o
+    }
+}
+
+/// The cancel cursors a cancel-aware poll sent (`cancels`: `{"<slug>": "<cursor>"}`
+/// where `""` bootstraps to the current head and digits resume after that seq),
+/// or None for a legacy poll that did not opt in.
+fn poll_cancels(slugs: &[String], cancels: Option<Value>) -> ApiResult<Option<Vec<(String, Option<i64>)>>> {
+    let bad = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "cancels must be an object of this poll's own addresses and their cancel cursors");
+    match cancels {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(o)) => {
+            let mut asked = Vec::with_capacity(o.len());
+            for (slug, cursor) in &o {
+                let Some(s) = cursor.as_str() else {
+                    return bad();
+                };
+                let parsed = if s.is_empty() {
+                    None
+                } else if s.len() <= 18 && s.bytes().all(|b| b.is_ascii_digit()) {
+                    let Ok(n) = s.parse::<i64>() else { return bad() };
+                    Some(n)
+                } else {
+                    return bad();
+                };
+                if slugs.contains(slug) {
+                    asked.push((slug.clone(), parsed));
+                }
+            }
+            if asked.is_empty() && !o.is_empty() {
+                return bad();
+            }
+            asked.sort();
+            Ok(Some(asked))
+        }
+        Some(_) => bad(),
+    }
+}
+
 /// Whether `slug` is still registered under the authenticated owner fingerprint
 /// `expected_fp`. Used before continuing or answering parked calls so address
 /// turnover can never deliver another owner's data or touch their presence.
@@ -696,14 +761,15 @@ async fn still_owned(
 }
 
 /// `POST /api/poll` without its HTTP shell: the credentials, the wait,
-/// (v2.7.0) the thread cursors and (v2.9.0) the reaction cursors, answered as
-/// the route answers (the stream calls this too, v2.5.0).
+/// (v2.7.0) the thread cursors, (v2.9.0) the reaction cursors and optional
+/// cancel cursors, answered as the route answers (the stream calls this too, v2.5.0).
 pub(crate) async fn poll_core(
     hub: &Arc<Hub>,
     pairs: Vec<auth::Pair>,
     wait: f64,
     threads: Option<Value>,
     reactions: Option<Value>,
+    cancels: Option<Value>,
     client_kinds: bool,
 ) -> ApiResult {
     let callers = authed_callers_of(hub, pairs).await?;
@@ -718,6 +784,7 @@ pub(crate) async fn poll_core(
     }
     let mut asked = poll_threads(&slugs, threads)?;
     let mut asked_rx = poll_reactions(&slugs, reactions)?;
+    let mut asked_cancels = poll_cancels(&slugs, cancels)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
     let parked = hub.presence.park(&slugs);
@@ -739,24 +806,30 @@ pub(crate) async fn poll_core(
                 if let Some(a) = asked_rx.as_mut() {
                     a.retain(|(s, _)| live.contains(s));
                 }
+                if let Some(a) = asked_cancels.as_mut() {
+                    a.retain(|(s, _)| live.contains(s));
+                }
                 if slugs.is_empty() {
                     return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
                 }
             }
             let slots = hub.presence.slots_for(&slugs);
             let listener = Listener::new(&slots);
-            let (messages, receipts, news, rx_news) = poll_check(hub, &slugs, &owner_fps, asked.as_deref(), asked_rx.as_deref()).await?;
+            let (messages, receipts, news, rx_news, c_news) =
+                poll_check(hub, &slugs, &owner_fps, asked.as_deref(), asked_rx.as_deref(), asked_cancels.as_deref()).await?;
             let news = asked.is_some().then_some(news);
             let rx_news = asked_rx.is_some().then_some(rx_news);
+            let c_news = asked_cancels.is_some().then_some(c_news);
             let thread_news = news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
             let reaction_news = rx_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
-            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || Instant::now() >= deadline {
-                return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, rx_news, client_kinds).await;
+            let cancel_news = c_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
+            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || cancel_news || Instant::now() >= deadline {
+                return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, rx_news, c_news, client_kinds).await;
             }
             tokio::select! {
                 _ = listener.wait() => {}
-                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, client_kinds).await,
-                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, client_kinds).await,
+                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, client_kinds).await,
+                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, client_kinds).await,
             }
         }
     }
@@ -767,7 +840,8 @@ pub(crate) async fn poll_core(
 
 /// What is waiting for these addresses: their queued mail, the receipts
 /// their senders are owed, and for a poll that asked, each asking address's
-/// thread news (v2.7.0) and reaction news (v2.9.0) after its cursors.
+/// thread news (v2.7.0), reaction news (v2.9.0), and cancel news (v2.9.0)
+/// after its cursors.
 #[tracing::instrument(level = "debug", skip(hub, owner_fps))]
 async fn poll_check(
     hub: &Hub,
@@ -775,12 +849,42 @@ async fn poll_check(
     owner_fps: &std::collections::HashMap<String, String>,
     asked: Option<&[(String, i64)]>,
     asked_rx: Option<&[(String, i64)]>,
-) -> ApiResult<(Vec<Value>, Vec<(String, Value)>, Vec<(String, crate::threads::News)>, Vec<(String, crate::reactions::News)>)> {
+    asked_cancels: Option<&[(String, Option<i64>)]>,
+) -> ApiResult<(
+    Vec<Value>,
+    Vec<(String, Value)>,
+    Vec<(String, crate::threads::News)>,
+    Vec<(String, crate::reactions::News)>,
+    Vec<(String, CancelNews)>,
+)> {
     let c = hub.db.get().await?;
+    // For cancel-aware pollers bootstrapping (`""`), capture each slug's
+    // `mailbox_heads.seq` BEFORE querying `messages` so a concurrent cancel of
+    // a message returned by this poll lands strictly AFTER the returned cursor.
+    let mut boot_heads: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut cancel_slugs: Vec<String> = Vec::new();
+    if let Some(cs) = asked_cancels {
+        cancel_slugs.reserve(cs.len());
+        for (slug, after) in cs {
+            cancel_slugs.push(slug.clone());
+            if after.is_none() {
+                let head: i64 = db::query_one(
+                    &c,
+                    "SELECT COALESCE((SELECT seq FROM mailbox_heads WHERE slug = $1), 0)",
+                    &[slug],
+                )
+                .await?
+                .get(0);
+                boot_heads.insert(slug.clone(), head);
+            }
+        }
+    }
     // v2.7.0: `thread` in the envelope, for a poll that asked.
     // v2.9.0 (`cancel_send`): lock queued rows in message order (`ORDER BY n FOR UPDATE`)
-    // and stamp `polled_at` atomically so `/api/poll` and `POST /api/messages/{id}/cancel`
-    // serialize cleanly; once a legacy poll client pulls a message, cancel refuses.
+    // so `/api/poll` and `POST /api/messages/{id}/cancel` serialize cleanly. Legacy
+    // `/api/poll` clients (not in `cancel_slugs`) stamp `polled_at` so unsend closes
+    // at delivery; cancel-aware poll clients leave `polled_at` unset so unsend stays
+    // open until `read_at` (or `delivered_no_read_receipts`).
     let thread_col = if asked.is_some() { format!(", {}", thread_name("messages")) } else { String::new() };
     let msgs = db::query(
         &c,
@@ -792,12 +896,13 @@ async fn poll_check(
                 SELECT n AS ln FROM messages WHERE n IN (SELECT n FROM due) AND state = 'queued'
                  ORDER BY n FOR UPDATE),
               updated AS (
-                UPDATE messages SET polled_at = COALESCE(polled_at, $2)
+                UPDATE messages
+                   SET polled_at = CASE WHEN messages.to_slug = ANY($3) THEN messages.polled_at ELSE COALESCE(messages.polled_at, $2) END
                   FROM locked WHERE messages.n = locked.ln AND messages.state = 'queued'
                 RETURNING {ENVELOPE_COLS}{thread_col})
              SELECT * FROM updated ORDER BY received_at, n"
         ),
-        &[&slugs, &clock::now()],
+        &[&slugs, &clock::now(), &cancel_slugs],
     )
     .await?;
     // claimed and marked pushed in one statement: two parked polls for the
@@ -821,8 +926,9 @@ async fn poll_check(
             Value::Object(m)
         })
         .collect();
-    // the mail is read first and the thread & reaction news after it, so the
-    // news of a message's thread or reactions is in this answer or an earlier one
+    // the mail is read first and the thread, reaction & cancel news after it, so
+    // the news of a message's thread, reactions or cancel is in this answer or a
+    // subsequent one without gaps
     let mut news = Vec::new();
     for (slug, after) in asked.unwrap_or_default() {
         if let Some(fp) = owner_fps.get(slug) {
@@ -833,6 +939,53 @@ async fn poll_check(
     for (slug, after) in asked_rx.unwrap_or_default() {
         if let Some(fp) = owner_fps.get(slug) {
             rx_news.push((slug.clone(), crate::reactions::news(&c, slug, fp, *after).await?));
+        }
+    }
+    let mut c_news = Vec::new();
+    for (slug, after_opt) in asked_cancels.unwrap_or_default() {
+        match after_opt {
+            None => {
+                let cursor = boot_heads.get(slug).copied().unwrap_or(0);
+                c_news.push((
+                    slug.clone(),
+                    CancelNews { cursor, ids: Vec::new(), more: false, reset: false, bootstrapped: true },
+                ));
+            }
+            Some(after) => {
+                let cur_head: i64 = db::query_one(
+                    &c,
+                    "SELECT COALESCE((SELECT seq FROM mailbox_heads WHERE slug = $1), 0)",
+                    &[slug],
+                )
+                .await?
+                .get(0);
+                let reset = *after > cur_head;
+                let from = if reset { 0 } else { *after };
+                let rows = db::query(
+                    &c,
+                    &format!(
+                        "SELECT seq, deleted_id
+                           FROM mailbox_log
+                          WHERE slug = $1 AND seq > $2 AND deleted_id IS NOT NULL AND deleted_from IS NOT NULL
+                          ORDER BY seq LIMIT {}",
+                        CANCEL_NEWS_BATCH + 1
+                    ),
+                    &[slug, &from],
+                )
+                .await?;
+                let more = rows.len() > CANCEL_NEWS_BATCH;
+                let page = &rows[..rows.len().min(CANCEL_NEWS_BATCH)];
+                let ids: Vec<String> = page.iter().map(|r| r.get::<_, String>(1)).collect();
+                let cursor = if more {
+                    page.last().map(|r| r.get::<_, i64>(0)).unwrap_or(from)
+                } else {
+                    page.last().map(|r| r.get::<_, i64>(0)).unwrap_or(from).max(cur_head)
+                };
+                c_news.push((
+                    slug.clone(),
+                    CancelNews { cursor, ids, more, reset, bootstrapped: false },
+                ));
+            }
         }
     }
     let receipts = owed
@@ -863,10 +1016,11 @@ async fn poll_check(
             )
         })
         .collect();
-    Ok((messages, receipts, news, rx_news))
+    Ok((messages, receipts, news, rx_news, c_news))
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
+#[allow(clippy::too_many_arguments)]
 async fn poll_answer(
     hub: &Hub,
     slugs: &[String],
@@ -875,6 +1029,7 @@ async fn poll_answer(
     receipts: Vec<(String, Value)>,
     news: Option<Vec<(String, crate::threads::News)>>,
     rx_news: Option<Vec<(String, crate::reactions::News)>>,
+    c_news: Option<Vec<(String, CancelNews)>>,
     client_kinds: bool,
 ) -> ApiResult {
     let c = hub.db.get().await?;
@@ -897,6 +1052,7 @@ async fn poll_answer(
         .collect();
     let news = news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
     let rx_news = rx_news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
+    let c_news = c_news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
     mark_seen(hub, &c, &active_slugs).await?;
     let mut roster = roster(hub, &c, client_kinds).await?;
     // v2.6.0 (lockdown review 5): one roster serves every polling address,
@@ -974,6 +1130,13 @@ async fn poll_answer(
         }
         out["reactions"] = Value::Object(reactions);
     }
+    if let Some(c_news) = c_news {
+        let mut cancels = serde_json::Map::new();
+        for (slug, n) in &c_news {
+            cancels.insert(slug.clone(), n.json());
+        }
+        out["cancels"] = Value::Object(cancels);
+    }
     ok(out)
 }
 
@@ -987,20 +1150,27 @@ pub async fn ack(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let Ok(items) = py_iter(body.get("ids")) else { return crash("ack: `ids` is not iterable") };
     // an id PostgreSQL cannot hold matches no stored message
     let ids: Vec<String> = items.iter().map(py_str).filter(|i| !i.contains('\0')).collect();
+    let cancel_send = matches!(body.get("cancel_send"), Some(Value::Bool(true)));
     let slugs = authed(hub, req).await?;
     if slugs.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let c = hub.db.get().await?;
-    // rows locked in message order, as every writer of message rows does
+    // rows locked in message order, as every writer of message rows does.
+    // Cancel-aware poll clients pass `cancel_send: true` so `polled_at` stays
+    // NULL and unsend remains open until `read_at` (or `delivered_no_read_receipts`).
     let rows = db::query(
         &c,
         "WITH due AS (
             SELECT n FROM messages WHERE id = ANY($2) AND state = 'queued' AND to_slug = ANY($3) ORDER BY n FOR UPDATE)
-         UPDATE messages m SET state = 'fetched', fetched_at = $1, polled_at = COALESCE(m.polled_at, $1), receipts_pushed = false
+         UPDATE messages m
+            SET state = 'fetched',
+                fetched_at = $1,
+                polled_at = CASE WHEN $4 THEN m.polled_at ELSE COALESCE(m.polled_at, $1) END,
+                receipts_pushed = false
            FROM due WHERE m.n = due.n AND m.state = 'queued'
          RETURNING m.from_slug",
-        &[&clock::now(), &ids, &slugs],
+        &[&clock::now(), &ids, &slugs, &cancel_send],
     )
     .await?;
     mark_seen(hub, &c, &slugs).await?;
@@ -1784,6 +1954,17 @@ mod tests {
         }
         for bad in ["", " ", "UPPER.case.aaaaaa", ".leading.dot", "-leading-dash", "has space", &"a".repeat(129), "emoji.😀.a"] {
             assert!(!valid_slug(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn poll_cancels_cursor_validation() {
+        let slugs = vec!["acme.aa".to_string()];
+        assert!(poll_cancels(&slugs, None).unwrap().is_none());
+        assert_eq!(poll_cancels(&slugs, Some(json!({ "acme.aa": "" }))).unwrap(), Some(vec![("acme.aa".to_string(), None)]));
+        assert_eq!(poll_cancels(&slugs, Some(json!({ "acme.aa": "42" }))).unwrap(), Some(vec![("acme.aa".to_string(), Some(42))]));
+        for bad in [json!("nope"), json!({ "acme.aa": "-1" }), json!({ "acme.aa": "abc" }), json!({ "acme.aa": 12 }), json!({ "other.bb": "" })] {
+            assert!(poll_cancels(&slugs, Some(bad.clone())).is_err(), "expected 422 for {bad}");
         }
     }
 }
