@@ -11,7 +11,7 @@ use super::{mail, ok, read_limited, refuse, sync, ApiResult, Hub, Req};
 use crate::{auth, db};
 
 pub const MAX_BYTES: usize = 256 * 1024;
-const MAX_BODY: usize = MAX_BYTES * 4 / 3 + 4096;
+pub(crate) const MAX_BODY: usize = MAX_BYTES * 4 / 3 + 4096;
 const PREFIX: &str = "profile_picture:";
 
 /// Public provenance, not the raw authentication fingerprint. Stable across

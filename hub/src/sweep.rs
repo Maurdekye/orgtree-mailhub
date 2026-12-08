@@ -87,7 +87,8 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
                         DELETE FROM messages WHERE n IN
                           (SELECT n FROM messages WHERE received_at < $1 ORDER BY received_at, n LIMIT {BATCH})
                         RETURNING n),
-                     logs AS (DELETE FROM mailbox_log WHERE message_n IN (SELECT n FROM gone) AND deleted_id IS NULL)
+                     logs AS (DELETE FROM mailbox_log WHERE message_n IN (SELECT n FROM gone) AND deleted_id IS NULL),
+                     rlogs AS (DELETE FROM reaction_log WHERE message_n IN (SELECT n FROM gone))
                      SELECT count(*) FROM gone"
                 ),
                 &[&cut],
@@ -96,6 +97,20 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
             .get(0);
             messages += n as u64;
             if n < BATCH {
+                break;
+            }
+        }
+        loop {
+            let n = db::execute(
+                &c,
+                &format!(
+                    "DELETE FROM cancelled_messages WHERE id IN
+                       (SELECT id FROM cancelled_messages WHERE cancelled_at < $1 ORDER BY cancelled_at LIMIT {BATCH})"
+                ),
+                &[&cut],
+            )
+            .await?;
+            if (n as i64) < BATCH {
                 break;
             }
         }

@@ -618,7 +618,16 @@ async fn the_upgrade_fills_last_active_from_what_the_hub_has() {
          UPDATE identities SET kind = 'chat' WHERE slug = '{bot}';
          UPDATE identities SET kind = 'org' WHERE slug = '{acme}';
          UPDATE devices SET active_until = now() - interval '2 minutes' WHERE slug IN ('{ivy}', '{pat}');
+         DROP TABLE IF EXISTS cancelled_messages;
+         ALTER TABLE messages DROP COLUMN IF EXISTS delivered_no_read_receipts, DROP COLUMN IF EXISTS polled_at;
+         ALTER TABLE mailbox_log DROP COLUMN IF EXISTS deleted_from, DROP COLUMN IF EXISTS deleted_thread;
+         ALTER TABLE device_push DROP COLUMN IF EXISTS cancel_send, DROP COLUMN IF EXISTS retract_pending, DROP COLUMN IF EXISTS retract_seq;
          ALTER TABLE messages DROP COLUMN IF EXISTS seen_at;
+         DROP TABLE IF EXISTS reaction_log;
+         DROP TABLE IF EXISTS message_reactions;
+         ALTER TABLE mailbox_heads DROP COLUMN IF EXISTS reaction_seq;
+         ALTER TABLE device_push DROP COLUMN IF EXISTS push_reactions, DROP COLUMN IF EXISTS reaction_notified_until;
+         DROP TABLE IF EXISTS thread_pictures;
          DROP TABLE thread_log;
          DROP TABLE threads;
          ALTER TABLE messages DROP COLUMN thread_n;

@@ -1,0 +1,27 @@
+# `orgtree-mailhub-client` (`mailhub_client`)
+
+Structured, zero-app-state Rust client library for the **Orgtree Mail hub** protocol (`1.x`–`2.9.x`).
+
+- **Cross-target:** Windows, macOS, Linux, Android (`aarch64-linux-android`), and browsers (`wasm32-unknown-unknown` via browser `fetch` + `WebSocket`).
+- **Full 2.9.0 protocol surface:** `/healthz` capability cache + clock offset, symmetric `ClientKind` (`person`, `agent/*`, `agent/org/*`, `system/*`, custom), WebSocket `/api/stream` carrier with automatic HTTP long-poll fallback, `SyncSession`, first-class multiplexed `PollSession` + `ack`, `ConnectorRunner` with crash-safe cursor checkpointing, `cancel_send`, threads + `thread_pictures`, 8 MiB resumable uploads, `Range`/`If-Range` resumable downloads with EOF rewind protection, receipts (`delivered`/`read`/`seen`), presence/status/typing, profile LWW + pictures, blocks/lockdown, and structured typed `Refusal` errors.
+- **Zero central infrastructure:** consume via pinned Cargo Git tag (`client-vX.Y.Z`) or workspace path dependency.
+
+## Documentation
+
+- Connector author guide: [docs/connectors.md](../docs/connectors.md)
+- Canonical wire protocol reference: [docs/protocol.md](../docs/protocol.md)
+- Runnable command-bot example: [examples/command_bot.rs](examples/command_bot.rs)
+
+## Verification Commands
+
+```bash
+# Hermetic unit + mock-hub tests (no PostgreSQL required)
+cargo test -p orgtree-mailhub-client --features mock-hub,pictures --test unit_core --test unit_protocol
+
+# Full real-server contract suite against a disposable private PostgreSQL
+HUB_TEST_DATABASE_URL="postgres://..." cargo test -p orgtree-mailhub-client --features mock-hub,pictures
+
+# Cross-target compile checks
+cargo check -p orgtree-mailhub-client --target wasm32-unknown-unknown
+cargo check -p orgtree-mailhub-client --target aarch64-linux-android
+```

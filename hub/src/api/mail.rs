@@ -418,10 +418,15 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                 reg_lock_wake = super::lockdown::apply(&tx, &slug, &fp, ch).await?;
                 lock_applied = true;
             }
-            // v2.7.0: threads belong to their owners. A previous owner's go
-            // with this claim, in the same transaction, and the other side of
-            // each is told; this owner's (made before it left) are still here
-            let removed = if inserted == 1 { crate::threads::owner_changed(&tx, &slug, &fp).await? } else { Default::default() };
+            // v2.7.0 / v2.9.0: threads and reaction logs belong to their owners.
+            // A previous owner's go with this claim, in the same transaction, and
+            // the other side of each thread is told; this owner's are kept.
+            let removed = if inserted == 1 {
+                crate::reactions::owner_changed(&tx, &slug, &fp).await?;
+                crate::threads::owner_changed(&tx, &slug, &fp).await?
+            } else {
+                Default::default()
+            };
             tx.commit().await?;
             removed.done(hub);
             if !reg_lock_wake.is_empty() {
@@ -577,24 +582,24 @@ pub async fn poll(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // query parameters are validated before the handler body, as in FastAPI
     let wait = req.query_float("wait", 25.0)?;
     let query_ck = wants_client_kinds_query(req);
-    // v2.7.0 / v2.8.0: a poll that asks for thread news or canonical client
-    // kinds says so in a JSON body (`{"threads": {...}, "client_kinds": true}`).
-    // A poll never read its body before: no body, or one that is not a JSON
-    // object, is the poll it always was.
-    let (threads, body_ck) = {
+    // v2.7.0 / v2.8.0 / v2.9.0: a poll that asks for thread news, reaction news,
+    // cancel news, or canonical client kinds says so in a JSON body. A poll never
+    // read its body before: no body, or one that is not a JSON object, is the poll
+    // it always was.
+    let (threads, reactions, cancels, body_ck) = {
         let body = std::mem::take(&mut req.body);
         match super::read_limited(body, POLL_BODY_MAX).await {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(mut o)) => {
                     let ck = parse_client_kinds(o.get("client_kinds"))?;
-                    (o.remove("threads"), ck)
+                    (o.remove("threads"), o.remove("reactions"), o.remove("cancels"), ck)
                 }
-                _ => (None, false),
+                _ => (None, None, None, false),
             },
-            Err(_) => (None, false),
+            Err(_) => (None, None, None, false),
         }
     };
-    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, query_ck || body_ck).await
+    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, cancels, query_ck || body_ck).await
 }
 
 /// The largest body a poll reads (its thread cursors; anything larger is
@@ -620,6 +625,97 @@ fn poll_threads(slugs: &[String], threads: Option<Value>) -> ApiResult<Option<Ve
                 // refused.
                 if slugs.contains(slug) {
                     asked.push((slug.clone(), crate::threads::parse_cursor(cursor)?));
+                }
+            }
+            if asked.is_empty() && !o.is_empty() {
+                return bad();
+            }
+            asked.sort();
+            Ok(Some(asked))
+        }
+        Some(_) => bad(),
+    }
+}
+
+/// The reaction cursors a poll sent (`reactions`: `{"<slug>": "<cursor>"}` for
+/// polling addresses of its own), or None for a poll that did not ask.
+fn poll_reactions(slugs: &[String], reactions: Option<Value>) -> ApiResult<Option<Vec<(String, i64)>>> {
+    let bad = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "reactions must be an object of this poll's own addresses and their reaction cursors");
+    match reactions {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(o)) => {
+            let mut asked = Vec::with_capacity(o.len());
+            for (slug, cursor) in &o {
+                if !cursor.is_string() {
+                    return bad();
+                }
+                if slugs.contains(slug) {
+                    asked.push((slug.clone(), crate::reactions::parse_cursor(cursor)?));
+                }
+            }
+            if asked.is_empty() && !o.is_empty() {
+                return bad();
+            }
+            asked.sort();
+            Ok(Some(asked))
+        }
+        Some(_) => bad(),
+    }
+}
+
+/// Cancel tombstones carried by one `/api/poll` answer per asking address.
+const CANCEL_NEWS_BATCH: usize = 200;
+
+/// Recipient cancel news for one cancel-aware `/api/poll` address (v2.9.0).
+struct CancelNews {
+    cursor: i64,
+    ids: Vec<String>,
+    more: bool,
+    reset: bool,
+    bootstrapped: bool,
+}
+
+impl CancelNews {
+    fn any(&self) -> bool {
+        !self.ids.is_empty() || self.more || self.reset || self.bootstrapped
+    }
+
+    fn json(&self) -> Value {
+        let mut o = json!({
+            "ids": self.ids,
+            "cursor": self.cursor.to_string(),
+            "more": self.more,
+        });
+        if self.reset {
+            o["reset"] = json!(true);
+        }
+        o
+    }
+}
+
+/// The cancel cursors a cancel-aware poll sent (`cancels`: `{"<slug>": "<cursor>"}`
+/// where `""` bootstraps to the current head and digits resume after that seq),
+/// or None for a legacy poll that did not opt in.
+fn poll_cancels(slugs: &[String], cancels: Option<Value>) -> ApiResult<Option<Vec<(String, Option<i64>)>>> {
+    let bad = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "cancels must be an object of this poll's own addresses and their cancel cursors");
+    match cancels {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(o)) => {
+            let mut asked = Vec::with_capacity(o.len());
+            for (slug, cursor) in &o {
+                let Some(s) = cursor.as_str() else {
+                    return bad();
+                };
+                let parsed = if s.is_empty() {
+                    None
+                } else if s.len() <= 18 && s.bytes().all(|b| b.is_ascii_digit()) {
+                    let Ok(n) = s.parse::<i64>() else { return bad() };
+                    Some(n)
+                } else {
+                    return bad();
+                };
+                if slugs.contains(slug) {
+                    asked.push((slug.clone(), parsed));
                 }
             }
             if asked.is_empty() && !o.is_empty() {
@@ -664,10 +760,18 @@ async fn still_owned(
     Ok(live)
 }
 
-/// `POST /api/poll` without its HTTP shell: the credentials, the wait and
-/// (v2.7.0) the thread cursors, answered as the route answers (the stream
-/// calls this too, v2.5.0).
-pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64, threads: Option<Value>, client_kinds: bool) -> ApiResult {
+/// `POST /api/poll` without its HTTP shell: the credentials, the wait,
+/// (v2.7.0) the thread cursors, (v2.9.0) the reaction cursors and optional
+/// cancel cursors, answered as the route answers (the stream calls this too, v2.5.0).
+pub(crate) async fn poll_core(
+    hub: &Arc<Hub>,
+    pairs: Vec<auth::Pair>,
+    wait: f64,
+    threads: Option<Value>,
+    reactions: Option<Value>,
+    cancels: Option<Value>,
+    client_kinds: bool,
+) -> ApiResult {
     let callers = authed_callers_of(hub, pairs).await?;
     if callers.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
@@ -679,6 +783,8 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64,
         slugs.push(caller.slug);
     }
     let mut asked = poll_threads(&slugs, threads)?;
+    let mut asked_rx = poll_reactions(&slugs, reactions)?;
+    let mut asked_cancels = poll_cancels(&slugs, cancels)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
     let parked = hub.presence.park(&slugs);
@@ -697,22 +803,33 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64,
                 if let Some(a) = asked.as_mut() {
                     a.retain(|(s, _)| live.contains(s));
                 }
+                if let Some(a) = asked_rx.as_mut() {
+                    a.retain(|(s, _)| live.contains(s));
+                }
+                if let Some(a) = asked_cancels.as_mut() {
+                    a.retain(|(s, _)| live.contains(s));
+                }
                 if slugs.is_empty() {
                     return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
                 }
             }
             let slots = hub.presence.slots_for(&slugs);
             let listener = Listener::new(&slots);
-            let (messages, receipts, news) = poll_check(hub, &slugs, &owner_fps, asked.as_deref()).await?;
+            let (messages, receipts, news, rx_news, c_news) =
+                poll_check(hub, &slugs, &owner_fps, asked.as_deref(), asked_rx.as_deref(), asked_cancels.as_deref()).await?;
             let news = asked.is_some().then_some(news);
+            let rx_news = asked_rx.is_some().then_some(rx_news);
+            let c_news = asked_cancels.is_some().then_some(c_news);
             let thread_news = news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
-            if !messages.is_empty() || !receipts.is_empty() || thread_news || Instant::now() >= deadline {
-                return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, client_kinds).await;
+            let reaction_news = rx_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
+            let cancel_news = c_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
+            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || cancel_news || Instant::now() >= deadline {
+                return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, rx_news, c_news, client_kinds).await;
             }
             tokio::select! {
                 _ = listener.wait() => {}
-                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, client_kinds).await,
-                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, client_kinds).await,
+                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, client_kinds).await,
+                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, client_kinds).await,
             }
         }
     }
@@ -722,25 +839,70 @@ pub(crate) async fn poll_core(hub: &Arc<Hub>, pairs: Vec<auth::Pair>, wait: f64,
 }
 
 /// What is waiting for these addresses: their queued mail, the receipts
-/// their senders are owed, and (v2.7.0) for a poll that asked, each asking
-/// address's thread news after its cursor.
+/// their senders are owed, and for a poll that asked, each asking address's
+/// thread news (v2.7.0), reaction news (v2.9.0), and cancel news (v2.9.0)
+/// after its cursors.
 #[tracing::instrument(level = "debug", skip(hub, owner_fps))]
 async fn poll_check(
     hub: &Hub,
     slugs: &[String],
     owner_fps: &std::collections::HashMap<String, String>,
     asked: Option<&[(String, i64)]>,
-) -> ApiResult<(Vec<Value>, Vec<(String, Value)>, Vec<(String, crate::threads::News)>)> {
+    asked_rx: Option<&[(String, i64)]>,
+    asked_cancels: Option<&[(String, Option<i64>)]>,
+) -> ApiResult<(
+    Vec<Value>,
+    Vec<(String, Value)>,
+    Vec<(String, crate::threads::News)>,
+    Vec<(String, crate::reactions::News)>,
+    Vec<(String, CancelNews)>,
+)> {
     let c = hub.db.get().await?;
-    // v2.7.0: `thread` in the envelope, for a poll that asked
+    // For cancel-aware pollers bootstrapping (`""`), capture each slug's
+    // `mailbox_heads.seq` BEFORE querying `messages` so a concurrent cancel of
+    // a message returned by this poll lands strictly AFTER the returned cursor.
+    let mut boot_heads: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut cancel_slugs: Vec<String> = Vec::new();
+    if let Some(cs) = asked_cancels {
+        cancel_slugs.reserve(cs.len());
+        for (slug, after) in cs {
+            cancel_slugs.push(slug.clone());
+            if after.is_none() {
+                let head: i64 = db::query_one(
+                    &c,
+                    "SELECT COALESCE((SELECT seq FROM mailbox_heads WHERE slug = $1), 0)",
+                    &[slug],
+                )
+                .await?
+                .get(0);
+                boot_heads.insert(slug.clone(), head);
+            }
+        }
+    }
+    // v2.7.0: `thread` in the envelope, for a poll that asked.
+    // v2.9.0 (`cancel_send`): lock queued rows in message order (`ORDER BY n FOR UPDATE`)
+    // so `/api/poll` and `POST /api/messages/{id}/cancel` serialize cleanly. Legacy
+    // `/api/poll` clients (not in `cancel_slugs`) stamp `polled_at` so unsend closes
+    // at delivery; cancel-aware poll clients leave `polled_at` unset so unsend stays
+    // open until `read_at` (or `delivered_no_read_receipts`).
     let thread_col = if asked.is_some() { format!(", {}", thread_name("messages")) } else { String::new() };
     let msgs = db::query(
         &c,
         &format!(
-            "SELECT {ENVELOPE_COLS}{thread_col} FROM messages WHERE state = 'queued' AND to_slug = ANY($1)
-             ORDER BY received_at, n LIMIT {POLL_BATCH}"
+            "WITH due AS (
+                SELECT n FROM messages WHERE state = 'queued' AND to_slug = ANY($1)
+                 ORDER BY received_at, n LIMIT {POLL_BATCH}),
+              locked AS (
+                SELECT n AS ln FROM messages WHERE n IN (SELECT n FROM due) AND state = 'queued'
+                 ORDER BY n FOR UPDATE),
+              updated AS (
+                UPDATE messages
+                   SET polled_at = CASE WHEN messages.to_slug = ANY($3) THEN messages.polled_at ELSE COALESCE(messages.polled_at, $2) END
+                  FROM locked WHERE messages.n = locked.ln AND messages.state = 'queued'
+                RETURNING {ENVELOPE_COLS}{thread_col})
+             SELECT * FROM updated ORDER BY received_at, n"
         ),
-        &[&slugs],
+        &[&slugs, &clock::now(), &cancel_slugs],
     )
     .await?;
     // claimed and marked pushed in one statement: two parked polls for the
@@ -764,12 +926,66 @@ async fn poll_check(
             Value::Object(m)
         })
         .collect();
-    // the mail is read first and the thread news after it, so the news of a
-    // message's thread is in this answer or was in an earlier one
+    // the mail is read first and the thread, reaction & cancel news after it, so
+    // the news of a message's thread, reactions or cancel is in this answer or a
+    // subsequent one without gaps
     let mut news = Vec::new();
     for (slug, after) in asked.unwrap_or_default() {
         if let Some(fp) = owner_fps.get(slug) {
             news.push((slug.clone(), crate::threads::news(hub, &c, slug, fp, *after).await?));
+        }
+    }
+    let mut rx_news = Vec::new();
+    for (slug, after) in asked_rx.unwrap_or_default() {
+        if let Some(fp) = owner_fps.get(slug) {
+            rx_news.push((slug.clone(), crate::reactions::news(&c, slug, fp, *after).await?));
+        }
+    }
+    let mut c_news = Vec::new();
+    for (slug, after_opt) in asked_cancels.unwrap_or_default() {
+        match after_opt {
+            None => {
+                let cursor = boot_heads.get(slug).copied().unwrap_or(0);
+                c_news.push((
+                    slug.clone(),
+                    CancelNews { cursor, ids: Vec::new(), more: false, reset: false, bootstrapped: true },
+                ));
+            }
+            Some(after) => {
+                let cur_head: i64 = db::query_one(
+                    &c,
+                    "SELECT COALESCE((SELECT seq FROM mailbox_heads WHERE slug = $1), 0)",
+                    &[slug],
+                )
+                .await?
+                .get(0);
+                let reset = *after > cur_head;
+                let from = if reset { 0 } else { *after };
+                let rows = db::query(
+                    &c,
+                    &format!(
+                        "SELECT seq, deleted_id
+                           FROM mailbox_log
+                          WHERE slug = $1 AND seq > $2 AND deleted_id IS NOT NULL AND deleted_from IS NOT NULL
+                          ORDER BY seq LIMIT {}",
+                        CANCEL_NEWS_BATCH + 1
+                    ),
+                    &[slug, &from],
+                )
+                .await?;
+                let more = rows.len() > CANCEL_NEWS_BATCH;
+                let page = &rows[..rows.len().min(CANCEL_NEWS_BATCH)];
+                let ids: Vec<String> = page.iter().map(|r| r.get::<_, String>(1)).collect();
+                let cursor = if more {
+                    page.last().map(|r| r.get::<_, i64>(0)).unwrap_or(from)
+                } else {
+                    page.last().map(|r| r.get::<_, i64>(0)).unwrap_or(from).max(cur_head)
+                };
+                c_news.push((
+                    slug.clone(),
+                    CancelNews { cursor, ids, more, reset, bootstrapped: false },
+                ));
+            }
         }
     }
     let receipts = owed
@@ -800,10 +1016,11 @@ async fn poll_check(
             )
         })
         .collect();
-    Ok((messages, receipts, news))
+    Ok((messages, receipts, news, rx_news, c_news))
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
+#[allow(clippy::too_many_arguments)]
 async fn poll_answer(
     hub: &Hub,
     slugs: &[String],
@@ -811,6 +1028,8 @@ async fn poll_answer(
     messages: Vec<Value>,
     receipts: Vec<(String, Value)>,
     news: Option<Vec<(String, crate::threads::News)>>,
+    rx_news: Option<Vec<(String, crate::reactions::News)>>,
+    c_news: Option<Vec<(String, CancelNews)>>,
     client_kinds: bool,
 ) -> ApiResult {
     let c = hub.db.get().await?;
@@ -832,6 +1051,8 @@ async fn poll_answer(
         .map(|(_, v)| v)
         .collect();
     let news = news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
+    let rx_news = rx_news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
+    let c_news = c_news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
     mark_seen(hub, &c, &active_slugs).await?;
     let mut roster = roster(hub, &c, client_kinds).await?;
     // v2.6.0 (lockdown review 5): one roster serves every polling address,
@@ -902,6 +1123,20 @@ async fn poll_answer(
         out["threads"] = Value::Object(threads);
         out["thread_active"] = Value::Object(thread_active);
     }
+    if let Some(rx_news) = rx_news {
+        let mut reactions = serde_json::Map::new();
+        for (slug, n) in &rx_news {
+            reactions.insert(slug.clone(), n.json());
+        }
+        out["reactions"] = Value::Object(reactions);
+    }
+    if let Some(c_news) = c_news {
+        let mut cancels = serde_json::Map::new();
+        for (slug, n) in &c_news {
+            cancels.insert(slug.clone(), n.json());
+        }
+        out["cancels"] = Value::Object(cancels);
+    }
     ok(out)
 }
 
@@ -915,20 +1150,27 @@ pub async fn ack(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let Ok(items) = py_iter(body.get("ids")) else { return crash("ack: `ids` is not iterable") };
     // an id PostgreSQL cannot hold matches no stored message
     let ids: Vec<String> = items.iter().map(py_str).filter(|i| !i.contains('\0')).collect();
+    let cancel_send = matches!(body.get("cancel_send"), Some(Value::Bool(true)));
     let slugs = authed(hub, req).await?;
     if slugs.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let c = hub.db.get().await?;
-    // rows locked in message order, as every writer of message rows does
+    // rows locked in message order, as every writer of message rows does.
+    // Cancel-aware poll clients pass `cancel_send: true` so `polled_at` stays
+    // NULL and unsend remains open until `read_at` (or `delivered_no_read_receipts`).
     let rows = db::query(
         &c,
         "WITH due AS (
             SELECT n FROM messages WHERE id = ANY($2) AND state = 'queued' AND to_slug = ANY($3) ORDER BY n FOR UPDATE)
-         UPDATE messages m SET state = 'fetched', fetched_at = $1, receipts_pushed = false
+         UPDATE messages m
+            SET state = 'fetched',
+                fetched_at = $1,
+                polled_at = CASE WHEN $4 THEN m.polled_at ELSE COALESCE(m.polled_at, $1) END,
+                receipts_pushed = false
            FROM due WHERE m.n = due.n AND m.state = 'queued'
          RETURNING m.from_slug",
-        &[&clock::now(), &ids, &slugs],
+        &[&clock::now(), &ids, &slugs, &cancel_send],
     )
     .await?;
     mark_seen(hub, &c, &slugs).await?;
@@ -1185,6 +1427,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         if taken {
             return refuse(StatusCode::CONFLICT, "this message id is already used by another message");
         }
+        // v2.9.0 (`cancel_send`): a late send retry never resurrects a cancelled message
+        if db::query_opt(&tx, "SELECT 1 FROM cancelled_messages WHERE id = $1", &[&mid]).await?.is_some() {
+            return refuse(StatusCode::CONFLICT, "this message was unsent");
+        }
         // G8: the limit bounds one message, its body and files together
         let Ok(limit) = crate::blobs::attachment_limit(&hub.cfg) else {
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "attachment limit configuration is invalid");
@@ -1397,6 +1643,15 @@ impl LongBody {
 /// read on the addressee's own devices only. It is written while neither
 /// `seen_at` nor `read_at` is set, and only the addressee's devices hear of
 /// it: no change for the sender, no wake, no receipt to push.
+///
+/// v2.9.0 (`cancel_send`, schema 25): optional `"claim": true` performs an
+/// atomic pre-delivery read claim and returns per-message `"results"` with
+/// status `"read"`, `"already_read"`, `"cancelled"` (when the sender already
+/// cancelled the message to this addressee; leaves `late_read_at` unset), or
+/// `"not_found"`. Non-claim `"read"` receipts arriving for an already-cancelled
+/// message to this addressee (e.g. after a client-side hub outage) record the
+/// first `late_read_at` on `cancelled_messages`, log a warning, and surface
+/// `"late_reads"` in the response rather than hiding the event.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let body = req.json_object().await?;
@@ -1404,6 +1659,7 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if slugs.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
+    let claim = matches!(body.get("claim"), Some(Value::Bool(true)));
     let Ok(items) = py_iter(body.get("receipts")) else { return crash("receipts: `receipts` is not iterable") };
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
@@ -1411,7 +1667,14 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let mut senders: Vec<String> = Vec::new();
     let mut recipients: Vec<String> = Vec::new();
     let mut changed: Vec<(String, i64)> = Vec::new();
-    let mut todo: Vec<(String, &str, String, bool)> = Vec::new();
+    let mut results: Vec<Value> = Vec::new();
+    let mut late_candidates: Vec<(String, String)> = Vec::new();
+    enum ReceiptKind {
+        Delivered { no_rr: bool },
+        Read,
+        Seen,
+    }
+    let mut todo: Vec<(String, ReceiptKind, String)> = Vec::new();
     for r in &items {
         let Value::Object(r) = r else { return crash("receipts: an entry is not an object") };
         let mid = str_field(r, "id");
@@ -1419,35 +1682,103 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             continue; // matches no stored message
         }
         let state = str_field(r, "state");
-        let sql = match state.as_str() {
+        let kind = match state.as_str() {
             "delivered" => {
-                "UPDATE messages SET delivered_at = $1, receipts_pushed = false
-                  WHERE id = $2 AND delivered_at IS NULL AND to_slug = ANY($3)
-                  RETURNING from_slug, to_slug, n, sender_deleted_at IS NULL, recipient_deleted_at IS NULL"
+                // v2.9.0 (`cancel_send`): when the recipient has read receipts
+                // OFF at delivery (`read_receipts: false`), record that so the
+                // cancel window ends at delivery without any read oracle.
+                let no_rr = matches!(r.get("read_receipts"), Some(Value::Bool(false)));
+                ReceiptKind::Delivered { no_rr }
             }
-            "read" => {
-                "UPDATE messages SET read_at = $1, receipts_pushed = false
-                  WHERE id = $2 AND read_at IS NULL AND to_slug = ANY($3)
-                  RETURNING from_slug, to_slug, n, sender_deleted_at IS NULL, recipient_deleted_at IS NULL"
-            }
-            // the sender is not told: its change is never logged (`false`)
-            "seen" => {
-                "UPDATE messages SET seen_at = $1
-                  WHERE id = $2 AND seen_at IS NULL AND read_at IS NULL AND to_slug = ANY($3)
-                  RETURNING from_slug, to_slug, n, false, recipient_deleted_at IS NULL"
-            }
+            "read" => ReceiptKind::Read,
+            "seen" => ReceiptKind::Seen,
             _ => continue,
         };
         let at = pg_text(get_or(r, "at").map(py_str).unwrap_or_else(clock::now_iso));
-        todo.push((mid, sql, at, state == "seen"));
+        todo.push((mid, kind, at));
     }
     // every row these receipts can touch is locked first, in message order
     // (the order every writer of message rows takes them in), so two devices
-    // of one reader, or a receipt and a delete, cannot deadlock
+    // of one reader, or a receipt and a delete/cancel, cannot deadlock
     let ids: Vec<&str> = todo.iter().map(|t| t.0.as_str()).collect();
-    db::query(&tx, "SELECT n FROM messages WHERE id = ANY($1) AND to_slug = ANY($2) ORDER BY n FOR UPDATE", &[&ids, &slugs]).await?;
-    for (mid, sql, at, private) in &todo {
-        let rows = db::query(&tx, sql, &[at, mid, &slugs]).await?;
+    let locked_rows = db::query(
+        &tx,
+        "SELECT n, id, read_at FROM messages WHERE id = ANY($1) AND to_slug = ANY($2) ORDER BY n FOR UPDATE",
+        &[&ids, &slugs],
+    )
+    .await?;
+    let mut locked_live: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(locked_rows.len());
+    for row in &locked_rows {
+        locked_live.insert(row.get::<_, String>(1));
+    }
+    for (mid, kind, at) in &todo {
+        let (rows, private) = match *kind {
+            ReceiptKind::Delivered { no_rr } => {
+                let rows = db::query(
+                    &tx,
+                    "UPDATE messages SET delivered_at = $1, delivered_no_read_receipts = $4, receipts_pushed = false
+                      WHERE id = $2 AND delivered_at IS NULL AND to_slug = ANY($3)
+                      RETURNING from_slug, to_slug, n, sender_deleted_at IS NULL, recipient_deleted_at IS NULL",
+                    &[at, mid, &slugs, &no_rr],
+                )
+                .await?;
+                if rows.is_empty() && no_rr {
+                    // A second device of the recipient with read receipts OFF
+                    // latches `delivered_no_read_receipts` silently (no sender
+                    // wake or change log entry).
+                    db::execute(
+                        &tx,
+                        "UPDATE messages SET delivered_no_read_receipts = true
+                          WHERE id = $1 AND to_slug = ANY($2) AND delivered_at IS NOT NULL AND NOT delivered_no_read_receipts",
+                        &[mid, &slugs],
+                    )
+                    .await?;
+                }
+                (rows, false)
+            }
+            ReceiptKind::Read => {
+                let rows = db::query(
+                    &tx,
+                    "UPDATE messages SET read_at = $1, receipts_pushed = false
+                      WHERE id = $2 AND read_at IS NULL AND to_slug = ANY($3)
+                      RETURNING from_slug, to_slug, n, sender_deleted_at IS NULL, recipient_deleted_at IS NULL",
+                    &[at, mid, &slugs],
+                )
+                .await?;
+                if claim {
+                    let status = if !rows.is_empty() {
+                        "read"
+                    } else if locked_live.contains(mid) {
+                        "already_read"
+                    } else {
+                        let cancelled = db::query_opt(
+                            &tx,
+                            "SELECT 1 FROM cancelled_messages WHERE id = $1 AND to_slug = ANY($2)",
+                            &[mid, &slugs],
+                        )
+                        .await?
+                        .is_some();
+                        if cancelled { "cancelled" } else { "not_found" }
+                    };
+                    results.push(json!({ "id": mid, "status": status }));
+                } else if rows.is_empty() && !locked_live.contains(mid) {
+                    late_candidates.push((mid.clone(), at.clone()));
+                }
+                (rows, false)
+            }
+            // the sender is not told: its change is never logged (`false`)
+            ReceiptKind::Seen => {
+                let rows = db::query(
+                    &tx,
+                    "UPDATE messages SET seen_at = $1
+                      WHERE id = $2 AND seen_at IS NULL AND read_at IS NULL AND to_slug = ANY($3)
+                      RETURNING from_slug, to_slug, n, false, recipient_deleted_at IS NULL",
+                    &[at, mid, &slugs],
+                )
+                .await?;
+                (rows, true)
+            }
+        };
         recorded += rows.len();
         for row in &rows {
             let (from, to, n): (String, String, i64) = (row.get(0), row.get(1), row.get(2));
@@ -1465,6 +1796,38 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             recipients.push(to);
         }
     }
+    // Non-claim late reads on already-cancelled messages (hub outage fallback):
+    // lock `cancelled_messages` in sorted `id` order AFTER `messages` (deadlock-free),
+    // keep the first `late_read_at`, log loudly, and report them in `late_reads`.
+    let mut late_reads: Vec<Value> = Vec::new();
+    if !late_candidates.is_empty() {
+        late_candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        late_candidates.dedup_by(|a, b| a.0 == b.0);
+        for (mid, at) in &late_candidates {
+            if let Some(row) = db::query_opt(
+                &tx,
+                "UPDATE cancelled_messages
+                    SET late_read_at = COALESCE(late_read_at, $1)
+                  WHERE id = $2 AND to_slug = ANY($3)
+                  RETURNING from_slug, to_slug, late_read_at",
+                &[at, mid, &slugs],
+            )
+            .await?
+            {
+                let from_slug: String = row.get(0);
+                let to_slug: String = row.get(1);
+                let recorded_at: String = row.get(2);
+                tracing::warn!(
+                    message_id = %mid,
+                    from = %from_slug,
+                    to = %to_slug,
+                    late_read_at = %recorded_at,
+                    "late read receipt arrived for an already-cancelled message"
+                );
+                late_reads.push(json!({ "id": mid, "late_read_at": recorded_at }));
+            }
+        }
+    }
     // G1: the receipt reaches the sender's devices and the reader's other
     // devices (read on one is read on all)
     sync::log_changes(&tx, changed).await?;
@@ -1472,7 +1835,14 @@ pub async fn receipts(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     mark_seen(hub, &c, &slugs).await?;
     hub.presence.wake(senders.iter().map(String::as_str));
     hub.presence.wake_sync(recipients.iter().map(String::as_str));
-    ok(json!({ "recorded": recorded }))
+    let mut ans = json!({ "recorded": recorded });
+    if claim {
+        ans["results"] = Value::Array(results);
+    }
+    if !late_reads.is_empty() {
+        ans["late_reads"] = Value::Array(late_reads);
+    }
+    ok(ans)
 }
 
 // -------------------------------------------------------------------- roster
@@ -1663,6 +2033,17 @@ mod tests {
         }
         for bad in ["", " ", "UPPER.case.aaaaaa", ".leading.dot", "-leading-dash", "has space", &"a".repeat(129), "emoji.😀.a"] {
             assert!(!valid_slug(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn poll_cancels_cursor_validation() {
+        let slugs = vec!["acme.aa".to_string()];
+        assert!(poll_cancels(&slugs, None).unwrap().is_none());
+        assert_eq!(poll_cancels(&slugs, Some(json!({ "acme.aa": "" }))).unwrap(), Some(vec![("acme.aa".to_string(), None)]));
+        assert_eq!(poll_cancels(&slugs, Some(json!({ "acme.aa": "42" }))).unwrap(), Some(vec![("acme.aa".to_string(), Some(42))]));
+        for bad in [json!("nope"), json!({ "acme.aa": "-1" }), json!({ "acme.aa": "abc" }), json!({ "acme.aa": 12 }), json!({ "other.bb": "" })] {
+            assert!(poll_cancels(&slugs, Some(bad.clone())).is_err(), "expected 422 for {bad}");
         }
     }
 }

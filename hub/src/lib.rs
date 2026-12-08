@@ -32,6 +32,7 @@ pub mod log;
 pub mod presence;
 pub mod profile_times;
 pub mod push;
+pub mod reactions;
 pub mod server;
 pub mod sweep;
 pub mod threads;

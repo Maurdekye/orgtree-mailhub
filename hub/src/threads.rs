@@ -65,8 +65,8 @@ pub fn pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
 }
 
 /// The columns of a thread row, in the order `Row::read` takes them.
-pub const COLS: &str = "t.n, t.lo, t.hi, t.lo_fp, t.hi_fp, t.thread, t.state, t.rev, t.created_by, t.created_at, t.state_by, t.state_at, t.op, t.lo_active_at, t.hi_active_at";
-const N_COLS: usize = 15;
+pub const COLS: &str = "t.n, t.lo, t.hi, t.lo_fp, t.hi_fp, t.thread, t.state, t.rev, t.created_by, t.created_at, t.state_by, t.state_at, t.op, t.lo_active_at, t.hi_active_at, (SELECT jsonb_build_object('revision', p.revision, 'sha256', p.sha256, 'width', p.width, 'height', p.height, 'bytes', p.bytes) FROM thread_pictures p WHERE p.thread_n = t.n) AS picture";
+const N_COLS: usize = 16;
 
 /// One thread, as stored.
 #[derive(Clone, Debug)]
@@ -86,6 +86,7 @@ pub struct Row {
     pub op: Option<String>,
     pub lo_active_at: Option<chrono::DateTime<chrono::Utc>>,
     pub hi_active_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub picture: Option<Value>,
 }
 
 impl Row {
@@ -107,6 +108,7 @@ impl Row {
             op: r.get(at + 12),
             lo_active_at: r.get(at + 13),
             hi_active_at: r.get(at + 14),
+            picture: r.get(at + 15),
         }
     }
 
@@ -182,7 +184,7 @@ impl Row {
     /// roster's opaque token, never a fingerprint.
     pub fn json(&self, me: &str) -> Value {
         let peer = self.peer(me);
-        json!({
+        let mut v = json!({
             "id": self.id(),
             "with": peer,
             "peer_owner": crate::api::pictures::owner_token(peer, self.peer_fp(me)),
@@ -193,7 +195,11 @@ impl Row {
             "created_at": clock::iso(self.created_at),
             "state_by": self.state_by,
             "state_at": clock::iso(self.state_at),
-        })
+        });
+        if let Some(pic) = &self.picture {
+            v["picture"] = pic.clone();
+        }
+        v
     }
 
     /// What the two logs keep of it once it is removed.

@@ -96,6 +96,9 @@ async fn validation_aliases_and_lww_kind_updates() {
 
     let health = Call::new("GET", "/healthz").send(&hub).await.json();
     assert!(health["features"].as_array().unwrap().contains(&json!("client_kinds")), "{health}");
+    assert!(health["features"].as_array().unwrap().contains(&json!("client_kind_system")), "{health}");
+    let page = Call::new("GET", "/").send(&hub).await.text();
+    assert!(page.contains("k-system") && page.contains("system/"), "hub operator UI styles system kinds");
 
     // Default when omitted or empty on first register -> agent/org
     let def = new_id("def");
@@ -125,6 +128,10 @@ async fn validation_aliases_and_lww_kind_updates() {
         ("org", "agent/org"),
         ("ORG", "agent/org"),
         ("org/Team-A", "agent/org/Team-A"),
+        ("system", "system"),
+        ("SYSTEM", "system"),
+        ("System/Weather", "system/Weather"),
+        ("SYSTEM/ci/deploy", "system/ci/deploy"),
         ("Bridge/Slack", "Bridge/Slack"),
         ("Sensor", "Sensor"),
         (&"x".repeat(64), &"x".repeat(64)),
@@ -145,6 +152,8 @@ async fn validation_aliases_and_lww_kind_updates() {
         json!("agent/org/"),
         json!("chat/"),
         json!("org/"),
+        json!("system/"),
+        json!("SYSTEM/   "),
         json!("a".repeat(65)),
         json!("line1\nline2"),
         json!("tab\there"),
@@ -193,7 +202,7 @@ async fn full_feature_symmetry_across_all_kinds() {
     let viewer = new_id("viewer");
     assert_eq!(register_raw(&hub, &viewer, json!({ "kind": "person" })).await.code(), 200);
 
-    let kinds = ["person", "person/vip", "agent", "agent/worker", "agent/org", "agent/org/ops", "Webhook/CI"];
+    let kinds = ["person", "person/vip", "agent", "agent/worker", "agent/org", "agent/org/ops", "system", "system/Weather", "Webhook/CI"];
     let mut actors = Vec::new();
     for (i, k) in kinds.iter().enumerate() {
         let id = new_id(&format!("k{i}"));
@@ -297,7 +306,16 @@ async fn schema_21_migrates_legacy_kinds_and_preserves_custom_and_person() {
     // Roll back to schema 20 with legacy stored kinds
     let sql = sql_client(&url).await;
     sql.batch_execute(&format!(
-        "ALTER TABLE identities DROP COLUMN kind_at;
+        "DROP TABLE IF EXISTS reaction_log;
+         DROP TABLE IF EXISTS message_reactions;
+         ALTER TABLE mailbox_heads DROP COLUMN IF EXISTS reaction_seq;
+         ALTER TABLE device_push DROP COLUMN IF EXISTS push_reactions, DROP COLUMN IF EXISTS reaction_notified_until;
+         DROP TABLE IF EXISTS thread_pictures;
+         DROP TABLE IF EXISTS cancelled_messages;
+         ALTER TABLE messages DROP COLUMN IF EXISTS delivered_no_read_receipts, DROP COLUMN IF EXISTS polled_at;
+         ALTER TABLE mailbox_log DROP COLUMN IF EXISTS deleted_from, DROP COLUMN IF EXISTS deleted_thread;
+         ALTER TABLE device_push DROP COLUMN IF EXISTS cancel_send, DROP COLUMN IF EXISTS retract_pending, DROP COLUMN IF EXISTS retract_seq;
+         ALTER TABLE identities DROP COLUMN kind_at;
          ALTER TABLE identities ALTER COLUMN kind SET DEFAULT 'org';
          ALTER TABLE threads DROP COLUMN lo_active_at, DROP COLUMN hi_active_at;
          UPDATE identities SET kind = 'person' WHERE slug = '{p}';

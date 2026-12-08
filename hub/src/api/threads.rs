@@ -10,12 +10,14 @@
 
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use deadpool_postgres::GenericClient;
-use http::StatusCode;
+use http::{Method, StatusCode};
 use serde_json::{json, Map, Value};
 
 use super::mail::{authed, mark_seen, one_address, valid_slug, ENVELOPE_COLS};
-use super::{ok, refuse, ApiError, ApiResult, Hub, Req};
+use super::{ok, read_limited, refuse, ApiError, ApiResult, Hub, Req};
+use crate::auth;
 use crate::clock;
 use crate::db;
 use crate::threads::{self, Row, COLS, LIST_DEFAULT, LIST_MAX, NAME_RULE, NEW_PER_MINUTE, OP_MAX};
@@ -358,4 +360,168 @@ pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         list.push(v);
     }
     ok(json!({ "slug": me, "threads": list, "after": if more { next } else { None } }))
+}
+
+fn picture_row_json(r: &tokio_postgres::Row) -> Value {
+    let revision: String = r.get(0);
+    let sha256: Option<String> = r.get(1);
+    let width: i32 = r.get(2);
+    let height: i32 = r.get(3);
+    let bytes: i32 = r.get(4);
+    let data: Option<Vec<u8>> = r.get(5);
+    json!({
+        "revision": revision,
+        "sha256": sha256,
+        "width": width,
+        "height": height,
+        "bytes": bytes,
+        "data": data.map(|b| B64.encode(b)),
+    })
+}
+
+/// `GET /api/threads/picture?with=<peer>&thread=<name>[&slug=<me>][&thread_ref=<id>]`
+/// and `POST /api/threads/picture {"with", "thread", "picture", "slug"?, "thread_ref"?}`
+/// (feature `thread_pictures`, schema 23). Participant-only; never traces image bytes.
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn picture(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let pairs = auth::pairs(req.auth_header());
+    if req.method == Method::GET {
+        let c = hub.db.get().await?;
+        let slugs = auth::authenticate(&c, &pairs).await?;
+        if slugs.is_empty() {
+            return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+        }
+        let asked = req.query("slug").map(|s| Value::String(s.to_string()));
+        let me = one_address(&slugs, asked.as_ref())?;
+        let with = match req.query("with") {
+            Some(a) if valid_slug(a) => a.to_string(),
+            _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "with must be an address on this hub"),
+        };
+        let name = match req.query("thread") {
+            Some(t) if threads::valid_name(t) => t.to_string(),
+            _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, NAME_RULE),
+        };
+        let thread_ref = req.query("thread_ref").filter(|s| !s.is_empty()).map(str::to_string);
+        let Some(t) = threads::find(&c, &me, &with, &name, false).await? else {
+            return threads::unknown(&name, &with);
+        };
+        if thread_ref.is_some_and(|r| r != t.id()) {
+            return threads::unknown(&name, &with);
+        }
+        let pic = db::query_opt(
+            &c,
+            "SELECT revision, sha256, width, height, bytes, data FROM thread_pictures WHERE thread_n = $1",
+            &[&t.n],
+        )
+        .await?
+        .map(|r| picture_row_json(&r))
+        .unwrap_or(Value::Null);
+        mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+        return ok(json!({
+            "id": t.id(),
+            "with": with,
+            "peer_owner": super::pictures::owner_token(&with, t.peer_fp(&me)),
+            "thread": t.thread,
+            "picture": pic,
+        }));
+    }
+
+    let bytes = read_limited(std::mem::take(&mut req.body), super::pictures::MAX_BODY).await?;
+    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&bytes) else {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid thread picture request");
+    };
+    let mut c = hub.db.get().await?;
+    let slugs = auth::authenticate(&c, &pairs).await?;
+    if slugs.is_empty() {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
+    let me = one_address(&slugs, body.get("slug"))?;
+    let with = with_of(&body)?;
+    req.refusal_to = Some(with.clone());
+    let name = name_of(&body)?;
+    let thread_ref = match body.get("thread_ref") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
+    };
+    // Decode and verify the normalized PNG BEFORE taking any database lock.
+    let incoming = super::pictures::validate(body.get("picture").unwrap_or(&Value::Null))?;
+    let inc_rev = incoming["revision"].as_str().unwrap_or_default().to_string();
+    let inc_sha = incoming["sha256"].as_str().map(str::to_string);
+    let inc_w = incoming["width"].as_i64().unwrap_or(0) as i32;
+    let inc_h = incoming["height"].as_i64().unwrap_or(0) as i32;
+    let inc_bytes = incoming["bytes"].as_i64().unwrap_or(0) as i32;
+    let inc_data = match incoming["data"].as_str() {
+        Some(d) => Some(B64.decode(d).map_err(|_| ApiError::Body(StatusCode::UNPROCESSABLE_ENTITY, json!({ "detail": "invalid profile picture; use a bounded static normalized PNG" })))?),
+        None => None,
+    };
+
+    let tx = c.transaction().await?;
+    lock_pair(&tx, &me, &with).await?;
+    // Revalidate credentials under the identity lock against address turnover.
+    if !auth::authenticate(&tx, &pairs).await?.contains(&me) {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
+    refused_as_a_send(&tx, &me, &with).await?;
+    let Some(mut t) = threads::find(&tx, &me, &with, &name, true).await? else {
+        return threads::unknown(&name, &with);
+    };
+    if thread_ref.is_some_and(|r| r != t.id()) {
+        return threads::unknown(&name, &with);
+    }
+    let old = db::query_opt(
+        &tx,
+        "SELECT revision, sha256, width, height, bytes, data FROM thread_pictures WHERE thread_n = $1 FOR UPDATE",
+        &[&t.n],
+    )
+    .await?
+    .map(|r| picture_row_json(&r));
+
+    let changed = match &old {
+        Some(old) if old["revision"].as_str() == Some(inc_rev.as_str()) => {
+            if *old != incoming {
+                return refuse(StatusCode::CONFLICT, "picture revision already has different content");
+            }
+            false
+        }
+        Some(old) => old["revision"].as_str() < Some(inc_rev.as_str()),
+        None => true,
+    };
+    if changed {
+        db::execute(
+            &tx,
+            "INSERT INTO thread_pictures (thread_n, revision, sha256, width, height, bytes, data)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (thread_n) DO UPDATE
+               SET revision = EXCLUDED.revision, sha256 = EXCLUDED.sha256,
+                   width = EXCLUDED.width, height = EXCLUDED.height,
+                   bytes = EXCLUDED.bytes, data = EXCLUDED.data",
+            &[&t.n, &inc_rev, &inc_sha, &inc_w, &inc_h, &inc_bytes, &inc_data],
+        )
+        .await?;
+        t.picture = Some(json!({
+            "revision": inc_rev,
+            "sha256": inc_sha,
+            "width": inc_w,
+            "height": inc_h,
+            "bytes": inc_bytes,
+        }));
+        threads::log_changes(&tx, vec![(t.lo.clone(), t.n), (t.hi.clone(), t.n)]).await?;
+    }
+    tx.commit().await?;
+    mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+    if changed {
+        hub.presence.wake([me.as_str(), with.as_str()]);
+    }
+    let viewer = [me.clone()];
+    let hide = with != me && hub.lockdown.closed_to(&with, &viewer);
+    let final_pic = if changed { incoming } else { old.unwrap_or(incoming) };
+    ok(json!({
+        "changed": changed,
+        "id": t.id(),
+        "with": with,
+        "peer_owner": super::pictures::owner_token(&with, t.peer_fp(&me)),
+        "thread": t.json_for(&me, hide),
+        "picture": final_pic,
+    }))
 }

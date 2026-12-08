@@ -1,5 +1,103 @@
 # Mail hub development invariants
 
+- 2026-12-06: System client kind (feature `client_kind_system`, 2.9.0, no
+  schema change; docs/v2-additions.md "Symmetric client kinds"). Adds `system`
+  and `system/<X>` as a fourth recognized base kind in `hub/src/kinds.rs`
+  (`base_kind` -> `Some("system")`, empty `system/` refused with 422, legacy
+  reads pass verbatim, hub stays 100% feature-symmetric). `translate::plan`
+  NEVER translates messages whose recipient has base `"system"` (even when
+  `translate_agents` is true) so deterministic commands arrive verbatim;
+  messages FROM `"system"` follow normal translation rules. Operator page
+  `hub/static/index.html` styles `k-system` in teal (`#4fd1c5`) with a crisp
+  small-radius border (`3px`). No command-list protocol yet.
+  [decided: user 2026-12-06 mdb02e05c826d, m85c4a5eabc1a via Orgtree docket
+  hub-client-kind-system-system-and-system-automat; verified: hub/src/kinds.rs,
+  translate.rs, api/ops.rs, static/index.html; tests/client_kinds.rs,
+  tests/translation.rs]
+
+- 2026-12-06: Thread pictures (feature `thread_pictures`, 2.9.0, schema 23;
+  docs/v2-additions.md "Thread pictures"). One bounded canonical PNG (or removal
+  tombstone) per thread in `thread_pictures` (`PRIMARY KEY (thread_n) REFERENCES
+  threads(n) ON DELETE CASCADE`), reusing `api/pictures.rs::validate` (<=512x512,
+  <=256 KiB, IHDR/IDAT/IEND only, no SVG/animation, logical LWW `revision`).
+  `GET`/`POST /api/threads/picture` are participant-only (`threads::find` with
+  current fingerprint + optional `thread_ref`); POST takes `lock_pair` +
+  `refused_as_a_send`, leaves `threads.rev` and `active_at` untouched, and logs
+  to `thread_log` for both sides. Thread JSON carries additive `picture`
+  metadata without `data` bytes. Address turnover (`owner_changed`) and sweep
+  cascade-delete `thread_pictures`. Never trace picture bodies. A test faking an
+  older schema must `DROP TABLE IF EXISTS thread_pictures` before `threads`.
+  [decided: user 2026-12-06 m2145687ae1b6 via Orgtree docket
+  thread-pictures-a-picture-per-hub-thread-shown-i; verified: hub/src/threads.rs,
+  api/threads.rs, api/mod.rs, api/ops.rs, migrations/0023_thread_pictures.sql;
+  tests/thread_pictures.rs]
+
+- 2026-12-06: Unsend an unread message (feature `cancel_send`, 2.9.0,
+  schema 22; docs/v2-additions.md "Cancel sending an unread message").
+  - `POST /api/messages/{id}/cancel` (`history::cancel_message`) locks
+    `messages` (`FOR UPDATE`) -> `attachments` (`ORDER BY id FOR UPDATE`) ->
+    `device_push` -> `mailbox_heads` (sorted slug order via
+    `sync::lock_heads`).
+  - Window boundaries: `read_at` -> 409 `already_read` (`"Already read, so it
+    can't be unsent"`); `delivered_at` with `delivered_no_read_receipts`,
+    `seen_at`, or `polled_at` -> 409 `already_delivered` (`"Already delivered,
+    so it can't be unsent"`). `POST /api/receipts` records
+    `messages.delivered_no_read_receipts` from optional boolean `read_receipts`
+    on `state: "delivered"` (latched silently if a second no-rr device delivers).
+    `poll_check` locks due queued rows `ORDER BY n FOR UPDATE` and stamps
+    `messages.polled_at`; `/api/sync` custody (`state = 'fetched'`) never sets
+    `polled_at`.
+  - Complete removal ("nothing left behind"): deletes attachments + long-body
+    blobs, deletes message row (cascading `translate_jobs` /
+    `message_translations`), inserts `cancelled_messages` tombstone (idempotent
+    sender retry & 409 in `send_core` preventing resurrection; pruned with
+    `HUB_RETENTION_DAYS`), queues UnifiedPush wake + opt-in Web Push retraction
+    (`device_push.cancel_send = true`, silent replacement or `clear: true`,
+    never `"Message cancelled"` text), and logs `deleted` sync tombstones for
+    both sides (recipient carries optional `deleted_from` and, only when caller
+    asked for threads, `deleted_thread`).
+  - A test that fakes an older schema must drop `cancelled_messages`,
+    `messages.delivered_no_read_receipts`, `messages.polled_at`,
+    `mailbox_log.deleted_from`, `mailbox_log.deleted_thread`, and
+    `device_push.{cancel_send,retract_pending,retract_seq}` too.
+  [decided: user 2026-12-06 m1bfb0bfa0d89, m31895bdefcf9 via Orgtree docket
+  cancel-sending-a-message-until-it-is-read-mail-h; verified:
+  hub/migrations/0022_cancel_send.sql, hub/src/db.rs, api/ops.rs, api/mod.rs,
+  api/mail.rs, api/sync.rs, api/history.rs, push.rs, webpush.rs, sweep.rs;
+  tests/cancel_send.rs, tests/webpush.rs]
+
+- 2026-12-06: Plain message reactions (feature `reactions`, 2.9.0, schema 24;
+  docs/v2-additions.md "Reactions"). Pure reaction state only — NO first-reaction
+  storage or treatment and NO synthetic `kind: "reaction"` messages on the hub
+  (USER 2026-12-06 15:11Z `m62b53813625d`).
+  - `hub/src/reactions.rs` owns the pure-Rust UTS #51 emoji validator &
+    canonicalizer (mirrored in Hubchat and Orgtree), rolling 60/min rate limiter,
+    cursors, coalesced `reaction_log` (`mailbox_heads.reaction_seq`), and batched
+    `for_messages` reads (zero N+1).
+  - `POST /api/reactions` (`hub/src/api/reactions.rs`) obeys global lock order:
+    `identities` (sorted slug) -> `messages FOR UPDATE` -> `message_reactions`
+    -> `push::queue_reaction` (peer add only, live peer copy, `push_reactions = true`)
+    -> `sync::lock_heads` + `reactions::log_changes` LAST. Enforces 10/actor &
+    20/message caps (422), two-way block & recipient lockdown (403), live copy
+    (404), Invisible frozen `last_seen`/`active_at`, and never reopens closed threads.
+  - NOT ASKING IS 2.8's ANSWER: `"reactions"` appears in `/api/sync`, `/api/poll`,
+    `/api/stream`, and `/api/history` only when requested; `POST /api/push`
+    defaults `push_reactions = false`. Web Push initializes
+    `reaction_notified_until = max(message_reactions.n)` when turning on,
+    coalesces unread mail + active peer reactions without inflating `app_badge`,
+    and leaks nothing when `preview = false`.
+  - Address takeover (`reactions::owner_changed`), copy deletion (`api/history.rs`),
+    and retention sweep (`sweep.rs`) clean up `reaction_log` (and `message_reactions`
+    cascades on message delete). A test rolling back schema below 22 must drop
+    `reaction_log`, `message_reactions`, `mailbox_heads.reaction_seq`,
+    `device_push.push_reactions`, and `device_push.reaction_notified_until`.
+  [decided: user 2026-12-06 15:11Z m62b53813625d, 15:17Z md912a2480367 via
+  Orgtree docket reactions-part-1-mail-hub-2-9-0-plain-reactions-h; verified:
+  hub/src/reactions.rs, api/reactions.rs, api/mail.rs, api/sync.rs,
+  api/history.rs, api/stream.rs, api/ops.rs, push.rs, webpush.rs, sweep.rs,
+  migrations/0024_reactions.sql, hubtool.py; tests/reactions.rs,
+  tests/reactions_push.rs, tests/test_hubtool_reactions.py]
+
 - 2026-12-05: Symmetric client kinds (feature `client_kinds`, 2.8.0, schema 21;
   docs/v2-additions.md "Symmetric client kinds").
   - `hub/src/kinds.rs` owns all kind validation, legacy alias translation

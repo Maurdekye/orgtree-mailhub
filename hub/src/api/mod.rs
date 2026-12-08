@@ -14,6 +14,7 @@ pub mod keys;
 pub mod mail;
 pub mod ops;
 pub mod pictures;
+pub mod reactions;
 pub mod stream;
 pub mod sync;
 pub mod threads;
@@ -71,6 +72,8 @@ pub struct Hub {
     pub lockdown: crate::lockdown::Lockdowns,
     /// the open WebSocket streams (v2.5.0)
     pub streams: stream::Streams,
+    /// per-address rolling reaction rate limit (v2.9.0; 60 writes / 60s)
+    pub reactions_rate: crate::reactions::RateLimiter,
 }
 
 pub type Resp = Response<Body>;
@@ -296,10 +299,13 @@ enum Route {
     ThreadsCreate,
     ThreadsState,
     ThreadsSend,
+    ThreadsPicture,
+    Reactions,
     Conversations,
     Directory,
     History,
     DeleteMessage,
+    CancelMessage,
     MessageBody,
     DeleteConversation,
     UploadStart,
@@ -343,6 +349,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/blocks" => return get_or_post(BlocksGet, BlocksSet),
         "/api/lockdown" => return get_or_post(LockdownGet, LockdownSet),
         "/api/threads" => return get_or_post(ThreadsList, ThreadsCreate),
+        "/api/threads/picture" => return get_or_post(ThreadsPicture, ThreadsPicture),
         _ => {}
     }
     // POST here is the active signal; DELETE still signs out a device that
@@ -382,6 +389,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/send" => (Send, Method::POST),
         "/api/threads/state" => (ThreadsState, Method::POST),
         "/api/threads/send" => (ThreadsSend, Method::POST),
+        "/api/reactions" => (Reactions, Method::POST),
         "/api/receipts" => (Receipts, Method::POST),
         "/api/attachments" => (Upload, Method::POST),
         "/api/attachments/copy" => (AttachmentCopy, Method::POST),
@@ -410,13 +418,17 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
                 (Download, Method::GET)
             } else if let Some(id) = p.strip_prefix("/api/messages/") {
                 // a message id is the client's: everything after the prefix
-                // (G6: `.../body` read with GET is the message's whole body)
+                // (G6: `.../body` read with GET is the message's whole body;
+                // v2.9.0: `.../cancel` with POST cancels an unread sent message)
                 if id.is_empty() {
                     return None;
                 }
                 match id.strip_suffix("/body") {
                     Some(mid) if !mid.is_empty() && *method == Method::GET => (MessageBody, Method::GET),
-                    _ => (DeleteMessage, Method::DELETE),
+                    _ => match id.strip_suffix("/cancel") {
+                        Some(mid) if !mid.is_empty() && *method != Method::DELETE => (CancelMessage, Method::POST),
+                        _ => (DeleteMessage, Method::DELETE),
+                    },
                 }
             } else if let Some(with) = p.strip_prefix("/api/conversations/") {
                 if with.is_empty() || with.contains('/') {
@@ -581,12 +593,18 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         Route::ThreadsCreate => threads::create(hub, req).await,
         Route::ThreadsState => threads::state(hub, req).await,
         Route::ThreadsSend => mail::send_named(hub, req).await,
+        Route::ThreadsPicture => threads::picture(hub, req).await,
+        Route::Reactions => reactions::react(hub, req).await,
         Route::Conversations => history::conversations(hub, req).await,
         Route::Directory => mail::directory(hub, req).await,
         Route::History => history::history(hub, req).await,
         Route::DeleteMessage => {
             let id = req.path.strip_prefix("/api/messages/").unwrap_or_default().to_string();
             history::delete_message(hub, req, &id).await
+        }
+        Route::CancelMessage => {
+            let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/cancel")).unwrap_or_default().to_string();
+            history::cancel_message(hub, req, &id).await
         }
         Route::MessageBody => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/body")).unwrap_or_default().to_string();
@@ -641,6 +659,15 @@ mod tests {
         assert_eq!(route(&Method::POST, "/api/threads/state"), Some(Ok(Route::ThreadsState)));
         assert_eq!(route(&Method::POST, "/api/threads/send"), Some(Ok(Route::ThreadsSend)));
         assert_eq!(route(&Method::GET, "/api/threads/send"), Some(Err("POST")));
+        assert_eq!(route(&Method::GET, "/api/threads/picture"), Some(Ok(Route::ThreadsPicture)));
+        assert_eq!(route(&Method::POST, "/api/threads/picture"), Some(Ok(Route::ThreadsPicture)));
+        assert_eq!(route(&Method::DELETE, "/api/threads/picture"), Some(Err("GET, POST")));
         assert_eq!(route(&Method::POST, "/api/threads/other"), None);
+        // v2.9.0
+        assert_eq!(route(&Method::POST, "/api/messages/abc/cancel"), Some(Ok(Route::CancelMessage)));
+        assert_eq!(route(&Method::GET, "/api/messages/abc/cancel"), Some(Err("POST")));
+        assert_eq!(route(&Method::DELETE, "/api/messages/abc/cancel"), Some(Ok(Route::DeleteMessage)));
+        assert_eq!(route(&Method::POST, "/api/reactions"), Some(Ok(Route::Reactions)));
+        assert_eq!(route(&Method::GET, "/api/reactions"), Some(Err("POST")));
     }
 }

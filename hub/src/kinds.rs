@@ -1,13 +1,17 @@
-//! Client kinds (feature `client_kinds`, Mail hub 2.8.0, schema 21).
+//! Client kinds (feature `client_kinds`, Mail hub 2.8.0, schema 21; `system`
+//! added in Mail hub 2.9.0, feature `client_kind_system`).
 //!
 //! Every registered address declares an informational `kind` string. As far as
-//! the hub is concerned, all kinds have identical features; only translation's
-//! `translate_agents` setting inspects whether an address has base `"agent"`.
+//! the hub is concerned, all kinds have identical features; only translation
+//! inspects `base_kind` (`translate_agents` for `"agent"`, and never
+//! translating messages sent TO `"system"` so deterministic commands arrive
+//! verbatim).
 //!
 //! Canonical built-in hierarchy:
 //! - `"person"` and `"person/<X>"`
 //! - `"agent"` and `"agent/<X>"`
 //! - `"agent/org"` and `"agent/org/<X>"`
+//! - `"system"` and `"system/<X>"`
 //! - any other arbitrary single-line printable string (1..=64 Unicode scalar
 //!   characters) as a custom type.
 //!
@@ -63,6 +67,7 @@ pub fn parse_kind(raw: &str) -> Result<Option<String>, String> {
             "person" => "person".to_string(),
             "agent" | "chat" => "agent".to_string(),
             "org" => "agent/org".to_string(),
+            "system" => "system".to_string(),
             _ => trimmed.to_string(),
         },
         Some((head, rest)) => {
@@ -74,6 +79,13 @@ pub fn parse_kind(raw: &str) -> Result<Option<String>, String> {
                         return Err("kind subtype after 'person/' cannot be empty".into());
                     }
                     format!("person/{sub}")
+                }
+                "system" => {
+                    let sub = rest.trim();
+                    if sub.is_empty() {
+                        return Err("kind subtype after 'system/' cannot be empty".into());
+                    }
+                    format!("system/{sub}")
                 }
                 "org" => {
                     let sub = rest.trim();
@@ -137,9 +149,10 @@ pub fn legacy_kind(kind: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Top-level built-in base kind (`"person"` or `"agent"`), or `None` for custom kinds.
-/// `"agent/org"` and `"agent/org/*"` have base `"agent"`. Legacy `"chat"` and `"org"`
-/// values are also recognized defensively as `"agent"`.
+/// Top-level built-in base kind (`"person"`, `"agent"`, or `"system"`), or
+/// `None` for custom kinds. `"agent/org"` and `"agent/org/*"` have base
+/// `"agent"`. Legacy `"chat"` and `"org"` values are also recognized
+/// defensively as `"agent"`.
 pub fn base_kind(kind: &str) -> Option<&'static str> {
     let trimmed = kind.trim();
     if trimmed.is_empty() {
@@ -149,6 +162,7 @@ pub fn base_kind(kind: &str) -> Option<&'static str> {
     match head.to_ascii_lowercase().as_str() {
         "person" => Some("person"),
         "agent" | "chat" | "org" => Some("agent"),
+        "system" => Some("system"),
         _ => None,
     }
 }
@@ -180,6 +194,8 @@ mod tests {
         assert_eq!(parse_kind("ORG").unwrap(), Some("agent/org".into()));
         assert_eq!(parse_kind("agent/org").unwrap(), Some("agent/org".into()));
         assert_eq!(parse_kind("Agent/ORG").unwrap(), Some("agent/org".into()));
+        assert_eq!(parse_kind("system").unwrap(), Some("system".into()));
+        assert_eq!(parse_kind("SYSTEM").unwrap(), Some("system".into()));
     }
 
     #[test]
@@ -192,6 +208,8 @@ mod tests {
         assert_eq!(parse_kind("chat/ORG/Support").unwrap(), Some("agent/org/Support".into()));
         assert_eq!(parse_kind("org/Support Team").unwrap(), Some("agent/org/Support Team".into()));
         assert_eq!(parse_kind("Agent/Org/Support Team").unwrap(), Some("agent/org/Support Team".into()));
+        assert_eq!(parse_kind("System/Weather").unwrap(), Some("system/Weather".into()));
+        assert_eq!(parse_kind("SYSTEM/ci/deploy").unwrap(), Some("system/ci/deploy".into()));
         assert_eq!(parse_kind("  Weather-Bot  ").unwrap(), Some("Weather-Bot".into()));
         assert_eq!(parse_kind("MCP Bridge").unwrap(), Some("MCP Bridge".into()));
         assert_eq!(parse_kind("ci/runner").unwrap(), Some("ci/runner".into()));
@@ -209,6 +227,8 @@ mod tests {
             "chat/org/",
             "chat/ORG/  ",
             "org/",
+            "system/",
+            "SYSTEM/   ",
             "foo\nbar",
             "foo\tbar",
             "foo\rbar",
@@ -238,6 +258,10 @@ mod tests {
         assert_eq!(base_kind("chat"), Some("agent"));
         assert_eq!(base_kind("org"), Some("agent"));
         assert_eq!(base_kind(""), Some("agent"));
+        assert_eq!(base_kind("system"), Some("system"));
+        assert_eq!(base_kind("SYSTEM"), Some("system"));
+        assert_eq!(base_kind("system/Weather"), Some("system"));
+        assert_eq!(base_kind("SYSTEM/ci/deploy"), Some("system"));
         assert_eq!(base_kind("weather-bot"), None);
         assert_eq!(base_kind("ci/runner"), None);
     }
@@ -251,6 +275,8 @@ mod tests {
         assert_eq!(legacy_kind("agent/claude-code"), "chat");
         assert_eq!(legacy_kind("person"), "person");
         assert_eq!(legacy_kind("person/vip"), "person");
+        assert_eq!(legacy_kind("system"), "system");
+        assert_eq!(legacy_kind("system/Weather"), "system/Weather");
         assert_eq!(legacy_kind("Bridge/CI"), "Bridge/CI");
     }
 }

@@ -33,7 +33,7 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
     if removed > 0 {
         tracing::info!(removed, "removed partial uploads left by a previous run");
     }
-    let hub = Arc::new(Hub { cfg, db, presence: Presence::default(), typing: Default::default(), shutdown: CancellationToken::new(), writing: papaya::HashSet::new(), door: std::sync::OnceLock::new(), push_dns: Arc::new(tokio::sync::Semaphore::new(8)), push_delivery_dns: Arc::new(tokio::sync::Semaphore::new(4)), push_dns_addresses: Arc::new(papaya::HashSet::new()), translate: Default::default(), streams: Default::default(), blocks: Default::default(), lockdown: Default::default() });
+    let hub = Arc::new(Hub { cfg, db, presence: Presence::default(), typing: Default::default(), shutdown: CancellationToken::new(), writing: papaya::HashSet::new(), door: std::sync::OnceLock::new(), push_dns: Arc::new(tokio::sync::Semaphore::new(8)), push_delivery_dns: Arc::new(tokio::sync::Semaphore::new(4)), push_dns_addresses: Arc::new(papaya::HashSet::new()), translate: Default::default(), streams: Default::default(), blocks: Default::default(), lockdown: Default::default(), reactions_rate: Default::default() });
     // v2.6.0: who blocks whom (the mirror for heartbeats and sync prints)
     {
         let c = hub.db.get().await.context("could not read the blocks")?;

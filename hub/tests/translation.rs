@@ -592,3 +592,56 @@ async fn client_kinds_translation_matrix() {
     assert_eq!(rig.seen(&org, &a_to_o2).await["translation"]["source_lang"], json!("he"));
     assert_eq!(rig.seen(&org, &a_to_o2).await["translation"]["lang"], json!("fr"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_client_kind_translation_rules() {
+    let rig = Rig::start("hubtrsys").await;
+    let person = rig.register("per", "person").await;
+    let agent = rig.register("agt", "agent/worker").await;
+    let custom = rig.register("cus", "Bridge/Slack").await;
+    let sys_bare = rig.register("sys", "system").await;
+    let sys_sub = rig.register("syssub", "system/Weather").await;
+
+    rig.reads(&person, "en").await;
+    rig.reads(&agent, "he").await;
+    rig.reads(&custom, "fr").await;
+    rig.reads(&sys_bare, "es").await;
+    rig.reads(&sys_sub, "ja").await;
+
+    // translate_agents = false:
+    // - TO system / system/*: NEVER translated (commands must arrive verbatim)
+    // - FROM system / system/* TO person/custom: translated normally
+    // - FROM system TO agent: skipped while translate_agents is off
+    rig.settings(json!({ "enabled": true, "default_language": "de", "monthly_limit_usd": 5, "translate_agents": false }));
+    let p_to_s = rig.send(&person, &sys_bare, "/help").await;
+    let p_to_ss = rig.send(&person, &sys_sub, "/forecast nyc").await;
+    let c_to_s = rig.send(&custom, &sys_bare, "/ping").await;
+    let s_to_ss = rig.send(&sys_bare, &sys_sub, "/sync").await;
+    let s_to_p = rig.send(&sys_bare, &person, "Sunny 22C").await;
+    let ss_to_c = rig.send(&sys_sub, &custom, "Clear skies").await;
+    let s_to_a = rig.send(&sys_bare, &agent, "Deploy ok").await;
+    assert_eq!(rig.work().await, 2, "only outgoing system->non-agent pairs translate when translate_agents is off");
+    assert!(rig.seen(&sys_bare, &p_to_s).await.get("translation").is_none());
+    assert!(rig.seen(&sys_sub, &p_to_ss).await.get("translation").is_none());
+    assert!(rig.seen(&sys_bare, &c_to_s).await.get("translation").is_none());
+    assert!(rig.seen(&sys_sub, &s_to_ss).await.get("translation").is_none());
+    assert_eq!(rig.seen(&person, &s_to_p).await["translation"]["status"], json!("translated"));
+    assert_eq!(rig.seen(&person, &s_to_p).await["translation"]["source_lang"], json!("es"));
+    assert_eq!(rig.seen(&custom, &ss_to_c).await["translation"]["status"], json!("translated"));
+    assert_eq!(rig.seen(&custom, &ss_to_c).await["translation"]["source_lang"], json!("ja"));
+    assert!(rig.seen(&agent, &s_to_a).await.get("translation").is_none());
+
+    // translate_agents = true:
+    // - TO system / system/*: STILL NEVER translated
+    // - FROM system TO agent: NOW translated
+    rig.settings(json!({ "enabled": true, "default_language": "de", "monthly_limit_usd": 5, "translate_agents": true }));
+    let p_to_s2 = rig.send(&person, &sys_bare, "/status").await;
+    let a_to_ss2 = rig.send(&agent, &sys_sub, "/radar").await;
+    let s_to_a2 = rig.send(&sys_bare, &agent, "All green").await;
+    assert_eq!(rig.work().await, 1, "messages TO system stay untranslated even when translate_agents is on");
+    assert!(rig.seen(&sys_bare, &p_to_s2).await.get("translation").is_none());
+    assert!(rig.seen(&sys_sub, &a_to_ss2).await.get("translation").is_none());
+    assert_eq!(rig.seen(&agent, &s_to_a2).await["translation"]["status"], json!("translated"));
+    assert_eq!(rig.seen(&agent, &s_to_a2).await["translation"]["source_lang"], json!("es"));
+    assert_eq!(rig.seen(&agent, &s_to_a2).await["translation"]["lang"], json!("he"));
+}

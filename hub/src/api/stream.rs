@@ -272,12 +272,14 @@ fn start(hub: &Arc<Hub>, creds: &HeaderValue, f: RequestFrame) -> Pending {
                 v => v.to_string(),
             }),
         };
-        // v2.7.0: a poll that asks for thread news carries its cursors in
-        // the frame's body, beside `wait`
+        // v2.7.0 / v2.9.0: a poll that asks for thread, reaction, or cancel news
+        // carries its cursors in the frame's body, beside `wait`
         let threads = f.body.get("threads").cloned();
+        let reactions = f.body.get("reactions").cloned();
+        let cancels = f.body.get("cancels").cloned();
         let client_kinds = super::mail::parse_client_kinds(f.body.get("client_kinds"));
         ("/api/poll", match (wait, client_kinds) {
-            (Ok(w), Ok(ck)) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w, threads, ck).await }),
+            (Ok(w), Ok(ck)) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w, threads, reactions, cancels, ck).await }),
             (Err(input), _) => Box::pin(async move { Err(ApiError::Body(StatusCode::UNPROCESSABLE_ENTITY, wire::query_error("wait", true, &input))) }),
             (_, Err(e)) => Box::pin(async move { Err(e) }),
         })

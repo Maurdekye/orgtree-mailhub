@@ -20,7 +20,7 @@ use http::StatusCode;
 use serde_json::{json, Map, Value};
 
 use super::mail::{caller, envelope_v2, mark_seen, put_seen, put_thread, thread_name, ENVELOPE_COLS};
-use super::{ok, refuse, sync, ApiResult, Hub, Req};
+use super::{ok, refuse, sync, ApiError, ApiResult, Hub, Req};
 use crate::blobs::blob_path;
 use crate::clock;
 use crate::db;
@@ -82,6 +82,11 @@ async fn scope(c: &impl GenericClient, me: &str, with: &str, thread: Option<&str
 
 /// `threads=1`: the caller knows threads, so envelopes carry `thread`.
 fn asks_threads(v: Option<&str>) -> bool {
+    matches!(v, Some("1") | Some("true"))
+}
+
+/// `reactions=1`: the caller knows reactions, so messages with reactions carry `reactions`.
+fn asks_reactions(v: Option<&str>) -> bool {
     matches!(v, Some("1") | Some("true"))
 }
 
@@ -282,6 +287,7 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let thread = req.query("thread").map(str::to_string);
     let main = req.query("main").map(str::to_string);
     let asked = asks_threads(req.query("threads"));
+    let asked_reactions = asks_reactions(req.query("reactions"));
     let c = hub.db.get().await?;
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
     let scope = scope(&c, &me, &with, thread.as_deref(), main.as_deref()).await?;
@@ -312,6 +318,12 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     } else {
         None
     };
+    let mut rx_map = if asked_reactions {
+        let ns: Vec<i64> = page.iter().map(|r| r.get("n")).collect();
+        crate::reactions::for_messages(&c, &ns).await?
+    } else {
+        std::collections::HashMap::new()
+    };
     let messages: Vec<Value> = page
         .iter()
         .map(|r| {
@@ -322,6 +334,12 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             if r.get::<_, String>("to_slug") == me {
                 if let Some(t) = crate::translate::envelope_translation(r) {
                     m.insert("translation".into(), t);
+                }
+            }
+            // v2.9.0: reactions when requested and non-empty
+            if let Some(rx) = rx_map.remove(&r.get::<_, i64>("n")) {
+                if !rx.is_empty() {
+                    m.insert("reactions".into(), Value::Array(rx));
                 }
             }
             Value::Object(m)
@@ -374,8 +392,9 @@ async fn delete_copies(
         files.extend(att.iter().map(|r| r.get::<_, String>(0)));
         db::execute(tx, "DELETE FROM messages WHERE id = ANY($1)", &[&purge]).await?;
     }
-    // v2.4.0: the reader's translations go with their copies
+    // v2.4.0 / v2.9.0: the reader's translations and reaction log go with their copies
     crate::translate::forget(tx, me, ns).await?;
+    db::execute(tx, "DELETE FROM reaction_log WHERE slug = $1 AND message_n = ANY($2)", &[&me, &ns]).await?;
     sync::log_deletions(tx, me, &gone).await?;
     Ok((gone, files, owed))
 }
@@ -421,6 +440,137 @@ pub async fn delete_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
     hub.presence.wake_sync([me.as_str()]);
     hub.presence.wake(owed.iter().map(String::as_str));
     ok(json!({ "deleted": gone.len() }))
+}
+
+/// `POST /api/messages/{id}/cancel[?slug=]` (v2.9.0, feature `cancel_send`):
+/// atomically cancel sending a message while it is still unread by the recipient.
+///
+/// Lock order matches the hub invariant: `messages` (`FOR UPDATE`) -> `attachments`
+/// (`ORDER BY id FOR UPDATE`) -> `device_push` -> `mailbox_heads` (sorted slug order).
+///
+/// - If `read_at` is set: `409 Conflict` (`reason: "already_read"`).
+/// - If delivered to a recipient with Read receipts OFF (`delivered_at` &
+///   `delivered_no_read_receipts`), privately marked `seen_at`, or pulled by a
+///   legacy `/api/poll` client (`polled_at`): `409 Conflict` (`reason: "already_delivered"`).
+/// - On success: removes message row (cascading pending translations), removes
+///   attachments & long-body blob, records tombstone in `cancelled_messages`
+///   (idempotent retry & blocks late send resurrection), queues push retraction,
+///   and logs sync `deleted` tombstones for both sender and recipient.
+#[tracing::instrument(level = "debug", skip(hub, req), ret(level = "debug"), err(level = "debug", Debug))]
+pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult {
+    let me = caller(hub, req).await?;
+    if id.is_empty() || id.contains('\0') {
+        return refuse(StatusCode::NOT_FOUND, "no such message");
+    }
+    let mut c = hub.db.get().await?;
+    let tx = c.transaction().await?;
+    let Some(row) = db::query_opt(
+        &tx,
+        "SELECT m.n, m.from_slug, m.to_slug, m.sender_deleted_at, m.recipient_deleted_at,
+                m.delivered_at, m.delivered_no_read_receipts, m.read_at, m.seen_at, m.polled_at,
+                (SELECT th.thread FROM threads th WHERE th.n = m.thread_n) AS thread_name
+           FROM messages m WHERE m.id = $1 FOR UPDATE",
+        &[&id],
+    )
+    .await?
+    else {
+        let prev = db::query_opt(
+            &tx,
+            "SELECT late_read_at FROM cancelled_messages WHERE id = $1 AND from_slug = $2",
+            &[&id, &me],
+        )
+        .await?;
+        if let Some(prev) = prev {
+            let mut ans = json!({ "cancelled": true, "already_cancelled": true });
+            if let Some(late) = prev.get::<_, Option<String>>(0).filter(|s| !s.is_empty()) {
+                ans["late_read_at"] = json!(late);
+            }
+            return ok(ans);
+        }
+        return refuse(StatusCode::NOT_FOUND, "no such message");
+    };
+    let n: i64 = row.get(0);
+    let from_slug: String = row.get(1);
+    let to_slug: String = row.get(2);
+    let sender_deleted = row.get::<_, Option<DateTime<Utc>>>(3).is_some();
+    let recipient_deleted = row.get::<_, Option<DateTime<Utc>>>(4).is_some();
+    let delivered_at: Option<String> = row.get(5);
+    let delivered_no_rr: bool = row.get(6);
+    let read_at: Option<String> = row.get(7);
+    let seen_at: Option<String> = row.get(8);
+    let polled_at: Option<DateTime<Utc>> = row.get(9);
+    let thread_name: Option<String> = row.get(10);
+
+    if from_slug != me || sender_deleted {
+        return refuse(StatusCode::NOT_FOUND, "no such message");
+    }
+    let is_set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
+    if let Some(read_at) = read_at.as_deref().filter(|s| !s.is_empty()) {
+        return Err(ApiError::Body(
+            StatusCode::CONFLICT,
+            json!({
+                "detail": "Already read, so it can't be unsent",
+                "reason": "already_read",
+                "read_at": read_at,
+                "now": clock::now().timestamp_millis(),
+            }),
+        ));
+    }
+    if (is_set(&delivered_at) && delivered_no_rr) || is_set(&seen_at) || polled_at.is_some() {
+        return Err(ApiError::Body(
+            StatusCode::CONFLICT,
+            json!({
+                "detail": "Already delivered, so it can't be unsent",
+                "reason": "already_delivered",
+            }),
+        ));
+    }
+
+    // Attachments (and long-body blob) locked in id order before removal.
+    let att_rows = db::query(
+        &tx,
+        "SELECT id FROM attachments WHERE message_id = $1 ORDER BY id FOR UPDATE",
+        &[&id],
+    )
+    .await?;
+    let files: Vec<String> = att_rows.iter().map(|r| r.get(0)).collect();
+    if !files.is_empty() {
+        db::execute(&tx, "DELETE FROM attachments WHERE id = ANY($1)", &[&files]).await?;
+    }
+    let now = clock::now();
+    db::execute(
+        &tx,
+        "INSERT INTO cancelled_messages (id, from_slug, to_slug, cancelled_at) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
+        &[&id, &from_slug, &to_slug, &now],
+    )
+    .await?;
+    // Cascades to translate_jobs, message_translations, and message_reactions.
+    db::execute(&tx, "DELETE FROM messages WHERE n = $1", &[&n]).await?;
+    db::execute(&tx, "DELETE FROM reaction_log WHERE message_n = $1", &[&n]).await?;
+    if !recipient_deleted && to_slug != from_slug {
+        crate::push::queue_cancel(&tx, &to_slug, n, &from_slug, thread_name.as_deref()).await?;
+    }
+    sync::log_cancel_deletions(
+        &tx,
+        &from_slug,
+        &to_slug,
+        n,
+        id,
+        !recipient_deleted,
+        thread_name.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+
+    remove_files(hub, &files).await;
+    mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
+    // Wake both parked polls (cancel-aware /api/poll recipients) and syncs for
+    // `to_slug`, plus the sender's own synced devices.
+    hub.presence.wake([to_slug.as_str()]);
+    if from_slug != to_slug {
+        hub.presence.wake_sync([from_slug.as_str()]);
+    }
+    ok(json!({ "cancelled": true }))
 }
 
 /// `DELETE /api/conversations/{address}[?slug=]`: every copy the caller has

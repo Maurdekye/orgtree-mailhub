@@ -336,3 +336,103 @@ async fn webpush_names_the_thread_only_for_a_browser_that_asked() {
     println!("ok 3 main-conversation mail, and one sender in two conversations, open the contact");
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// Cancel sending (v2.9.0, feature `cancel_send`):
+/// - Cancelled before push (`m.n > notified_until`) -> nothing pushed.
+/// - Cancelled after push (`m.n <= notified_until`) with remaining unread -> silent replacement
+///   showing the remaining newest unread (no "Message cancelled" text).
+/// - Cancelled after push with zero remaining unread -> `clear: true` with exact tags and
+///   `app_badge: 0` (no "Message cancelled" text), only for browsers that registered `cancel_send: true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webpush_retraction_on_cancel_send() {
+    let pg = TestPg::start();
+    let database = pg.fresh_db("hubwebpushcancel").await;
+    let data = std::env::temp_dir().join(format!("hubwebpushcancel-{}", token_hex16()));
+    let hub = hub(&database, &data, &[("HUB_PUSH_CONTACT", "mailto:owner@example.com")]).await;
+    let sql = sql_client(&database).await;
+    let (alice, alice_auth) = identity(&hub, "alice").await;
+    let (bob, bob_auth) = identity(&hub, "bob").await;
+    for device in ["web-new", "web-old"] {
+        assert_eq!(post(&hub, &alice_auth, "/api/sync", json!({"device_id":device,"wait":0})).await.code(), 200);
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let state = Receiver { received: tx, status: Arc::new(AtomicU16::new(201)) };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_ep = format!("http://{}", listener.local_addr().unwrap());
+    let ep_new = format!("{base_ep}/new-sub");
+    let ep_old = format!("{base_ep}/old-sub");
+    let router = Router::new().fallback(receive).with_state(state.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let private = SecretKey::from_slice(&SUBSCRIPTION).unwrap();
+    let p256dh = URL_SAFE_NO_PAD.encode(private.public_key().to_encoded_point(false).as_bytes());
+    let reg_new = json!({
+        "kind":"webpush","device_id":"web-new","endpoint":ep_new,"p256dh":p256dh,"auth":URL_SAFE_NO_PAD.encode(AUTH),
+        "vapid":URL_SAFE_NO_PAD.encode(VAPID),"navigate":"http://localhost:8080","preview":true,"threads":true,"cancel_send":true
+    });
+    let reg_old = json!({
+        "kind":"webpush","device_id":"web-old","endpoint":ep_old,"p256dh":p256dh,"auth":URL_SAFE_NO_PAD.encode(AUTH),
+        "vapid":URL_SAFE_NO_PAD.encode(VAPID),"navigate":"http://localhost:8080","preview":true
+    });
+    assert_eq!(post(&hub, &alice_auth, "/api/push", reg_new.clone()).await.code(), 200);
+    assert_eq!(post(&hub, &alice_auth, "/api/push", reg_old.clone()).await.code(), 200);
+    assert!(dispatch(&hub, &sql).await >= 1);
+    while rx.try_recv().is_ok() {}
+
+    // 1. Cancel BEFORE push -> nothing pushed
+    send(&hub, &bob_auth, &alice, "c0", "never pushed").await;
+    let r = Call::new("POST", "/api/messages/c0/cancel").auth(&bob_auth).send(&hub).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let _ = dispatch(&hub, &sql).await;
+    assert!(rx.try_recv().is_err(), "message cancelled before push must not send any Web Push");
+
+    // 2. Push two messages (c1 then c2), then cancel c2 -> silent replacement showing c1 (no "Message cancelled")
+    send(&hub, &bob_auth, &alice, "c1", "first stays").await;
+    send(&hub, &bob_auth, &alice, "c2", "second cancelled").await;
+    // Dispatch both subscriptions (same host -> 1 per dispatch due to per-host concurrency, drain both)
+    for _ in 0..4 {
+        if dispatch(&hub, &sql).await == 0 { break; }
+    }
+    while rx.try_recv().is_ok() {}
+
+    let r = Call::new("POST", "/api/messages/c2/cancel").auth(&bob_auth).send(&hub).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        if dispatch(&hub, &sql).await == 0 { break; }
+    }
+    while let Ok((headers, bytes)) = rx.try_recv() {
+        got.push(opened(&headers, &bytes, &ep_new, "mailto:owner@example.com"));
+    }
+    assert_eq!(got.len(), 1, "only the cancel_send-capable browser gets the retraction replacement: {got:?}");
+    let rep = &got[0];
+    assert_eq!(rep["notification"]["body"], json!("first stays"));
+    assert_eq!(rep["notification"]["silent"], json!(true));
+    assert_eq!(rep["notification"]["tag"], json!(format!("hc-{bob}")));
+    assert_eq!(rep["app_badge"], json!(1));
+    assert!(!rep.to_string().to_lowercase().contains("cancelled"), "replacement must not mention cancelled: {rep}");
+
+    // 3. Cancel c1 too -> zero unread left -> clear payload with exact tags and app_badge: 0 (no "Message cancelled")
+    let r = Call::new("POST", "/api/messages/c1/cancel").auth(&bob_auth).send(&hub).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let mut got2 = Vec::new();
+    for _ in 0..4 {
+        if dispatch(&hub, &sql).await == 0 { break; }
+    }
+    while let Ok((headers, bytes)) = rx.try_recv() {
+        got2.push(opened(&headers, &bytes, &ep_new, "mailto:owner@example.com"));
+    }
+    assert_eq!(got2.len(), 1, "only the cancel_send-capable browser gets the clear payload: {got2:?}");
+    let clr = &got2[0];
+    assert_eq!(clr["web_push"], json!(8030));
+    assert_eq!(clr["clear"], json!(true));
+    assert!(clr["tags"].as_array().unwrap().contains(&json!(format!("hc-{bob}"))));
+    assert_eq!(clr["app_badge"], json!(0));
+    assert!(clr.get("notification").is_none());
+    assert!(!clr.to_string().to_lowercase().contains("cancelled"), "clear payload must not contain cancelled text: {clr}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}

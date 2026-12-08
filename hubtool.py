@@ -1937,6 +1937,8 @@ _THREADS_MAX = 500          # threads read from one hub, and rows listed
 _NO_THREADS_FOR = 60.0      # seconds a hub's "no threads" is believed
 # hub: (it has threads, when it said so)
 _THREAD_HUBS: dict[str, tuple[bool, float]] = {}
+# hub: (it has reactions, when it said so)
+_REACTION_HUBS: dict[str, tuple[bool, float]] = {}
 # hub: (it has client_kinds, when it said so)
 _CLIENT_KINDS_HUBS: dict[str, tuple[bool, float]] = {}
 _CLIENT_KINDS_TTL = 60.0    # seconds before re-probing /healthz (never carried across reconnect)
@@ -2012,6 +2014,78 @@ def _has_threads(hub: str) -> bool:
     has = isinstance(listed, list) and "threads" in cast("list[Any]", listed)
     _THREAD_HUBS[key] = (has, time.monotonic())
     return has
+
+
+def _has_reactions(hub: str) -> bool:
+    """Whether `hub` supports Mail hub 2.9.0 plain reactions (`/healthz`
+    lists `reactions`). Mirrors `_has_threads`."""
+    key = hub.rstrip("/")
+    known = _REACTION_HUBS.get(key)
+    if known and (known[0] or time.monotonic() - known[1] < _NO_THREADS_FOR):
+        return known[0]
+    listed: Any = _healthz(key).get("features")
+    has = isinstance(listed, list) and "reactions" in cast("list[Any]", listed)
+    _REACTION_HUBS[key] = (has, time.monotonic())
+    return has
+
+
+def hub_react(d: dict[str, Any], message_id: str, emoji: str,
+              remove: bool = False, hub: str = "") -> dict[str, Any]:
+    """Add or remove a single Unicode emoji reaction on `message_id` via
+    `POST /api/reactions` (Mail hub 2.9.0, feature `reactions`). Never falls
+    back to plain text on older hubs."""
+    mid = str(message_id or "").strip()
+    em = str(emoji or "").strip()
+    via = str(hub or "").strip().rstrip("/")
+    if not mid:
+        return {"error": "message_id is required"}
+    if not em:
+        return {"error": "emoji is required"}
+    all_hubs = _local_first(_hubs(d))
+    if via:
+        norm_via = _norm_hub(via)
+        targets = [h for h in all_hubs if h == via or h == norm_via]
+        if not targets:
+            return {"error": f"{hub!r} is not one of your hubs"}
+    else:
+        targets = all_hubs
+    op = "remove" if remove else "add"
+    older: list[str] = []
+    errors: dict[str, str] = {}
+    for h in targets:
+        try:
+            if not _has_reactions(h):
+                older.append(h)
+                continue
+            out = _call("/api/reactions", {
+                "message_id": mid,
+                "emoji": em,
+                "op": op,
+            }, hub=h)
+        except Exception as e:                                   # noqa: BLE001
+            code = _status(e)
+            if code == 404:
+                errors[h] = _refusal_detail(e)
+                continue
+            return {"error": _refusal_detail(e), **({"hub": h} if len(all_hubs) > 1 else {})}
+        res: dict[str, Any] = {
+            "ok": bool(out.get("ok", True)),
+            "message_id": str(out.get("message_id") or mid),
+            "op": op,
+            "changed": bool(out.get("changed", False)),
+            "reactions": cast("list[Any]", out.get("reactions") or []),
+        }
+        if len(all_hubs) > 1:
+            res["hub"] = h
+        return res
+    if older and not errors:
+        return {"error": "; ".join(f"{h} needs an update for reactions (mail hub 2.9.0 or later)" for h in older)}
+    if errors:
+        msg = _refusals(errors)
+        if older:
+            msg += "; " + "; ".join(f"{h} has no reactions (older hub)" for h in older)
+        return {"error": msg}
+    return {"error": "no hub on the list"}
 
 
 def _thread_ref(t: dict[str, Any]) -> dict[str, Any]:
@@ -2730,6 +2804,18 @@ TOOLS: list[dict[str, Any]] = [
                                  "hubs, the `refs` map the list gave, "
                                  "whole, instead of ref, rev and hub"},
      }}},
+    {"name": "hub_react",
+     "description": "Add or remove a single Unicode emoji reaction on a "
+                    "message by its `message_id` (Mail hub 2.9.0, feature "
+                    "`reactions`). Pass `remove: true` to take back your own "
+                    "reaction. Refuses cleanly on older hubs (never sends "
+                    "plain text fallback).",
+     "inputSchema": {"type": "object", "properties": {
+         "message_id": {"type": "string", "description": "the hub message id"},
+         "emoji": {"type": "string", "description": "a single Unicode emoji"},
+         "remove": {"type": "boolean", "description": "true to remove your reaction (default false)"},
+         "hub": {"type": "string", "description": "optional hub URL when on several hubs"}},
+         "required": ["message_id", "emoji"]}},
     {"name": "hub_hubs",
      "description": "This identity's mailserver list. No args = show it. "
                     "`add` joins another hub (registers there immediately; "
@@ -2850,6 +2936,14 @@ def dispatch(tool: str, args: dict[str, Any]) -> str:
                                   args.get("main")))
     if tool == "hub_message":
         return json.dumps(message_text(d, str(args.get("id") or "")))
+    if tool == "hub_react":
+        rem = _flag(args.get("remove"))
+        if rem is None:
+            return json.dumps({"error": "remove must be true or false"})
+        return json.dumps(hub_react(d, str(args.get("message_id") or ""),
+                                    str(args.get("emoji") or ""),
+                                    remove=rem,
+                                    hub=str(args.get("hub") or "")))
     if tool == "hub_hubs":
         add, rem = str(args.get("add") or ""), str(args.get("remove") or "")
         if not add and not rem:
@@ -3126,6 +3220,35 @@ def cli(argv: list[str]) -> int:
             out = message_text(d, argv[2])
         print(json.dumps(out), flush=True)
         return 1 if out.get("error") else 0
+    if verb == "react":
+        rest = argv[4:]
+        remove = False
+        via = ""
+        i = 0
+        ok_opts = True
+        while i < len(rest):
+            if rest[i] == "--remove" and not remove:
+                remove = True
+                i += 1
+            elif rest[i] == "--hub" and i + 1 < len(rest) and not via:
+                via = rest[i + 1].strip()
+                i += 2
+            else:
+                ok_opts = False
+                break
+        if len(argv) < 4 or not ok_opts:
+            print("usage: hubtool.py react <name> <message-id> <emoji> "
+                  "[--remove] [--hub <hub>]", flush=True)
+            return 2
+        d = _ident(argv[1], mint=False)
+        if not d.get("slug"):
+            print(json.dumps({"error": f"no identity named {argv[1]!r} — "
+                              f"known: {', '.join(_known_names()) or 'none'}"
+                              f"; register first"}), flush=True)
+            return 1
+        out = hub_react(d, argv[2], argv[3], remove=remove, hub=via)
+        print(json.dumps(out), flush=True)
+        return 1 if out.get("error") else 0
     if verb == "hubs":
         d = _ident(argv[1] if len(argv) > 1 else None, mint=False)
         if not d.get("uid"):
@@ -3137,7 +3260,7 @@ def cli(argv: list[str]) -> int:
     # unregister existed on both surfaces and a peer chat reported it
     # missing — the verb was real, the advertisement was not). A verb added
     # above belongs here in the same commit.
-    print("usage: hubtool.py [listen|register|unregister|send|list|fetch|"
+    print("usage: hubtool.py [listen|register|unregister|send|react|list|fetch|"
           "history|message|threads|thread|hubs|addhub|drophub|defaulthub|"
           "preapprove] …  (no verb = MCP server on stdio)", flush=True)
     return 2

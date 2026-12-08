@@ -73,18 +73,97 @@ pub fn cut(text: &str, max: usize) -> String {
     out
 }
 
+/// One active peer reaction not yet announced to a browser that opted in
+/// (`reactions: true` on `POST /api/push`, v2.9.0).
+pub struct ReactionNote {
+    pub from: String,
+    pub name: String,
+    pub emoji: String,
+    /// Snippet of the reacted message (translated when available, else body).
+    pub text: String,
+    /// Thread name when the browser registered with `threads: true`.
+    pub thread: Option<String>,
+}
+
+impl ReactionNote {
+    fn who(&self) -> &str {
+        if self.name.trim().is_empty() {
+            &self.from
+        } else {
+            self.name.trim()
+        }
+    }
+
+    fn says(&self) -> String {
+        let gist = cut(self.text.trim(), 60);
+        if gist.is_empty() {
+            format!("Reacted {}", self.emoji)
+        } else {
+            format!("Reacted {} to “{gist}”", self.emoji)
+        }
+    }
+}
+
 /// The payload of one notification: `notes` newest first and not empty,
 /// `navigate` the web app's own address as registered, `unread` the
 /// address's unread count. The member names are WebKit's (Declarative Web
 /// Push); a service worker reads the same JSON.
 pub fn payload(notes: &[Note], navigate: &str, preview: bool, unread: i64) -> String {
+    payload_combined_with_silent(notes, &[], navigate, preview, unread, false)
+}
+
+/// Like `payload`, with `silent: true` so a browser updates an existing
+/// notification tag quietly after a newer message was cancelled (v2.9.0,
+/// feature `cancel_send`), carrying no "Message cancelled" wording.
+pub fn payload_silent(notes: &[Note], navigate: &str, preview: bool, unread: i64) -> String {
+    payload_combined_with_silent(notes, &[], navigate, preview, unread, true)
+}
+
+/// Clear previously pushed notifications matching `tags` after all unread
+/// mail in that scope was cancelled (v2.9.0, feature `cancel_send`), updating
+/// `app_badge` without displaying any cancellation notice.
+pub fn clear_payload(tags: &[String], unread: i64) -> String {
+    json!({
+        "web_push": 8030,
+        "clear": true,
+        "tags": tags,
+        "app_badge": unread.clamp(0, BADGE_MAX),
+    })
+    .to_string()
+}
+
+/// Coalesced notification payload for unread messages (`notes`, newest first)
+/// and/or active peer reactions (`reactions`, newest first). Caller ensures at
+/// least one slice is non-empty. `unread` is strictly the unread message count
+/// (`app_badge` is never inflated by reactions).
+pub fn payload_combined(notes: &[Note], reactions: &[ReactionNote], navigate: &str, preview: bool, unread: i64) -> String {
+    payload_combined_with_silent(notes, reactions, navigate, preview, unread, false)
+}
+
+fn payload_combined_with_silent(notes: &[Note], reactions: &[ReactionNote], navigate: &str, preview: bool, unread: i64, silent: bool) -> String {
+    if notes.is_empty() {
+        return reaction_payload(reactions, navigate, preview, unread);
+    }
     let newest = &notes[0];
     let one_sender = notes.iter().all(|n| n.from == newest.from);
     let count = notes.len();
+    let rx_suffix = if reactions.is_empty() {
+        String::new()
+    } else if reactions.len() == 1 {
+        " (+1 reaction)".to_string()
+    } else {
+        format!(" (+{} reactions)", reactions.len())
+    };
     let (title, body) = if !preview {
-        ("Hubchat".to_string(), if count == 1 { "New message".to_string() } else { format!("{count} new messages") })
+        let base = if count == 1 { "New message".to_string() } else { format!("{count} new messages") };
+        ("Hubchat".to_string(), base + &rx_suffix)
     } else if one_sender {
-        let more = if count > 1 { format!(" (+{} more)", count - 1) } else { String::new() };
+        let more = match (count > 1, reactions.is_empty()) {
+            (true, true) => format!(" (+{} more)", count - 1),
+            (true, false) => format!(" (+{} more{})", count - 1, rx_suffix.trim_start_matches(" (").trim_end_matches(')').replace('+', ", +")),
+            (false, false) => rx_suffix.clone(),
+            (false, true) => String::new(),
+        };
         // the count is never cut off: the text gives way to it
         let text = cut(&newest.says(), BODY_MAX.saturating_sub(more.chars().count()));
         (newest.who().to_string(), text + &more)
@@ -101,7 +180,7 @@ pub fn payload(notes: &[Note], navigate: &str, preview: bool, unread: i64) -> St
             1 => format!("From {} and 1 other", names.join(", ")),
             k => format!("From {} and {k} others", names.join(", ")),
         };
-        (format!("{count} new messages"), body)
+        (format!("{count} new messages"), body + &rx_suffix)
     };
     // v2.7.0: all of it from one sender in one thread (and the browser asked
     // for thread names): the notification names the thread and opens it. One
@@ -123,15 +202,64 @@ pub fn payload(notes: &[Note], navigate: &str, preview: bool, unread: i64) -> St
     } else {
         (navigate.to_string(), "hc-many".to_string())
     };
+    finish_payload(&title, &body, &to, &tag, unread, silent)
+}
+
+fn reaction_payload(reactions: &[ReactionNote], navigate: &str, preview: bool, unread: i64) -> String {
+    let newest = &reactions[0];
+    let one_actor = reactions.iter().all(|r| r.from == newest.from);
+    let count = reactions.len();
+    let (title, body) = if !preview {
+        (
+            "Hubchat".to_string(),
+            if count == 1 { "New reaction".to_string() } else { format!("{count} new reactions") },
+        )
+    } else if one_actor {
+        let more = if count > 1 { format!(" (+{} more)", count - 1) } else { String::new() };
+        let text = cut(&newest.says(), BODY_MAX.saturating_sub(more.chars().count()));
+        (newest.who().to_string(), text + &more)
+    } else {
+        let mut actors: Vec<&ReactionNote> = Vec::new();
+        for r in reactions {
+            if !actors.iter().any(|a| a.from == r.from) {
+                actors.push(r);
+            }
+        }
+        let names: Vec<&str> = actors.iter().take(2).map(|r| r.who()).collect();
+        let body = match actors.len() - names.len() {
+            0 => format!("From {}", names.join(" and ")),
+            1 => format!("From {} and 1 other", names.join(", ")),
+            k => format!("From {} and {k} others", names.join(", ")),
+        };
+        (format!("{count} new reactions"), body)
+    };
+    let thread = newest.thread.as_deref().filter(|t| preview && one_actor && reactions.iter().all(|r| r.thread.as_deref() == Some(*t)));
+    let title = match thread {
+        Some(t) => format!("{} · {t}", cut(&title, TITLE_MAX.saturating_sub(t.chars().count() + 3).max(1))),
+        None => title,
+    };
+    let (to, tag) = if !preview {
+        (navigate.to_string(), "hc-new".to_string())
+    } else if let Some(t) = thread {
+        (format!("{navigate}#/chat/{}/{t}", newest.from), format!("hc-{}/{t}", newest.from))
+    } else if one_actor {
+        (format!("{navigate}#/chat/{}", newest.from), format!("hc-{}", newest.from))
+    } else {
+        (navigate.to_string(), "hc-many".to_string())
+    };
+    finish_payload(&title, &body, &to, &tag, unread, false)
+}
+
+fn finish_payload(title: &str, body: &str, to: &str, tag: &str, unread: i64, silent: bool) -> String {
     let build = |body: &str| {
         json!({
             "web_push": 8030,
-            "notification": { "title": cut(&title, TITLE_MAX), "body": body, "navigate": to, "tag": tag, "silent": false },
+            "notification": { "title": cut(title, TITLE_MAX), "body": body, "navigate": to, "tag": tag, "silent": silent },
             "app_badge": unread.clamp(0, BADGE_MAX),
         })
         .to_string()
     };
-    let mut body = cut(&body, BODY_MAX);
+    let mut body = cut(body, BODY_MAX);
     let mut out = build(&body);
     // long names in a script of four-byte characters: the text gives way
     while out.len() > PAYLOAD_MAX && body.chars().count() > 1 {
@@ -318,6 +446,17 @@ mod tests {
     }
 
     #[test]
+    fn cancel_retraction_payloads_have_no_cancelled_text() {
+        let rep = parsed(&payload_silent(&[note("ann.3f9c2a", "Ann", "earlier unread", &[])], APP, true, 1));
+        assert_eq!(rep["notification"]["silent"], true);
+        assert_eq!(rep["notification"]["body"], "earlier unread");
+        assert_eq!(rep["app_badge"], 1);
+        assert!(!rep.to_string().to_lowercase().contains("cancelled"));
+        let clr = parsed(&clear_payload(&["hc-ann.3f9c2a".into(), "hc-many".into()], 0));
+        assert_eq!(clr, json!({"web_push": 8030, "clear": true, "tags": ["hc-ann.3f9c2a", "hc-many"], "app_badge": 0}));
+    }
+
+    #[test]
     fn it_is_cut_to_fit() {
         assert_eq!(cut("short", 80), "short");
         assert_eq!(cut("one\ntwo\r\n  three", 80), "one two three");
@@ -392,5 +531,43 @@ mod tests {
         let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(local.split('.').nth(1).unwrap()).unwrap()).unwrap();
         assert_eq!(claims["aud"], "http://127.0.0.1:4455");
         assert!(authorization(&endpoint, &[0u8; 32], DEFAULT_CONTACT, 0).is_none());
+    }
+
+    #[test]
+    fn reaction_webpush_payloads() {
+        let rx = ReactionNote {
+            from: "bob.111111".into(),
+            name: "Bob".into(),
+            emoji: "\u{1F44D}".into(),
+            text: "Ship v2.9?".into(),
+            thread: Some("release".into()),
+        };
+        let p = parsed(&payload_combined(&[], &[rx], APP, true, 0));
+        assert_eq!(p["app_badge"], 0);
+        assert_eq!(p["notification"]["title"], "Bob · release");
+        assert_eq!(p["notification"]["body"], "Reacted \u{1F44D} to “Ship v2.9?”");
+        assert_eq!(p["notification"]["navigate"], format!("{APP}#/chat/bob.111111/release"));
+        assert_eq!(p["notification"]["tag"], "hc-bob.111111/release");
+
+        let quiet = payload_combined(
+            &[],
+            &[ReactionNote { from: "bob.111111".into(), name: "Bob".into(), emoji: "\u{1F525}".into(), text: "secret".into(), thread: None }],
+            APP,
+            false,
+            0,
+        );
+        assert_eq!(parsed(&quiet)["notification"]["title"], "Hubchat");
+        assert_eq!(parsed(&quiet)["notification"]["body"], "New reaction");
+        assert!(!quiet.contains("Bob") && !quiet.contains("\u{1F525}") && !quiet.contains("secret"));
+
+        let mixed = parsed(&payload_combined(
+            &[note("ann.3f9c2a", "Ann", "hello", &[])],
+            &[ReactionNote { from: "bob.111111".into(), name: "Bob".into(), emoji: "\u{1F44D}".into(), text: "hi".into(), thread: None }],
+            APP,
+            true,
+            1,
+        ));
+        assert_eq!(mixed["app_badge"], 1);
+        assert_eq!(mixed["notification"]["body"], "hello (+1 reaction)");
     }
 }

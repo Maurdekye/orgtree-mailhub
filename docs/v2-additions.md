@@ -1428,22 +1428,28 @@ is informational to people and clients on either end.
   - `agent/org` and `agent/org/<X>` — Orgtree organizations (Orgtree registers
     `agent/org` on hubs advertising `client_kinds`, falling back to omitting
     `kind` / `org` on older hubs).
+  - `system` and `system/<X>` (feature `client_kind_system`, v2.9.0) — fully
+    automated, deterministic "pre-AI chatbot" style recipients that recognize a
+    pre-set list of commands and respond predictably, representing neither real
+    people nor artificial agents. No command-list or execution protocol is
+    defined yet.
   - Any other single-line printable string — a custom client type, rendered as
     a custom annotation in Hubchat, Orgtree, and the hub operator UI.
 - **Guidance for custom tools and protocols.** The `kind` you present should
   correspond to the interface you register through (`person` for Hubchat,
-  `agent/org` for Orgtree, `agent` for raw agent chats). All custom protocols
-  or tools interfacing with the mail hub that are neither a raw chat nor an
-  Orgtree org are recommended to declare a custom type (e.g. `weather-bot`) or
-  a subtype of `agent/` (e.g. `agent/support-bot`).
+  `agent/org` for Orgtree, `agent` for raw agent chats). Deterministic
+  command-driven bots should declare `system` or `system/<X>` (e.g.
+  `system/weather`); other custom protocols or tools interfacing with the mail
+  hub that are neither a raw chat nor an Orgtree org are recommended to declare
+  a custom type or a subtype of `agent/` (e.g. `agent/support-bot`).
 - **Validation and legacy translation.**
   - 1 to 64 Unicode scalar characters after trimming; single-line printable
     only (no control, bidi, or U+2028/U+2029 line/paragraph separator
     characters); malformed values return `422`.
   - Original case is preserved for display; built-in bases and prefixes match
     case-insensitively on the first `/`.
-  - Empty subtype suffixes (`person/`, `agent/`, `agent/org/`, `chat/`,
-    `chat/org/`, `org/`) return `422`.
+  - Empty subtype suffixes (`person/`, `agent/`, `agent/org/`, `system/`,
+    `chat/`, `chat/org/`, `org/`) return `422`.
   - Legacy API aliases are translated on write: `chat` -> `agent`,
     `chat/<X>` -> `agent/<X>` (including `chat/org` -> `agent/org` and
     `chat/org/<X>` -> `agent/org/<X>`), `org` -> `agent/org`,
@@ -1484,14 +1490,51 @@ is informational to people and clients on either end.
     explicit `"active": false` and omits `"active_at"` on self-thread rows), and
     suppressed from `thread_log` and wakes for peers outside an active lockdown
     allow list (refreshed automatically when lockdown lifts or adds that peer).
-- **Translation (`translate_agents`).** A message is translated when hub
-  translation is enabled, the recipient has a chosen reading `language`,
+- **Translation (`translate_agents` and `system`).** A message is translated
+  when hub translation is enabled, the recipient does NOT have base type
+  `system` (messages **to** `system` / `system/*` clients are never translated,
+  even when `translate_agents` is on, so commands arrive verbatim), the
+  recipient has a chosen reading `language`,
   `primary(recipient.language) != primary(sender_lang)`, and either
   `translate_agents` is on or neither sender nor recipient has base type
-  `agent` (i.e. `agent`, `agent/*`, `agent/org`, `agent/org/*`).
+  `agent` (i.e. `agent`, `agent/*`, `agent/org`, `agent/org/*`). Outgoing
+  messages **from** a `system` client may be translated normally to recipients
+  with a chosen reading language.
 - **Schema 21** adds `identities.kind_at`, changes `identities.kind` default to
   `'agent/org'`, and migrates stored `'chat'` rows to `'agent'` and `'org'`/empty
   rows to `'agent/org'`.
+
+## Thread pictures
+
+Capability `thread_pictures` (v2.9.0, schema 23) adds one optional picture per hub
+thread, shared by both participants:
+
+- **Storage (`thread_pictures`):** keyed by `thread_n` with `ON DELETE CASCADE`
+  to `threads(n)`, holding the current normalized PNG record (`revision`,
+  `sha256`, `width`, `height`, `bytes`, `data`) or removal tombstone (`data` and
+  `sha256` null, dimensions and bytes `0`). Address turnover (`owner_changed`)
+  and closed-thread sweep delete the picture row atomically with its thread.
+- **Image contract:** identical to `profile_pictures` (`docs/profile-pictures.md`):
+  static 8-bit RGB/RGBA square PNG (`IHDR`/`IDAT`/`IEND` only, no SVG or
+  animation), at most `512x512` and `256 KiB`, verified before taking database
+  locks; byte-bearing helpers are never traced.
+- **Endpoints (participant-only):**
+  - `GET /api/threads/picture?with=<peer>&thread=<name>[&slug=<me>][&thread_ref=<id>]`
+    returns `{id, with, peer_owner, thread, picture}` (`picture` is `null` if
+    never set, or the full record including base64 `data`). Non-participants or
+    stale `thread_ref` receive `422` (`unknown_thread`).
+  - `POST /api/threads/picture` `{with, thread, picture, slug?, thread_ref?}`
+    enforces the same block and lockdown checks as `POST /api/threads/state`,
+    revalidates caller credentials under the pair lock, and applies logical LWW
+    merging on `picture.revision` (`409` on equal revision with different
+    content; older revisions are a no-op). Leaves `threads.rev` untouched for
+    open/closed state, does not update `active_at` (invisible-safe), and logs
+    to both participants' `thread_log` with immediate wakes.
+- **Metadata on thread rows:** `GET /api/threads`, `POST /api/threads*`, and
+  sync/poll `threads.changes` carry optional `"picture": {revision, sha256,
+  width, height, bytes}` (omitted when never set; never includes `data` bytes).
+  Older clients ignore the additive field; older hubs without `thread_pictures`
+  are skipped by clients.
 
 ## Telling what a hub supports
 
@@ -1500,7 +1543,7 @@ is informational to people and clients on either end.
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), and `private_read` and `client_kinds` (2.8.0). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), and `cancel_send`, `thread_pictures` and `client_kind_system` (2.9.0). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 
@@ -1902,3 +1945,138 @@ messages stops at 50.
 The push service (Apple's, Google's, Mozilla's) sees the endpoint, the
 time and the size of an encrypted payload, never the sender, the text or
 the count.
+
+## Cancel sending an unread message (feature `cancel_send`, v2.9.0, schema 22)
+
+A sender may cancel a sent message while it is still unread by the recipient
+(user rulings 2026-12-06 `m1bfb0bfa0d89`, `m31895bdefcf9`; Orgtree docket
+`cancel-sending-a-message-until-it-is-read-mail-h`). Nothing is left behind on
+either side, as though the message were never sent.
+
+```
+POST /api/messages/{id}/cancel[?slug=]
+→ 200 {"cancelled": true}
+→ 200 {"cancelled": true, "already_cancelled": true}           (idempotent retry by sender)
+→ 409 {"detail": "Already read, so it can't be unsent", "reason": "already_read", "read_at": "<iso>", "now": <unix_ms>}
+→ 409 {"detail": "Already delivered, so it can't be unsent", "reason": "already_delivered"}
+→ 404 {"detail": "no such message"}                            (unknown id, non-sender, or sender already deleted it)
+```
+
+- **Atomic race resolution & pre-delivery read claim (schema 25).**
+  `POST /api/messages/{id}/cancel`, `POST /api/receipts`, `POST /api/poll` and
+  `POST /api/ack` all serialize on the message row in `n` order (`FOR UPDATE`).
+  Either the cancel deletes the row first (later receipts answer `recorded: 0`
+  and concurrent polls never return the row) or the delivery/read commits first
+  and the cancel returns `409 Conflict` with the exact reason.
+  - A recipient client (such as Orgtree, before copying a locally stored message
+    into an agent turn) may send `"claim": true` on `POST /api/receipts`:
+    `{"claim": true, "receipts": [{"id": "...", "state": "read", "at": "..."}]}`.
+    Atomically under `FOR UPDATE`, the hub sets `read_at` if the message is
+    still live and unread, and returns per-message `"results": [{"id", "status"}]`
+    where `status` is `"read"` (newly claimed; subsequent cancels refuse `409`
+    `"already_read"`), `"already_read"` (live row already had `read_at`),
+    `"cancelled"` (row is in `cancelled_messages` for this addressee — schema 25
+    backfills `to_slug` on pre-25 tombstones from surviving schema-22 recipient
+    `mailbox_log` cancel entries; client withdraws its local copy without reading
+    and `late_read_at` stays unset), or `"not_found"` (unknown id or not addressed
+    to the caller).
+  - If a recipient delivers locally during a hub outage and later retries a
+    non-claim `"read"` receipt for a message that was cancelled during the
+    outage, the hub records the first timestamp in
+    `cancelled_messages.late_read_at` (`COALESCE`), logs a warning, returns
+    `"late_reads": [{"id", "late_read_at"}]` alongside `"recorded": 0`, and
+    surfaces `"late_read_at"` on idempotent sender `POST /api/messages/{id}/cancel`
+    retries rather than hiding it.
+- **Read receipts OFF (`messages.delivered_no_read_receipts`).** When a
+  recipient sends a `delivered` receipt on `POST /api/receipts`, it may carry
+  optional `"read_receipts": true | false` (default `true` when omitted). The
+  hub records `messages.delivered_no_read_receipts = true` when delivered to a
+  client with Read receipts OFF (a second no-read-receipts device of the same
+  recipient latches it silently without waking the sender). Once
+  `delivered_no_read_receipts` is true (or `seen_at` is set on older clients
+  using `private_read`), the unsend window ends at delivery (`409`
+  `"Already delivered, so it can't be unsent"`, `reason: "already_delivered"`),
+  eliminating any read oracle. With Read receipts ON, the window stays open
+  until `read_at` is set (`409` `"Already read, so it can't be unsent"`,
+  `reason: "already_read"`).
+- **Poll custody (`messages.polled_at`) vs cancel-aware `/api/poll` clients.**
+  Legacy `/api/poll` clients (that do not opt into cancel news) cannot receive
+  cancel notifications once they pull a message, so `poll_check` and `ack`
+  stamp `messages.polled_at` atomically under `FOR UPDATE` and close the
+  window at delivery (`409` `"Already delivered, so it can't be unsent"`).
+  Cancel-aware `/api/poll` clients (such as Orgtree) include `"cancels":
+  {"<slug>": "<cursor>"}` in the poll body (HTTP or `/api/stream`; `""`
+  bootstraps to the current `mailbox_heads.seq` before reading messages) and
+  `"cancel_send": true` on `POST /api/ack`: the hub leaves `polled_at` unset
+  so unsend stays open until `read_at` (with read receipts ON) or
+  `delivered_no_read_receipts` (if `read_receipts: false` is sent), wakes
+  parked polls on cancel, and delivers recipient cancel tombstones as
+  `cancels.<slug> = {ids, cursor, more[, reset]}`. `/api/sync` custody
+  (`state = 'fetched'`) never sets `polled_at`.
+- **Complete removal & tombstones.** On cancel, the hub locks and deletes the
+  message's attachments and long-body blob, deletes the message row (cascading
+  pending translations), records the id in `cancelled_messages` (making sender
+  retries idempotent and refusing late `POST /api/send` retries with `409` so
+  a cancelled message is never resurrected), and writes sync `deleted` entries
+  for both sender and recipient (`{"type": "deleted", "id": "..."}`, with
+  optional `"from"` and—only for sync callers that asked for threads—`"thread"`
+  on the recipient's tombstone so lazy-history clients can decrement
+  `old_unread`). Older clients ignore the extra fields and remove the row.
+- **Push retraction.** Cancel wakes UnifiedPush devices so they sync and drop
+  the notification. For Web Push browsers that registered `"cancel_send": true`
+  on `POST /api/push`, if the message had already been announced
+  (`notified_until >= m.n`), the hub queues a quiet retraction: a silent
+  replacement (`notification.silent: true`) showing the remaining newest unread
+  in that conversation/scope, or `{"web_push": 8030, "clear": true, "tags":
+  [...], "app_badge": N}` when no unread remains there—never any `"Message
+  cancelled"` text. Messages cancelled before any Web Push announced them send
+  no Web Push, and older browsers without `"cancel_send": true` are never sent
+  a clear push they would turn into a fallback alert.
+- `/healthz` lists `cancel_send`. Schema 22 is one-way.
+
+## Reactions (feature `reactions`, v2.9.0, schema 24)
+
+Plain, mutable emoji reactions on existing messages. The hub stores and syncs
+reaction state only: zero first-reaction columns, zero synthetic messages, zero
+unread-count changes, and zero translation calls. Clients infer first-reaction
+wakes and notification policy locally.
+
+`POST /api/reactions`:
+
+```json
+{"message_id": "<hub message id>", "emoji": "👍", "op": "add" | "remove", "slug": "<optional>"}
+→ 200 {"ok": true, "message_id": "...", "changed": true, "reactions": [{"by": "<slug>", "emoji": "👍", "at": "<iso-utc-ms>"}]}
+```
+
+- **Canonical Unicode emoji**: accepts one valid Unicode emoji grapheme cluster
+  (≤ 64 UTF-8 bytes, ≤ 32 scalars; UTS #51 single/keycap/flag/tag/ZWJ),
+  canonicalized before storage (`U+FE0E` stripped, `U+FE0F` normalized on
+  text-default emoji and dropped before Fitzpatrick skin tones). Invalid emojis
+  or ops return `422`.
+- **Idempotent & capped**: repeating an existing `add` or absent `remove`
+  returns `200` with `"changed": false` and writes nothing to `reaction_log`.
+  Caps: 10 emojis per actor per message, 20 distinct emojis per message
+  (`422 {"detail": "reaction limit reached", "max_reactions": 20}`), and 60
+  reaction writes per address per rolling minute (`429` + `Retry-After`).
+- **Authorization & privacy**: caller must be `from_slug` or `to_slug` with a
+  live (non-deleted) copy, else `404` (never leaks foreign IDs). Self-messages
+  are allowed. Two-way blocking and recipient lockdown refuse both `add` and
+  `remove` with `403`. Reacting while `invisible` keeps `last_seen`/`active_at`
+  frozen; reacting inside a closed thread never reopens it.
+- **Opt-in delivery (not asking is 2.8's answer)**:
+  - `POST /api/sync` (and `/api/stream` `sync`) accepts `"reactions": "<cursor>" | ""`
+    and returns `"reactions": {"cursor", "changes": [{"message_id", "reactions"}], "more", "reset"?}`.
+    With `"start": "now"`, initializes the cursor at the current `reaction_seq`.
+  - `POST /api/poll` (and `/api/stream` `poll`) accepts `"reactions": {"<slug>": "<cursor>"}`
+    and returns per-slug `"reactions"` objects.
+  - `GET /api/history?...&reactions=1` attaches `"reactions"` to messages that
+    have at least one reaction (batched, zero N+1).
+  - `POST /api/push` accepts optional `"reactions": true | false` (default
+    `false`) on both `unifiedpush` and `webpush` registrations. When `true`,
+    peer `add`s queue a coalesced push wake (never removals; retracted mis-taps
+    auto-cancel before delivery; Web Push respects `preview`, DND, and active
+    devices, and never inflates `app_badge`).
+- **Lifecycle**: address takeover (`POST /api/register` by a new owner) clears
+  prior `reaction_log` rows; copy deletion removes the viewer's `reaction_log`
+  entry; message deletion/retention sweep cascades `message_reactions` and
+  cleans `reaction_log`.

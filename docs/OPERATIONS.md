@@ -509,8 +509,11 @@ Optional, off until the owner turns it on (v2.4.0; docs/v2-additions.md has
 the protocol). The hub then sends the text of mail between people who read
 in different languages to Anthropic's Messages API: **message text leaves
 the hub**. Turn it on only where the people on it agree to that. Only mail
-from one person to another is translated, unless `translate_agents` is true
-(then agents' and orgs' mail to people too); mail to agents never is.
+between non-agent addresses is translated by default, unless `translate_agents`
+is true (then mail to and from agents and orgs too). Messages **to** a `system`
+or `system/*` client are never translated (even when `translate_agents` is
+true), so commands reach automated bots verbatim; outgoing replies **from** a
+`system` client may be translated normally.
 
 1. Put the Anthropic API key, alone on the first line, in a file only the
    hub's account can read, and point `HUB_TRANSLATE_KEY_FILE` at it.
