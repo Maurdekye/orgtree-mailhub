@@ -124,6 +124,60 @@ _DEFAULT_HUB_KEY = "default_hub"       # the settings row `defaulthub` writes
 _BLURB = "independent agent session"   # the roster line under the name
 _ID_DIR = os.path.expanduser("~/.orgtree/hub-clients")
 _RING_LOCK = threading.Lock()    # the listener's threads share the id file
+_PERM_WARNED = False
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse 3xx redirects so X-Org-Auth and X-Hub-Token are never forwarded."""
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any,
+                         code: int, msg: str, headers: Any,
+                         newurl: str) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"{msg} (redirects refused)", headers, fp)
+
+
+_REAL_URLOPEN = urllib.request.urlopen
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _urlopen(req: urllib.request.Request, timeout: float = 30.0) -> Any:
+    """Open `req` without following 3xx redirects, while honoring test suites
+    that monkey-patch `urllib.request.urlopen`."""
+    if urllib.request.urlopen is not _REAL_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _http_error_info(e: Exception) -> tuple[int | None, str, str]:
+    """Extract `(status, code, detail)` from an `HTTPError` JSON body if any."""
+    if not isinstance(e, urllib.error.HTTPError):
+        return (None, "", str(e))
+    raw_bytes = getattr(e, "_hubtool_body", None)
+    if raw_bytes is None:
+        try:
+            raw_bytes = e.read()
+        except Exception:                                        # noqa: BLE001
+            raw_bytes = b""
+        try:
+            setattr(e, "_hubtool_body", raw_bytes)
+        except Exception:                                        # noqa: BLE001
+            pass
+    code = ""
+    detail = str(e)
+    if raw_bytes:
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8", "replace"))
+            if isinstance(parsed, dict):
+                c = parsed.get("code")
+                d = parsed.get("detail")
+                if isinstance(c, str):
+                    code = c
+                if isinstance(d, str) and d:
+                    detail = d
+        except Exception:                                        # noqa: BLE001
+            pass
+    return (int(e.code), code, detail)
 
 
 def _norm_hub(addr: str) -> str:
@@ -250,6 +304,13 @@ CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,               -- default_hub: see _bootstrap()
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hub_tokens (
+  name       TEXT NOT NULL,
+  address    TEXT NOT NULL,
+  token      TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (name, address)
+);
 """
 
 
@@ -261,6 +322,7 @@ def _db() -> sqlite3.Connection:
     First open migrates any pre-extraction `<name>.json` files IN, read-only:
     the JSONs are never modified or deleted (they are the rollback boundary),
     and the `migrations` table is the durable record of what was taken."""
+    global _PERM_WARNED
     os.makedirs(_ID_DIR, exist_ok=True)
     # resolved at CALL time, not import: _ID_DIR is the test seam the old
     # store already honored, and the database must follow it
@@ -277,8 +339,83 @@ def _db() -> sqlite3.Connection:
             os.chmod(db_path, 0o600)         # the OS can express it (POSIX)
         except OSError:
             pass
+    elif os.name != "nt" and not _PERM_WARNED:
+        try:
+            mode = os.stat(db_path).st_mode & 0o777
+            if mode & 0o077:
+                _PERM_WARNED = True
+                print(f"[hubtool] warning: {db_path} has permissive mode "
+                      f"{oct(mode)}; consider chmod 600",
+                      file=sys.stderr, flush=True)
+        except OSError:
+            pass
     _migrate_json(con)
     return con
+
+
+def _hub_token(name: str, hub: str) -> str:
+    """Resolve stored per-profile hub access token, falling back to MAILHUB_TOKEN."""
+    nm = _norm_name(name) if name else ""
+    raw_addr = hub.rstrip("/")
+    norm_addr = _norm_hub(hub) or raw_addr
+    if nm:
+        try:
+            con = _db()
+        except (OSError, sqlite3.Error):
+            con = None
+        if con is not None:
+            try:
+                row = con.execute(
+                    "SELECT token FROM hub_tokens WHERE name = ? AND address IN (?, ?) "
+                    "ORDER BY CASE WHEN address = ? THEN 0 ELSE 1 END LIMIT 1",
+                    (nm, norm_addr, raw_addr, norm_addr),
+                ).fetchone()
+                if row and str(row["token"]).strip():
+                    return str(row["token"]).strip()
+            except sqlite3.Error:
+                pass
+            finally:
+                con.close()
+    return os.environ.get("MAILHUB_TOKEN", "").strip()
+
+
+def _set_hub_token(name: str, hub: str, token: str | None) -> None:
+    """Store or clear a per-profile hub access token in clients.sqlite3."""
+    nm = _norm_name(name)
+    raw_addr = hub.rstrip("/")
+    norm_addr = _norm_hub(hub) or raw_addr
+    con = _db()
+    try:
+        if not token:
+            con.execute(
+                "DELETE FROM hub_tokens WHERE name = ? AND address IN (?, ?)",
+                (nm, norm_addr, raw_addr),
+            )
+        else:
+            con.execute(
+                "INSERT OR REPLACE INTO hub_tokens (name, address, token, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                (nm, norm_addr, token.strip(), _now_iso()),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+
+def _redeem_invite(hub: str, invite: str, label: str) -> dict[str, Any]:
+    """Redeem a short-lived invite code (`mhi1_...`) via POST /api/tokens/redeem."""
+    base = (_norm_hub(hub) or hub.rstrip("/")).rstrip("/")
+    payload: dict[str, Any] = {"invite": invite.strip()}
+    if label.strip():
+        payload["label"] = label.strip()
+    req = urllib.request.Request(
+        base + "/api/tokens/redeem",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with _urlopen(req, timeout=15.0) as r:
+        return cast("dict[str, Any]", json.loads(r.read().decode("utf-8") or "{}"))
 
 
 def _now_iso() -> str:
@@ -560,15 +697,19 @@ def _call(path: str, payload: dict[str, Any] | None = None,
           hub: str | None = None) -> dict[str, Any]:
     d = _ident()
     base = hub.rstrip("/") if hub else _hubs(d)[0]
+    hdrs: dict[str, str] = {"Content-Type": "application/json"}
+    # the uid IS the secret — headers only, never a URL
+    if d.get("slug"):
+        hdrs["X-Org-Auth"] = f"{d['slug']}:{d['uid']}"
+    tok = _hub_token(str(d.get("name") or _active_name()), base)
+    if tok:
+        hdrs["X-Hub-Token"] = tok
     req = urllib.request.Request(
         base + path,
         data=json.dumps(payload).encode() if payload is not None else None,
         method=method,
-        headers={"Content-Type": "application/json",
-                 # the uid IS the secret — headers only, never a URL
-                 **({"X-Org-Auth": f"{d['slug']}:{d['uid']}"}
-                    if d.get("slug") else {})})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+        headers=hdrs)
+    with _urlopen(req, timeout=timeout) as r:
         return cast("dict[str, Any]",
                     json.loads(r.read().decode() or "{}"))
 
@@ -602,6 +743,7 @@ def register(name: str | None = None) -> dict[str, Any]:
     hubs = _hubs(d)
     per_hub: dict[str, Any] = {}
     first_out: dict[str, Any] = {}
+    token_errors: list[str] = []
     for h in hubs:
         try:
             out = _register_on_hub(d, h)
@@ -609,14 +751,26 @@ def register(name: str | None = None) -> dict[str, Any]:
             if not first_out:
                 first_out = out
         except Exception as e:                                   # noqa: BLE001
-            per_hub[h] = {"error": str(e)[:200]}
+            st, code, detail = _http_error_info(e)
+            if code and (code.startswith("hub_token_") or code == "hub_config_invalid"):
+                msg = f"{detail} ({code})"
+                per_hub[h] = {"error": msg, "code": code}
+                token_errors.append(
+                    f"{h}: {msg} — run: hubtool.py set-token {nm} {h} --token-stdin")
+            elif st is not None:
+                per_hub[h] = {"error": f"HTTP {st}: {detail}"[:200]}
+            else:
+                per_hub[h] = {"error": str(e)[:200]}
     res: dict[str, Any] = {"slug": d["slug"],
                            "hub": first_out.get("name"),
                            "hubs": per_hub,
                            "roster": first_out.get("roster")}
     if all("error" in v for v in per_hub.values()):
-        res["error"] = "no hub reachable — identity minted locally; the " \
-                       "listener will register when one comes back"
+        if token_errors:
+            res["error"] = "; ".join(token_errors)
+        else:
+            res["error"] = "no hub reachable — identity minted locally; the " \
+                           "listener will register when one comes back"
     if corrupt:
         res["reminted"] = (
             f"⚠ the identity file for {nm!r} existed but was CORRUPT (torn "
@@ -966,12 +1120,14 @@ def listen(name: str | None = None) -> None:
     def pump(h: str) -> None:
         registered = False
         reconnecting = False
+        last_token_err = ""
         while not stop.is_set() and h in _hubs(_load_ident(str(d["name"]))):
             try:
                 if not registered:
                     _register_on_hub(d, h, fresh_probe=reconnecting)
                     registered = True
                     reconnecting = False
+                    last_token_err = ""
                 many = len(_hubs(_load_ident(str(d["name"])))) > 1
                 # SURFACE FIRST, COMMIT AFTER (the 2026-08-05 missed-mail
                 # class fix): nothing is ring-marked or acked until the
@@ -998,11 +1154,21 @@ def listen(name: str | None = None) -> None:
                 # DELIVERED receipt for what was actually surfaced — after
                 # the print, with mark_seen/ack (see _receipts)
                 _receipts(fresh, "delivered", hub=h)
-            except Exception:                                    # noqa: BLE001
+            except Exception as e:                               # noqa: BLE001
                 registered = False   # re-register on reconnect
                 reconnecting = True
                 _forget_client_kinds(h)
-                stop.wait(5.0)
+                st, code, detail = _http_error_info(e)
+                if st == 403 and code.startswith("hub_token_"):
+                    if code != last_token_err:
+                        print(
+                            f"[hubtool] {h}: {detail} ({code}) — run: "
+                            f"hubtool.py set-token {d['name']} {h} --token-stdin",
+                            file=sys.stderr, flush=True)
+                        last_token_err = code
+                    stop.wait(60.0)
+                else:
+                    stop.wait(5.0)
 
     try:
         while True:
@@ -1754,12 +1920,16 @@ def message_text(d: dict[str, Any], mid: str) -> dict[str, Any]:
         return {"error": "id is required: a message id from hub_history"}
     errors: list[str] = []
     for h in _local_first(_hubs(d)):
+        hdrs = {"X-Org-Auth": f"{d['slug']}:{d['uid']}"}
+        tok = _hub_token(str(d.get("name") or _active_name()), h)
+        if tok:
+            hdrs["X-Hub-Token"] = tok
         req = urllib.request.Request(
             h + "/api/messages/" + urllib.parse.quote(mid, safe="") + "/body",
             method="GET",
-            headers={"X-Org-Auth": f"{d['slug']}:{d['uid']}"})
+            headers=hdrs)
         try:
-            with urllib.request.urlopen(req, timeout=60.0) as r:
+            with _urlopen(req, timeout=60.0) as r:
                 text = r.read().decode("utf-8", "replace")
         except Exception as e:                                   # noqa: BLE001
             errors.append(f"{h}: " + ("no such message (whole texts need "
@@ -1826,6 +1996,10 @@ def _hubs_edit(name: str, add: str = "",
         if r in hubs and len(hubs) > 1:
             hubs.remove(r)
             res["dropped"] = r
+            try:
+                _set_hub_token(str(d["name"]), r, None)
+            except (OSError, sqlite3.Error):
+                pass
         elif r in hubs:
             return {"error": "that is the identity's only hub — add "
                              "another before dropping this one"}
@@ -1855,11 +2029,15 @@ def _bad_hub_address(addr: str) -> str:
     return ""
 
 
-def _healthz(hub: str) -> dict[str, Any]:
+def _healthz(hub: str, name: str | None = None) -> dict[str, Any]:
     """One GET /healthz: what the hub at `hub` says of itself (its name, its
     version, the features it serves). Raises when nothing answers as one."""
-    req = urllib.request.Request(hub + "/healthz", method="GET")
-    with urllib.request.urlopen(req, timeout=5.0) as r:
+    hdrs: dict[str, str] = {}
+    tok = _hub_token(name or _active_name(), hub)
+    if tok:
+        hdrs["X-Hub-Token"] = tok
+    req = urllib.request.Request(hub + "/healthz", method="GET", headers=hdrs)
+    with _urlopen(req, timeout=5.0) as r:
         return cast("dict[str, Any]", json.loads(r.read().decode() or "{}"))
 
 
@@ -2842,13 +3020,17 @@ def fetch_attachment(aid: str, outdir: str | None = None) -> dict[str, Any]:
     outdir = outdir or os.getcwd()
     errors: dict[str, str] = {}
     for h in _hubs(d):
+        hdrs = {"X-Org-Auth": f"{d['slug']}:{d['uid']}"}
+        tok = _hub_token(str(d.get("name") or _active_name()), h)
+        if tok:
+            hdrs["X-Hub-Token"] = tok
         req = urllib.request.Request(
             h.rstrip("/") + "/api/attachments/"
             + urllib.parse.quote(str(aid)),
             method="GET",
-            headers={"X-Org-Auth": f"{d['slug']}:{d['uid']}"})
+            headers=hdrs)
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with _urlopen(req, timeout=60) as r:
                 data = r.read()
                 cd = r.headers.get("Content-Disposition") or ""
                 mt = re.search(r'filename="?([^";]+)"?', cd)
@@ -3180,11 +3362,113 @@ def cli(argv: list[str]) -> int:
         out = fetch_attachment(argv[2], argv[3] if len(argv) > 3 else None)
         print(json.dumps(out), flush=True)
         return 1 if out.get("error") else 0
-    if verb in ("addhub", "drophub"):
-        if len(argv) < 3:
-            print(f"usage: hubtool.py {verb} <name> <address>", flush=True)
+    if verb == "set-token":
+        if len(argv) < 3 or len(argv) > 4:
+            print("usage: hubtool.py set-token <name> <address> "
+                  "[--token-stdin | --invite-stdin | --clear]", flush=True)
             return 2
-        out = _hubs_edit(_norm_name(argv[1]),
+        nm = _norm_name(argv[1])
+        addr = _norm_hub(argv[2])
+        why = _bad_hub_address(addr)
+        if why:
+            print(json.dumps({"error": f"bad hub address {argv[2]!r}: {why}"}),
+                  flush=True)
+            return 2
+        flag = argv[3] if len(argv) == 4 else ""
+        if flag and flag not in ("--token-stdin", "--invite-stdin", "--clear"):
+            print("refusing raw token/argument on command line; use "
+                  "--token-stdin, --invite-stdin, --clear, or interactive prompt",
+                  flush=True)
+            return 2
+        if flag == "--clear":
+            _set_hub_token(nm, addr, None)
+            print(json.dumps({"cleared": True, "name": nm, "hub": addr}),
+                  flush=True)
+            return 0
+        if flag == "--invite-stdin":
+            inv = (sys.stdin.readline() or "").strip()
+            if not inv:
+                print(json.dumps({"error": "empty invite code on stdin"}),
+                      flush=True)
+                return 2
+            try:
+                out = _redeem_invite(addr, inv, label=f"hubtool:{nm}")
+            except Exception as e:                               # noqa: BLE001
+                _, code, detail = _http_error_info(e)
+                print(json.dumps({"error": detail, **({"code": code} if code else {})}),
+                      flush=True)
+                return 1
+            tok = str(out.get("token") or "").strip()
+            if not tok:
+                print(json.dumps({"error": "hub did not return a token"}),
+                      flush=True)
+                return 1
+            _set_hub_token(nm, addr, tok)
+            print(json.dumps({
+                "stored": True,
+                "name": nm,
+                "hub": addr,
+                "id": out.get("id"),
+                "token_hint": out.get("token_hint") or tok[:9],
+                "kind": out.get("kind"),
+                "expires_at": out.get("expires_at"),
+            }), flush=True)
+            return 0
+        if flag == "--token-stdin":
+            tok = (sys.stdin.readline() or "").strip()
+        elif sys.stdin.isatty():
+            tok = getpass.getpass(f"Access token for {addr}: ").strip()
+        else:
+            print("non-interactive stdin: pass --token-stdin, --invite-stdin, "
+                  "or --clear", flush=True)
+            return 2
+        if not tok:
+            print(json.dumps({"error": "empty access token"}), flush=True)
+            return 2
+        _set_hub_token(nm, addr, tok)
+        print(json.dumps({
+            "stored": True,
+            "name": nm,
+            "hub": addr,
+            "token_hint": tok[:9],
+        }), flush=True)
+        return 0
+    if verb in ("addhub", "drophub"):
+        if len(argv) < 3 or (verb == "drophub" and len(argv) > 3) or len(argv) > 4:
+            print(f"usage: hubtool.py {verb} <name> <address>"
+                  + (" [--token-stdin | --invite-stdin]" if verb == "addhub" else ""),
+                  flush=True)
+            return 2
+        nm = _norm_name(argv[1])
+        addr = _norm_hub(argv[2])
+        if verb == "addhub" and len(argv) == 4:
+            flag = argv[3]
+            if flag not in ("--token-stdin", "--invite-stdin"):
+                print("refusing raw token/argument on command line; use "
+                      "--token-stdin or --invite-stdin", flush=True)
+                return 2
+            secret_in = (sys.stdin.readline() or "").strip()
+            if not secret_in:
+                print(json.dumps({"error": "empty token/invite on stdin"}),
+                      flush=True)
+                return 2
+            if flag == "--invite-stdin":
+                try:
+                    red = _redeem_invite(addr, secret_in, label=f"hubtool:{nm}")
+                except Exception as e:                           # noqa: BLE001
+                    _, code, detail = _http_error_info(e)
+                    print(json.dumps({"error": detail, **({"code": code} if code else {})}),
+                          flush=True)
+                    return 1
+                tok = str(red.get("token") or "").strip()
+                if not tok:
+                    print(json.dumps({"error": "hub did not return a token"}),
+                          flush=True)
+                    return 1
+                _set_hub_token(nm, addr, tok)
+            else:
+                _set_hub_token(nm, addr, secret_in)
+        out = _hubs_edit(nm,
                          add=argv[2] if verb == "addhub" else "",
                          remove=argv[2] if verb == "drophub" else "")
         print(json.dumps(out), flush=True)
@@ -3261,8 +3545,8 @@ def cli(argv: list[str]) -> int:
     # missing — the verb was real, the advertisement was not). A verb added
     # above belongs here in the same commit.
     print("usage: hubtool.py [listen|register|unregister|send|react|list|fetch|"
-          "history|message|threads|thread|hubs|addhub|drophub|defaulthub|"
-          "preapprove] …  (no verb = MCP server on stdio)", flush=True)
+          "history|message|threads|thread|hubs|addhub|drophub|set-token|"
+          "defaulthub|preapprove] …  (no verb = MCP server on stdio)", flush=True)
     return 2
 
 
