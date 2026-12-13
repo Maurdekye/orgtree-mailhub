@@ -1373,6 +1373,14 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         return crash("send: a list or object where text belongs");
     };
     let (kind, thread_id, sent_at) = (kind.map(pg_text), thread_id.map(pg_text), sent_at.map(pg_text));
+    // Retire kind="request" (Mail hub 2.10.0, USER 2026-12-13 m5e6b3eefa5b3):
+    // reject new sends on both /api/send and /api/threads/send; pre-existing stored rows stay untouched.
+    if kind.as_deref().is_some_and(|k| k.trim().eq_ignore_ascii_case("request")) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "kind \"request\" is no longer supported; send it as a message",
+        );
+    }
     // G3: the message this one answers, as the sender names it (never checked
     // for existence: it may be deleted, or on another hub)
     let reply_to = match body.get("reply_to") {

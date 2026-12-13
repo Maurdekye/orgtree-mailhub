@@ -521,6 +521,11 @@ impl HubClient {
             if !valid_slug(&req.to) {
                 return Err(Error::InvalidInput(format!("invalid recipient slug '{}'", req.to)));
             }
+            if req.kind.as_deref().is_some_and(|k| k.trim().eq_ignore_ascii_case("request")) {
+                return Err(Error::InvalidInput(
+                    "kind \"request\" is no longer supported; send it as a message".into(),
+                ));
+            }
             if req.body.is_some() && req.body_part.is_some() {
                 return Err(Error::InvalidInput("provide body or body_part, not both".into()));
             }
@@ -598,6 +603,11 @@ impl HubClient {
     /// Send a message into an existing named hub thread (`POST /api/threads/send`).
     pub async fn send_in_thread(&self, req: ThreadSendRequest) -> Result<SendOutcome> {
         self.run_cancellable(async {
+            if req.kind.as_deref().is_some_and(|k| k.trim().eq_ignore_ascii_case("request")) {
+                return Err(Error::InvalidInput(
+                    "kind \"request\" is no longer supported; send it as a message".into(),
+                ));
+            }
             let caps = self.require_feature("threads").await?;
             if !valid_slug(&req.to) {
                 return Err(Error::InvalidInput(format!("invalid recipient slug '{}'", req.to)));

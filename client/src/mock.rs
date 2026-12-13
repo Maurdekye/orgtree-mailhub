@@ -864,6 +864,16 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+            if body
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("request"))
+            {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json!({"detail": "kind \"request\" is no longer supported; send it as a message"}),
+                );
+            }
             let text = body
                 .get("body")
                 .and_then(Value::as_str)

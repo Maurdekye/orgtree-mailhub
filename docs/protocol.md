@@ -110,8 +110,8 @@ Carries `/api/sync` and `/api/poll` long-poll requests over a single WebSocket w
 | **Sync & Poll** | `POST /api/sync` | `sync` | Single-identity cursor sync (`device_id`, `cursor`, `start:"now"`, `threads`, `typing`, `client_kinds`, `wait`). |
 | | `POST /api/poll?wait=&client_kinds=1` | — | Single- or multi-identity queued mail + pushed receipts + roster + optional per-slug `threads` news. |
 | | `POST /api/ack` | — | Custody transfer for polled messages (`{"ids": [...]}`). |
-| **Messaging** | `POST /api/send` | — (`reply_to`, `meta`, `long_messages`) | Idempotent on client `id`; returns `{id, received_at, duplicate}`. Main conversation only. |
-| | `POST /api/threads/send` | `threads` | Same send into an existing named thread (`thread_id`, optional `thread_ref`); reopens closed threads. |
+| **Messaging** | `POST /api/send` | — (`reply_to`, `meta`, `long_messages`) | Idempotent on client `id`; returns `{id, received_at, duplicate}`. Main conversation only. `kind: "request"` is retired in 2.10.0 (`400`; use `"message"` or `"question"`). |
+| | `POST /api/threads/send` | `threads` | Same send into an existing named thread (`thread_id`, optional `thread_ref`); reopens closed threads; also rejects `kind: "request"` with `400`. |
 | | `GET /api/messages/{id}/body` | `long_messages` | Streams full UTF-8 body for messages exceeding 64 KiB inline storage (`Range` supported). |
 | | `DELETE /api/messages/{id}` | `delete` | Deletes caller's copy (`{"deleted": 0|1}`). |
 | | `POST /api/messages/{id}/cancel` | `cancel_send` | Atomically unsends an unread message; idempotent retry sets `already_cancelled: true`; `409` if read or delivered-without-rr/seen/polled. |
@@ -146,6 +146,7 @@ Carries `/api/sync` and `/api/poll` long-poll requests over a single WebSocket w
 
 | HTTP | Body Field / Detail | Meaning |
 |---|---|---|
+| `400` | `"kind \"request\" is no longer supported; send it as a message"` | Send attempted with retired message kind `"request"` (2.10.0+; historical stored rows remain served unchanged). |
 | `401` | `detail` | Invalid/missing credentials or signed-out device. |
 | `403` | `blocked_by: "<peer>"` | Recipient blocked sender. |
 | `403` | `blocking: "<peer>"` | Sender blocked recipient (two-way block). |

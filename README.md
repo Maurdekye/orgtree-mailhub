@@ -290,7 +290,7 @@ Auth rides one header, never URLs or bodies:
 | `POST /api/register` | `{slug, org_name, username, blurb?, kind?, name_at?, about_at?}` (kind `org`, `chat` or `person`, fixed at the first registration, except that a `chat` registering again as `person` becomes one) — upsert if the fingerprint matches; first write wins the slug. (2.6.1, schema 18) the name and the about line change only by their newest set time (`name_at`/`about_at`, unix ms); without one a person's or chat's register only fills an empty field ([docs/v2-additions.md](docs/v2-additions.md), "Profile times"). Returns hub name, retention, roster |
 | `POST /api/poll?wait=25` | THE multiplexed long poll: queued messages for every authed org + sender receipts owed + roster with presence. 55 s ceiling |
 | `POST /api/ack` | `{ids}` — custody transfer AFTER the client persisted the mail (at-least-once; duplicates are the client's to collapse) |
-| `POST /api/send` | `{id, to, body, kind?, thread_id?, sent_at, attachments?, reply_to?, body_part?}` (body kept whole; body + files ≤ the limit) — idempotent on the client-minted id; the 200 IS the "received" receipt |
+| `POST /api/send` | `{id, to, body, kind?, thread_id?, sent_at, attachments?, reply_to?, body_part?}` (body kept whole; body + files ≤ the limit; `kind: "request"` is retired in 2.10.0 and rejected with 400 — send as `"message"` or `"question"`) — idempotent on the client-minted id; the 200 IS the "received" receipt |
 | `POST /api/receipts` | `{receipts: [{id, state: delivered\|read, at}]}` from the recipient side |
 | `POST /api/attachments?name=` | streamed raw body ≤ advertised limit (default 1 GiB) → `{id, bytes}`; bind ids in a send (≤ 10) |
 | `GET /api/attachments/{id}` | streamed download (uploader or recipient only) |
