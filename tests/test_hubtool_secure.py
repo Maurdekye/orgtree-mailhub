@@ -1,0 +1,252 @@
+"""Secure hubs support in hubtool.py (Mail hub 2.10.0, feature `secure_hubs`):
+  1. A9: refuses 3xx redirects without following or forwarding X-Org-Auth / X-Hub-Token.
+  2. Protected per-profile `hub_tokens` SQLite storage + `set-token` / `addhub`
+     with `--token-stdin`, `--invite-stdin`, `--clear`, and `MAILHUB_TOKEN` fallback
+     (never accepting raw tokens in CLI argv).
+  3. Actionable 403 `hub_token_*` error reporting in `register()` (never misleading
+     "no hub reachable") and in `listen` `pump()` (60s backoff + stderr notice).
+
+Hermetic: uses loopback `http.server` instances only — zero live hub access.
+
+    python tests/test_hubtool_secure.py
+"""
+from __future__ import annotations
+
+import http.server
+import io
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import urllib.error
+from typing import Any
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO = os.path.normpath(os.path.join(_HERE, ".."))
+sys.path.insert(0, _REPO)
+
+_TMP = tempfile.mkdtemp(prefix="orgtree-hubtool-secure-")
+os.environ["USERPROFILE"] = os.environ["HOME"] = os.path.join(_TMP, "home")
+os.makedirs(os.environ["HOME"], exist_ok=True)
+os.environ.pop("MAILHUB_NAME", None)
+os.environ.pop("MAILHUB_TOKEN", None)
+
+import hubtool  # noqa: E402
+
+hubtool._ID_DIR = os.path.join(_TMP, "home", ".orgtree", "hub-clients")
+hubtool._LEGACY_ID = os.path.join(_TMP, "home", ".orgtree", "hub-client.json")
+
+
+def _start_server(handler_cls: type[http.server.BaseHTTPRequestHandler]) -> tuple[http.server.ThreadingHTTPServer, str]:
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{port}"
+
+
+def test_redirect_refused_without_forwarding_headers() -> None:
+    trap_hits: list[dict[str, str]] = []
+
+    class TrapHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            trap_hits.append(dict(self.headers.items()))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def do_POST(self) -> None:
+            self.do_GET()
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    trap_srv, trap_url = _start_server(TrapHandler)
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(307)
+            self.send_header("Location", trap_url + "/stolen")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            self.do_GET()
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    redir_srv, redir_url = _start_server(RedirectHandler)
+    try:
+        os.environ["MAILHUB_URL"] = redir_url
+        hubtool.HUB = redir_url
+        try:
+            hubtool._healthz(redir_url)
+            raise AssertionError("_healthz followed a 307 redirect instead of refusing it!")
+        except urllib.error.HTTPError as e:
+            assert e.code == 307, f"expected 307 HTTPError, got {e.code}"
+        assert not trap_hits, f"redirect target received request / leaked headers: {trap_hits}"
+
+        # Also test _call (POST with X-Org-Auth + X-Hub-Token).
+        hubtool._ident("redir-bot")
+        try:
+            hubtool._call("/api/register", {"slug": "x"}, hub=redir_url)
+            raise AssertionError("_call followed a 307 redirect instead of refusing it!")
+        except urllib.error.HTTPError as e:
+            assert e.code == 307, f"expected 307 HTTPError, got {e.code}"
+        assert not trap_hits, f"redirect target received _call credentials: {trap_hits}"
+        print("  ok   A9: 3xx redirect refused without forwarding headers")
+    finally:
+        redir_srv.shutdown()
+        trap_srv.shutdown()
+
+
+def test_secure_hub_token_storage_invite_redeem_and_register_errors() -> None:
+    expected_token = "mht1_test_member_token_1234567890abcdefghijk"
+    expected_invite = "mhi1_test_invite_123456"
+    seen_headers: list[tuple[str, str | None]] = []
+
+    class FakeSecureHub(http.server.BaseHTTPRequestHandler):
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            tok = self.headers.get("X-Hub-Token")
+            seen_headers.append((self.path, tok))
+            if self.path == "/healthz":
+                resp: dict[str, Any] = {"ok": True, "name": "sec-hub", "version": "2.10.0", "secure": True, "features": ["secure_hubs", "client_kinds"]}
+                if tok is not None:
+                    resp["token"] = {"valid": tok == expected_token, "kind": "member"} if tok == expected_token else {"valid": False, "code": "hub_token_invalid"}
+                self._send_json(200, resp)
+                return
+            if tok != expected_token:
+                self._send_json(403, {"detail": "This hub requires an access token.", "code": "hub_token_required" if tok is None else "hub_token_invalid"})
+                return
+            if self.path.startswith("/api/roster"):
+                self._send_json(200, {"roster": [{"slug": "sec-bot.test.111111", "online": True}]})
+                return
+            self._send_json(404, {"detail": "Not Found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+            tok = self.headers.get("X-Hub-Token")
+            seen_headers.append((self.path, tok))
+            if self.path == "/api/tokens/redeem":
+                if body.get("invite") == expected_invite:
+                    self._send_json(201, {
+                        "id": "tok_0123456789abcdef",
+                        "token": expected_token,
+                        "token_hint": expected_token[:9],
+                        "label": body.get("label") or "hubtool",
+                        "kind": "member",
+                        "expires_at": None,
+                    })
+                else:
+                    self._send_json(403, {"detail": "invalid invite code", "code": "invite_invalid"})
+                return
+            if tok != expected_token:
+                self._send_json(403, {"detail": "This hub requires an access token.", "code": "hub_token_required" if tok is None else "hub_token_invalid"})
+                return
+            if self.path == "/api/register":
+                self._send_json(200, {"ok": True, "name": "sec-hub", "roster": []})
+                return
+            self._send_json(404, {"detail": "Not Found"})
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    srv, hub_url = _start_server(FakeSecureHub)
+    try:
+        os.environ["MAILHUB_URL"] = hub_url
+        hubtool.HUB = hub_url
+
+        # 1. Registering without a token must surface actionable token refusal (NOT "no hub reachable"!).
+        reg_fail = hubtool.register("sec-bot")
+        err_text = str(reg_fail.get("error") or "")
+        assert "access token" in err_text.lower(), f"register() must report actionable token error, got: {reg_fail}"
+        assert "no hub reachable" not in err_text.lower(), f"register() falsely said no hub reachable: {reg_fail}"
+        print("  ok   register() surfaces actionable token refusal instead of 'no hub reachable'")
+
+        # 2. set-token refuses raw secret on CLI argv.
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        sys.stdout = buf
+        try:
+            rc = hubtool.cli(["set-token", "sec-bot", hub_url, expected_token])
+        finally:
+            sys.stdout = old_stdout
+        assert rc == 2, f"passing raw token in argv must be refused (exit 2), got {rc}: {buf.getvalue()}"
+        print("  ok   set-token refuses raw token passed in CLI argv")
+
+        # 3. set-token --invite-stdin redeems invite, stores token in SQLite hub_tokens, does NOT print raw token.
+        old_stdin, old_stdout = sys.stdin, sys.stdout
+        sys.stdin = io.StringIO(expected_invite + "\n")
+        buf = io.StringIO()
+        sys.stdout = buf
+        try:
+            rc = hubtool.cli(["set-token", "sec-bot", hub_url, "--invite-stdin"])
+        finally:
+            sys.stdin, sys.stdout = old_stdin, old_stdout
+        out_str = buf.getvalue()
+        assert rc == 0, f"set-token --invite-stdin failed ({rc}): {out_str}"
+        assert expected_token not in out_str, f"set-token printed raw token to stdout: {out_str}"
+
+        # Verify SQLite hub_tokens table holds the redeemed token per (name, address).
+        con = sqlite3.connect(os.path.join(hubtool._ID_DIR, "clients.sqlite3"))
+        row = con.execute(
+            "SELECT token FROM hub_tokens WHERE name = ? AND address = ?",
+            ("sec-bot", hub_url),
+        ).fetchone()
+        con.close()
+        assert row is not None and row[0] == expected_token, f"expected stored token in hub_tokens, got {row}"
+        print("  ok   set-token --invite-stdin redeems & stores token per profile without printing it")
+
+        # 4. Now register() succeeds using stored token!
+        reg_ok = hubtool.register("sec-bot")
+        assert not reg_ok.get("error"), f"register() with stored token failed: {reg_ok}"
+        assert reg_ok.get("hub") == "sec-hub", reg_ok
+        print("  ok   register() attaches X-Hub-Token from per-profile store")
+
+        # 5. set-token --clear removes it; MAILHUB_TOKEN env var acts as fallback.
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        sys.stdout = buf
+        try:
+            rc = hubtool.cli(["set-token", "sec-bot", hub_url, "--clear"])
+        finally:
+            sys.stdout = old_stdout
+        assert rc == 0, f"set-token --clear failed: {buf.getvalue()}"
+
+        os.environ["MAILHUB_TOKEN"] = expected_token
+        try:
+            reg_env = hubtool.register("sec-bot")
+            assert not reg_env.get("error"), f"MAILHUB_TOKEN fallback failed: {reg_env}"
+        finally:
+            os.environ.pop("MAILHUB_TOKEN", None)
+        print("  ok   set-token --clear + MAILHUB_TOKEN fallback work")
+    finally:
+        srv.shutdown()
+
+
+def main() -> None:
+    try:
+        test_redirect_refused_without_forwarding_headers()
+        test_secure_hub_token_storage_invite_redeem_and_register_errors()
+        print("ALL HUBTOOL SECURE-HUB CHECKS PASSED")
+    finally:
+        shutil.rmtree(_TMP, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
