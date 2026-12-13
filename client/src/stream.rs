@@ -18,14 +18,18 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::address::HubAddress;
-use crate::auth::Auth;
+use crate::auth::{Auth, Secret};
 use crate::capabilities::Capabilities;
 #[cfg(feature = "stream")]
-use crate::error::{classify_error, Error};
+use crate::error::{classify_error, hub_token_error_from_code, Error};
 use crate::error::Result;
 #[cfg(feature = "stream")]
 use crate::rt::Instant;
 use crate::rt;
+#[cfg(all(feature = "stream", not(target_arch = "wasm32")))]
+use crate::transport::decode_error_body;
+#[cfg(feature = "stream")]
+use sha2::{Digest, Sha256};
 
 #[cfg(all(feature = "stream", not(target_arch = "wasm32")))]
 use crate::stream_native::WsSocket;
@@ -34,6 +38,8 @@ use crate::stream_web::WsSocket;
 
 #[cfg(feature = "stream")]
 pub(crate) const STREAM_PROTOCOL: &str = "orgtree-hub-stream.1";
+#[cfg(all(feature = "stream", target_arch = "wasm32"))]
+pub(crate) const WS_TOKEN_PROTO_PREFIX: &str = "orgtree-hub-token.";
 #[cfg(all(feature = "stream", not(target_arch = "wasm32")))]
 pub(crate) const MAX_ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
@@ -150,21 +156,30 @@ pub(crate) struct WelcomeInfo {
 #[cfg(feature = "stream")]
 pub(crate) enum OpenError {
     #[cfg(not(target_arch = "wasm32"))]
-    HttpStatus { code: u16, empty_body: bool },
-    Closed(u16),
+    HttpStatus {
+        code: u16,
+        empty_body: bool,
+        body: Vec<u8>,
+        retry_after: Option<String>,
+    },
+    Closed {
+        code: u16,
+        reason: String,
+    },
     Failed(String),
 }
 
 #[cfg(feature = "stream")]
 pub(crate) enum WsEvent {
     Text(String),
-    Closed(Option<u16>),
+    Closed { code: Option<u16>, reason: String },
 }
 
 #[cfg(feature = "stream")]
 struct Conn {
     ws: WsSocket,
     auth_fp: String,
+    token_fp: String,
     opened: Instant,
     answered: bool,
 }
@@ -172,9 +187,35 @@ struct Conn {
 #[cfg(feature = "stream")]
 enum Opening {
     Unauthorized(Error),
+    HubToken(Error),
     #[cfg(not(target_arch = "wasm32"))]
     Downgraded,
     Failed(String, Option<Duration>),
+}
+
+#[cfg(feature = "stream")]
+fn token_fingerprint(tok: Option<&Secret>) -> String {
+    match tok {
+        Some(t) => hex::encode(Sha256::digest(t.as_str().as_bytes())),
+        None => String::new(),
+    }
+}
+
+#[cfg(feature = "stream")]
+fn ws_close_4403_error(reason: &str) -> Error {
+    let code = match reason.trim() {
+        c if c.starts_with("hub_token_") || c == "hub_config_invalid" => c,
+        _ => "hub_token_revoked",
+    };
+    let detail = match code {
+        "hub_token_required" => "This hub requires an access token.",
+        "hub_token_expired" => "This access token has expired.",
+        "hub_token_invalid" => "Invalid access token.",
+        "hub_token_scope" => "This endpoint requires a member access token.",
+        "hub_config_invalid" => "hub security configuration is invalid",
+        _ => "This access token has been revoked.",
+    };
+    Error::HubToken(hub_token_error_from_code(code, detail, None))
 }
 
 #[cfg(feature = "stream")]
@@ -334,6 +375,7 @@ impl StreamCarrier {
         &self,
         address: &HubAddress,
         auth: &Auth,
+        access_token: Option<&Secret>,
         #[cfg(not(target_arch = "wasm32"))] tls: std::sync::Arc<rustls::ClientConfig>,
         g: &mut Inner,
     ) -> std::result::Result<(), Opening> {
@@ -342,11 +384,13 @@ impl StreamCarrier {
             .header_value()
             .map_err(|_| Opening::Failed("bad_auth".into(), None))?;
         let auth_fp = auth.auth_fingerprint();
+        let token_fp = token_fingerprint(access_token);
 
         #[cfg(not(target_arch = "wasm32"))]
         let res = WsSocket::connect(
             &url,
             &auth_header,
+            access_token,
             self.client_label.as_deref(),
             tls,
             self.cfg.open_timeout,
@@ -357,6 +401,7 @@ impl StreamCarrier {
         let res = WsSocket::connect(
             &url,
             &auth_header,
+            access_token,
             self.client_label.as_deref(),
             self.cfg.open_timeout,
         )
@@ -370,6 +415,7 @@ impl StreamCarrier {
                 g.conn = Some(Conn {
                     ws,
                     auth_fp,
+                    token_fp,
                     opened: Instant::now(),
                     answered: false,
                 });
@@ -385,31 +431,69 @@ impl StreamCarrier {
             Err(OpenError::HttpStatus {
                 code: 403,
                 empty_body: true,
+                ..
             }) => Err(Opening::Downgraded),
+            #[cfg(not(target_arch = "wasm32"))]
+            Err(OpenError::HttpStatus {
+                code: 403,
+                empty_body: false,
+                body,
+                retry_after,
+            }) => match decode_error_body(403, retry_after.as_deref(), &body) {
+                err @ Error::HubToken(_) => Err(Opening::HubToken(err)),
+                _ => Err(Opening::Failed("handshake_403".into(), None)),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            Err(OpenError::HttpStatus {
+                code: 429,
+                body,
+                retry_after,
+                ..
+            }) => Err(Opening::HubToken(decode_error_body(
+                429,
+                retry_after.as_deref(),
+                &body,
+            ))),
             #[cfg(not(target_arch = "wasm32"))]
             Err(OpenError::HttpStatus { code: 401, .. }) => Err(self.unauthorized(g)),
             #[cfg(not(target_arch = "wasm32"))]
-            Err(OpenError::HttpStatus { code: 503, .. }) => Err(Opening::Failed(
-                "handshake_503".into(),
-                Some(self.scaled(Duration::from_secs(30))),
-            )),
+            Err(OpenError::HttpStatus {
+                code: 503,
+                body,
+                retry_after,
+                ..
+            }) => match decode_error_body(503, retry_after.as_deref(), &body) {
+                err @ Error::HubToken(_) => Err(Opening::HubToken(err)),
+                _ => Err(Opening::Failed(
+                    "handshake_503".into(),
+                    Some(self.scaled(Duration::from_secs(30))),
+                )),
+            },
             #[cfg(not(target_arch = "wasm32"))]
             Err(OpenError::HttpStatus { code, .. }) => {
                 Err(Opening::Failed(format!("handshake_{code}"), None))
             }
-            Err(OpenError::Closed(4401)) => Err(self.unauthorized(g)),
-            Err(OpenError::Closed(4429)) => Err(Opening::Failed(
+            Err(OpenError::Closed { code: 4401, .. }) => Err(self.unauthorized(g)),
+            Err(OpenError::Closed { code: 4403, reason }) => {
+                Err(Opening::HubToken(ws_close_4403_error(&reason)))
+            }
+            Err(OpenError::Closed { code: 4429, .. }) => Err(Opening::Failed(
                 "limit".into(),
                 Some(self.scaled(Duration::from_secs(15 * 60))),
             )),
-            Err(OpenError::Closed(c @ (1009 | 4400))) => {
+            Err(OpenError::Closed {
+                code: c @ (1009 | 4400),
+                ..
+            }) => {
                 g.off_for_good = true;
                 Err(Opening::Failed(
                     format!("protocol_{c}"),
                     Some(self.scaled(Duration::from_secs(60 * 60))),
                 ))
             }
-            Err(OpenError::Closed(code)) => Err(Opening::Failed(format!("closed_{code}"), None)),
+            Err(OpenError::Closed { code, .. }) => {
+                Err(Opening::Failed(format!("closed_{code}"), None))
+            }
             Err(OpenError::Failed(reason)) => Err(Opening::Failed(reason, None)),
         }
     }
@@ -427,7 +511,7 @@ impl StreamCarrier {
         let outcome = {
             let conn = g.conn.as_mut().expect("open stream");
             match conn.ws.send_text(frame.to_string()).await {
-                Err(code) => Err(code),
+                Err(code) => Err((code, String::new())),
                 Ok(()) => match rt::timeout(deadline, async {
                     loop {
                         match conn.ws.recv_event().await {
@@ -443,14 +527,14 @@ impl StreamCarrier {
                                     return Ok((status, v.get("body").cloned().unwrap_or(Value::Null)));
                                 }
                             }
-                            WsEvent::Closed(code) => return Err(code),
+                            WsEvent::Closed { code, reason } => return Err((code, reason)),
                         }
                     }
                 })
                 .await
                 {
                     Ok(res) => res,
-                    Err(()) => Err(None),
+                    Err(()) => Err((None, String::new())),
                 },
             }
         };
@@ -463,12 +547,12 @@ impl StreamCarrier {
                 g.short_sessions = 0;
                 Trip::Answer(status, answer)
             }
-            Err(code) => self.dropped(g, code),
+            Err((code, reason)) => self.dropped(g, code, &reason),
         }
     }
 
     #[cfg(feature = "stream")]
-    fn dropped(&self, g: &mut Inner, code: Option<u16>) -> Trip {
+    fn dropped(&self, g: &mut Inner, code: Option<u16>, reason: &str) -> Trip {
         let conn = g.conn.take();
         match code {
             Some(4401) => match self.unauthorized(g) {
@@ -478,6 +562,9 @@ impl StreamCarrier {
                     return Trip::Retry;
                 }
             },
+            Some(4403) => {
+                return Trip::Fail(ws_close_4403_error(reason));
+            }
             Some(4429) => {
                 self.fall_back_for(g, "limit", Some(self.scaled(Duration::from_secs(15 * 60))));
                 return Trip::Retry;
@@ -517,6 +604,7 @@ impl StreamCarrier {
         &self,
         address: &HubAddress,
         auth: &Auth,
+        access_token: Option<&Secret>,
         #[cfg(not(target_arch = "wasm32"))] tls: std::sync::Arc<rustls::ClientConfig>,
         op: StreamOp,
         body: &Value,
@@ -532,7 +620,7 @@ impl StreamCarrier {
     {
         #[cfg(not(feature = "stream"))]
         {
-            let _ = (address, auth, op, body, wait_secs, &mut probe_caps);
+            let _ = (address, auth, access_token, op, body, wait_secs, &mut probe_caps);
             #[cfg(not(target_arch = "wasm32"))]
             let _ = tls;
             self.set_transport(TransportKind::LongPoll, Some("stream_disabled".into()));
@@ -588,21 +676,26 @@ impl StreamCarrier {
                     return Ok(val);
                 }
 
-                // If multiplexed auth credentials changed since the socket opened, recycle cleanly.
+                // If multiplexed auth credentials or hub access token changed since
+                // the socket opened, recycle cleanly.
                 let want_fp = auth.auth_fingerprint();
-                if g.conn.as_ref().is_some_and(|c| c.auth_fp != want_fp) {
+                let want_token_fp = token_fingerprint(access_token);
+                if g.conn
+                    .as_ref()
+                    .is_some_and(|c| c.auth_fp != want_fp || c.token_fp != want_token_fp)
+                {
                     g.conn = None;
                 }
 
                 if g.conn.is_none() {
                     #[cfg(not(target_arch = "wasm32"))]
-                    let opened = Box::pin(self.open(address, auth, tls.clone(), &mut g)).await;
+                    let opened = Box::pin(self.open(address, auth, access_token, tls.clone(), &mut g)).await;
                     #[cfg(target_arch = "wasm32")]
-                    let opened = Box::pin(self.open(address, auth, &mut g)).await;
+                    let opened = Box::pin(self.open(address, auth, access_token, &mut g)).await;
 
                     match opened {
                         Ok(()) => {}
-                        Err(Opening::Unauthorized(e)) => return Err(e),
+                        Err(Opening::Unauthorized(e)) | Err(Opening::HubToken(e)) => return Err(e),
                         #[cfg(not(target_arch = "wasm32"))]
                         Err(Opening::Downgraded) if !handshake_403 => {
                             handshake_403 = true;

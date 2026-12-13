@@ -18,6 +18,61 @@ pub enum CancelRejectReason {
     Other(String),
 }
 
+/// Machine-readable reason a secure hub refused admission or invite redemption (v2.10.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HubTokenErrorKind {
+    Required,
+    Invalid,
+    Revoked,
+    Expired,
+    Scope,
+    RateLimited,
+    ConfigInvalid,
+    InviteInvalid,
+    InviteExpired,
+    InviteUsed,
+    Other,
+}
+
+/// Structured secure-hub admission refusal (`403`/`503` JSON `code` or WS close `4403`).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{detail} ({code})")]
+#[non_exhaustive]
+pub struct HubTokenError {
+    pub code: String,
+    pub kind: HubTokenErrorKind,
+    pub detail: String,
+    pub retry_after: Option<Duration>,
+}
+
+/// Map a secure-hub `code` string (from HTTP JSON `code` or WS close `4403` reason) into a [`HubTokenError`].
+pub fn hub_token_error_from_code(
+    code: &str,
+    detail: impl Into<String>,
+    retry_after: Option<Duration>,
+) -> HubTokenError {
+    let kind = match code {
+        "hub_token_required" => HubTokenErrorKind::Required,
+        "hub_token_invalid" => HubTokenErrorKind::Invalid,
+        "hub_token_revoked" => HubTokenErrorKind::Revoked,
+        "hub_token_expired" => HubTokenErrorKind::Expired,
+        "hub_token_scope" => HubTokenErrorKind::Scope,
+        "hub_token_rate_limited" => HubTokenErrorKind::RateLimited,
+        "hub_config_invalid" => HubTokenErrorKind::ConfigInvalid,
+        "invite_invalid" => HubTokenErrorKind::InviteInvalid,
+        "invite_expired" => HubTokenErrorKind::InviteExpired,
+        "invite_used" => HubTokenErrorKind::InviteUsed,
+        _ => HubTokenErrorKind::Other,
+    };
+    HubTokenError {
+        code: code.to_string(),
+        kind,
+        detail: detail.into(),
+        retry_after,
+    }
+}
+
 /// Top-level error returned by `mailhub_client`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -32,6 +87,8 @@ pub enum Error {
     NotAHub(String),
     #[error("authentication refused (401): {detail}")]
     Unauthorized { detail: String },
+    #[error("hub access token error: {0}")]
+    HubToken(#[from] HubTokenError),
     #[error("rate limited; retry after {retry_after:?}: {detail}")]
     RateLimited { retry_after: Duration, detail: String },
     #[error("hub lacks required feature `{feature}` (hub version: {hub_version:?})")]
@@ -61,6 +118,10 @@ impl Error {
             | Error::Fetch(_)
             | Error::RateLimited { .. }
             | Error::Stream(_) => true,
+            Error::HubToken(e) => matches!(
+                e.kind,
+                HubTokenErrorKind::RateLimited | HubTokenErrorKind::ConfigInvalid
+            ),
             Error::Refused(Refusal::ServerError { .. }) => true,
             _ => false,
         }
@@ -163,6 +224,11 @@ pub fn classify_error(status: u16, retry_after_header: Option<&str>, body: Value
             detail,
         },
         403 => {
+            if let Some(code) = body.get("code").and_then(Value::as_str) {
+                if code.starts_with("hub_token_") || code.starts_with("invite_") {
+                    return Error::HubToken(hub_token_error_from_code(code, detail, None));
+                }
+            }
             if let Some(peer) = body.get("blocked_by").and_then(Value::as_str) {
                 return Error::Refused(Refusal::BlockedBy {
                     peer: peer.to_string(),
@@ -264,6 +330,9 @@ pub fn classify_error(status: u16, retry_after_header: Option<&str>, body: Value
             })
         }
         400 => Error::Refused(Refusal::Validation { detail }),
+        503 if body.get("code").and_then(Value::as_str) == Some("hub_config_invalid") => {
+            Error::HubToken(hub_token_error_from_code("hub_config_invalid", detail, None))
+        }
         500..=599 => Error::Refused(Refusal::ServerError { status, detail }),
         _ => Error::Refused(Refusal::Other {
             status,

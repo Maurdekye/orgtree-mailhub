@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
+use crate::auth::Secret;
 use crate::rt;
 use crate::stream::{OpenError, WelcomeInfo, WsEvent, MAX_ANSWER_BYTES, STREAM_PROTOCOL};
 
@@ -41,6 +42,7 @@ impl WsSocket {
     pub(crate) async fn connect(
         url: &str,
         auth_header: &str,
+        access_token: Option<&Secret>,
         client_label: Option<&str>,
         tls: Arc<ClientConfig>,
         open_timeout: Duration,
@@ -60,6 +62,14 @@ impl WsSocket {
                 .parse()
                 .map_err(|_| OpenError::Failed("bad_auth_header".into()))?,
         );
+        if let Some(tok) = access_token {
+            req.headers_mut().insert(
+                "x-hub-token",
+                tok.as_str()
+                    .parse()
+                    .map_err(|_| OpenError::Failed("bad_hub_token_header".into()))?,
+            );
+        }
 
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_ANSWER_BYTES))
@@ -77,8 +87,19 @@ impl WsSocket {
             Ok(Ok((ws, _resp))) => ws,
             Ok(Err(tungstenite::Error::Http(resp))) => {
                 let code = resp.status().as_u16();
-                let empty_body = resp.body().as_ref().is_none_or(|b| b.is_empty());
-                return Err(OpenError::HttpStatus { code, empty_body });
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let body = resp.body().clone().unwrap_or_default();
+                let empty_body = body.is_empty();
+                return Err(OpenError::HttpStatus {
+                    code,
+                    empty_body,
+                    body,
+                    retry_after,
+                });
             }
             Ok(Err(e)) => return Err(OpenError::Failed(format!("handshake_failed: {e}"))),
         };
@@ -99,9 +120,9 @@ impl WsSocket {
                         return Ok(serde_json::from_str::<Value>(t.as_str()).ok());
                     }
                     Some(Ok(Message::Close(f))) => {
-                        return Err(f.map(|cf| u16::from(cf.code)));
+                        return Err(f.map(|cf| (u16::from(cf.code), cf.reason.to_string())));
                     }
-                    Some(Ok(Message::Binary(_))) => return Err(Some(4400)),
+                    Some(Ok(Message::Binary(_))) => return Err(Some((4400, String::new()))),
                     Some(Ok(_)) => continue,
                     _ => return Err(None),
                 }
@@ -116,7 +137,7 @@ impl WsSocket {
                 };
                 Ok((Self { ws: Some(ws) }, info))
             }
-            Ok(Err(Some(code))) => Err(OpenError::Closed(code)),
+            Ok(Err(Some((code, reason)))) => Err(OpenError::Closed { code, reason }),
             _ => Err(OpenError::Failed("no_welcome".into())),
         }
     }
@@ -130,15 +151,39 @@ impl WsSocket {
 
     pub(crate) async fn recv_event(&mut self) -> WsEvent {
         let Some(ws) = self.ws.as_mut() else {
-            return WsEvent::Closed(None);
+            return WsEvent::Closed {
+                code: None,
+                reason: String::new(),
+            };
         };
         loop {
             match ws.next().await {
                 Some(Ok(Message::Text(t))) => return WsEvent::Text(t.to_string()),
-                Some(Ok(Message::Close(f))) => return WsEvent::Closed(f.map(|cf| u16::from(cf.code))),
-                Some(Ok(Message::Binary(_))) => return WsEvent::Closed(Some(4400)),
+                Some(Ok(Message::Close(f))) => {
+                    return match f {
+                        Some(cf) => WsEvent::Closed {
+                            code: Some(u16::from(cf.code)),
+                            reason: cf.reason.to_string(),
+                        },
+                        None => WsEvent::Closed {
+                            code: None,
+                            reason: String::new(),
+                        },
+                    };
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    return WsEvent::Closed {
+                        code: Some(4400),
+                        reason: String::new(),
+                    };
+                }
                 Some(Ok(_)) => continue,
-                Some(Err(_)) | None => return WsEvent::Closed(None),
+                Some(Err(_)) | None => {
+                    return WsEvent::Closed {
+                        code: None,
+                        reason: String::new(),
+                    };
+                }
             }
         }
     }

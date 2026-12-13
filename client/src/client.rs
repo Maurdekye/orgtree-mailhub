@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
 use crate::address::HubAddress;
-use crate::auth::{valid_slug, Auth};
+use crate::auth::{valid_slug, Auth, Secret};
 use crate::capabilities::{Capabilities, Health};
 use crate::error::{Error, Refusal, Result};
 use crate::poll::PollSession;
@@ -46,6 +46,7 @@ struct CachedCaps {
 pub struct HubClientBuilder {
     address: HubAddress,
     auth: Option<Auth>,
+    access_token: Option<Secret>,
     client_label: Option<String>,
     user_agent: String,
     tls: TlsConfig,
@@ -63,6 +64,7 @@ impl HubClientBuilder {
         Self {
             address,
             auth: None,
+            access_token: None,
             client_label: None,
             user_agent: format!("orgtree-mailhub-client/{}", env!("CARGO_PKG_VERSION")),
             tls: TlsConfig::default(),
@@ -78,6 +80,13 @@ impl HubClientBuilder {
 
     pub fn auth(mut self, auth: Auth) -> Self {
         self.auth = Some(auth);
+        self
+    }
+
+    /// Optional per-hub access token (`mht1_...`) sent on every request (`X-Hub-Token`)
+    /// and WebSocket upgrade (native `X-Hub-Token` / browser `Sec-WebSocket-Protocol`).
+    pub fn access_token(mut self, token: Secret) -> Self {
+        self.access_token = Some(token);
         self
     }
 
@@ -137,17 +146,20 @@ impl HubClientBuilder {
             Some(l) => Some(validate_client_label(&l)?),
             None => Some(format!("mailhub-client/{}", env!("CARGO_PKG_VERSION"))),
         };
+        let access_token = Arc::new(RwLock::new(self.access_token));
         let transport = Transport::new(
             &self.tls,
             &self.proxy,
             self.connect_timeout,
             &self.user_agent,
             self.max_json_bytes,
+            access_token.clone(),
         )?;
         let carrier = Arc::new(StreamCarrier::new(self.stream_config, client_label));
         Ok(HubClient {
             address: self.address,
             auth: Arc::new(RwLock::new(self.auth)),
+            access_token,
             transport,
             request_timeout: self.request_timeout,
             capability_ttl: self.capability_ttl,
@@ -165,6 +177,7 @@ impl HubClientBuilder {
 pub struct HubClient {
     address: HubAddress,
     auth: Arc<RwLock<Option<Auth>>>,
+    access_token: Arc<RwLock<Option<Secret>>>,
     pub(crate) transport: Transport,
     pub(crate) request_timeout: Duration,
     capability_ttl: Duration,
@@ -203,6 +216,68 @@ impl HubClient {
     pub fn set_auth(&self, auth: Auth) {
         let mut g = self.auth.write().unwrap_or_else(|e| e.into_inner());
         *g = Some(auth);
+    }
+
+    /// Update or clear the per-hub access token (`X-Hub-Token`, v2.10.0).
+    /// Also takes effect on the next `/api/stream` request (recycling an open socket if changed).
+    pub fn set_access_token(&self, token: Option<Secret>) {
+        let mut g = self.access_token.write().unwrap_or_else(|e| e.into_inner());
+        *g = token;
+    }
+
+    /// Snapshot the currently configured per-hub access token, if any.
+    pub fn access_token(&self) -> Option<Secret> {
+        self.access_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Redeem a short-lived hub invite code (`mhi1_...`) via `POST /api/tokens/redeem`
+    /// for a fresh per-device `member` access token (`mht1_...`). Does NOT automatically
+    /// store the token on `self`; call [`HubClient::set_access_token`] after persisting it.
+    pub async fn redeem_invite(
+        &self,
+        invite: &str,
+        label: Option<&str>,
+    ) -> Result<RedeemedToken> {
+        self.run_cancellable(async {
+            let invite = invite.trim();
+            if invite.is_empty() {
+                return Err(Error::InvalidInput("invite code cannot be empty".into()));
+            }
+            let mut body = Map::new();
+            body.insert("invite".into(), json!(invite));
+            if let Some(l) = label.map(str::trim).filter(|s| !s.is_empty()) {
+                body.insert("label".into(), json!(l));
+            }
+            let req = self
+                .transport
+                .client()
+                .post(self.address.join("/api/tokens/redeem"))
+                .timeout(self.request_timeout)
+                .json(&Value::Object(body));
+            #[derive(serde::Deserialize)]
+            struct RawRedeemed {
+                id: String,
+                token: String,
+                token_hint: String,
+                label: String,
+                kind: String,
+                #[serde(default)]
+                expires_at: Option<String>,
+            }
+            let raw: RawRedeemed = self.transport.execute_json(req).await?;
+            Ok(RedeemedToken {
+                id: raw.id,
+                token: Secret::new(raw.token)?,
+                token_hint: raw.token_hint,
+                label: raw.label,
+                kind: raw.kind,
+                expires_at: raw.expires_at,
+            })
+        })
+        .await
     }
 
     /// Snapshot the current authentication credentials.
@@ -1443,9 +1518,11 @@ impl HubClient {
             let auth_header = auth.header_value()?;
             let http_timeout = Duration::from_secs(wait_secs.saturating_add(30));
 
+            let access_token = self.access_token();
             let raw = Box::pin(self.carrier.carry(
                 &self.address,
                 &auth,
+                access_token.as_ref(),
                 #[cfg(not(target_arch = "wasm32"))]
                 self.transport.tls_config(),
                 StreamOp::Sync,
@@ -1496,9 +1573,11 @@ impl HubClient {
             let auth_header = auth.header_value()?;
             let http_timeout = Duration::from_secs(wait_secs.saturating_add(30));
 
+            let access_token = self.access_token();
             let raw = Box::pin(self.carrier.carry(
                 &self.address,
                 &auth,
+                access_token.as_ref(),
                 #[cfg(not(target_arch = "wasm32"))]
                 self.transport.tls_config(),
                 StreamOp::Poll,

@@ -3,6 +3,7 @@
 //! proxy fallback, shared rustls configuration (native) / direct Fetch API (wasm32), and
 //! bounded body reads.
 
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,6 +12,7 @@ use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::auth::Secret;
 use crate::error::{classify_error, Error, Result};
 use crate::tls::TlsConfig;
 
@@ -55,7 +57,16 @@ pub(crate) struct Transport {
     proxy_fallback: Option<reqwest::Client>,
     #[cfg(not(target_arch = "wasm32"))]
     tls: std::sync::Arc<rustls::ClientConfig>,
+    access_token: Arc<RwLock<Option<Secret>>>,
     max_json_bytes: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
 }
 
 impl Transport {
@@ -65,6 +76,7 @@ impl Transport {
         connect_timeout: Duration,
         user_agent: &str,
         max_json_bytes: u64,
+        access_token: Arc<RwLock<Option<Secret>>>,
     ) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -94,6 +106,7 @@ impl Transport {
                 primary,
                 proxy_fallback,
                 tls,
+                access_token,
                 max_json_bytes,
             })
         }
@@ -105,8 +118,30 @@ impl Transport {
                 .map_err(Error::Transport)?;
             Ok(Self {
                 primary,
+                access_token,
                 max_json_bytes,
             })
+        }
+    }
+
+    /// Attach `X-Hub-Token` when an access token is configured, skipping
+    /// `/api/tokens/redeem` (which redeems an invite without a prior token).
+    fn inject_access_token(&self, req: &mut reqwest::Request) {
+        if req.url().path() == "/api/tokens/redeem" || req.headers().contains_key("x-hub-token") {
+            return;
+        }
+        let tok = self
+            .access_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(tok) = tok {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(tok.as_str()) {
+                req.headers_mut().insert(
+                    reqwest::header::HeaderName::from_static("x-hub-token"),
+                    val,
+                );
+            }
         }
     }
 
@@ -125,12 +160,13 @@ impl Transport {
     }
 
     /// Execute a native request built on `self.client()`, enforcing no-redirect and optional
-    /// direct-first proxy fallback ONLY on initial connect error.
+    /// direct-first proxy fallback ONLY on initial connect error (never for loopback targets).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn execute(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        let req = builder.build().map_err(Error::Transport)?;
+        let mut req = builder.build().map_err(Error::Transport)?;
+        self.inject_access_token(&mut req);
         let url = req.url().clone();
-        let replay = if self.proxy_fallback.is_some() {
+        let replay = if self.proxy_fallback.is_some() && !is_loopback_host(&url) {
             req.try_clone()
         } else {
             None
@@ -168,7 +204,8 @@ impl Transport {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let req = builder.build().map_err(Error::Transport)?;
+            let mut req = builder.build().map_err(Error::Transport)?;
+            self.inject_access_token(&mut req);
             wasm_impl::execute_wasm_bytes(&req, max_bytes, self.max_json_bytes).await
         }
     }
@@ -732,6 +769,7 @@ mod tests {
     #[test]
     fn wasm_fetch_request_spec_debug_redacts_credentials_and_body() {
         let secret = "super-secret-token-value-99887766";
+        let hub_token = "mht1_super_secret_hub_access_token_xyz123456";
         let auth_header = format!("bot.a1b2c3:{secret}");
         let bearer = "Bearer extra-bearer-token-12345";
         let body_marker = "private-body-marker-445566";
@@ -740,6 +778,7 @@ mod tests {
         let req = client
             .post("https://hub.example/api/send")
             .header("X-Org-Auth", &auth_header)
+            .header("X-Hub-Token", hub_token)
             .header("Authorization", bearer)
             .json(&serde_json::json!({"to": "peer.123456", "body": body_marker}))
             .timeout(Duration::from_secs(10))
@@ -758,6 +797,10 @@ mod tests {
             assert!(
                 !formatted.contains(secret),
                 "WasmFetchRequestSpec Debug leaked X-Org-Auth secret: {formatted}"
+            );
+            assert!(
+                !formatted.contains(hub_token),
+                "WasmFetchRequestSpec Debug leaked X-Hub-Token: {formatted}"
             );
             assert!(
                 !formatted.contains(&auth_header),
@@ -788,7 +831,9 @@ mod tests {
         // Formatting spec.headers directly must also stay redacted via WasmHeaderValue::Debug.
         let headers_dbg = format!("{:?}", spec.headers);
         assert!(
-            !headers_dbg.contains(secret) && !headers_dbg.contains(bearer),
+            !headers_dbg.contains(secret)
+                && !headers_dbg.contains(hub_token)
+                && !headers_dbg.contains(bearer),
             "WasmHeaderValue Debug leaked header value: {headers_dbg}"
         );
         assert!(headers_dbg.contains("[REDACTED]"));
@@ -797,11 +842,12 @@ mod tests {
         let id = crate::Identity::from_parts("bot.a1b2c3", secret).unwrap();
         let builder = crate::HubClient::builder("https://hub.example")
             .unwrap()
-            .auth(crate::Auth::Shared(id));
+            .auth(crate::Auth::Shared(id))
+            .access_token(crate::Secret::new(hub_token).unwrap());
         let builder_dbg = format!("{builder:?}");
         assert!(
-            !builder_dbg.contains(secret),
-            "HubClientBuilder Debug leaked secret: {builder_dbg}"
+            !builder_dbg.contains(secret) && !builder_dbg.contains(hub_token),
+            "HubClientBuilder Debug leaked secret or hub token: {builder_dbg}"
         );
         assert!(builder_dbg.contains("[REDACTED]"));
     }

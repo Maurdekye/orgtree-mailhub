@@ -9,17 +9,18 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CloseEvent, ErrorEvent, Event, MessageEvent, WebSocket};
 
+use crate::auth::Secret;
 use crate::rt;
-use crate::stream::{OpenError, WelcomeInfo, WsEvent, STREAM_PROTOCOL};
+use crate::stream::{OpenError, WelcomeInfo, WsEvent, STREAM_PROTOCOL, WS_TOKEN_PROTO_PREFIX};
 
 enum RawEvent {
     Open,
     Text(String),
     Binary,
-    Closed(u16),
+    Closed(u16, String),
     Error,
 }
 
@@ -47,11 +48,23 @@ impl WsSocket {
     pub(crate) async fn connect(
         url: &str,
         auth_header: &str,
+        access_token: Option<&Secret>,
         client_label: Option<&str>,
         open_timeout: Duration,
     ) -> std::result::Result<(Self, WelcomeInfo), OpenError> {
-        let ws = WebSocket::new_with_str(url, STREAM_PROTOCOL)
-            .map_err(|_| OpenError::Failed("browser_ws_create_failed".into()))?;
+        let ws = match access_token {
+            Some(tok) => {
+                let protos = js_sys::Array::new();
+                protos.push(&JsValue::from_str(STREAM_PROTOCOL));
+                protos.push(&JsValue::from_str(&format!(
+                    "{WS_TOKEN_PROTO_PREFIX}{}",
+                    tok.as_str()
+                )));
+                WebSocket::new_with_str_sequence(url, &protos)
+            }
+            None => WebSocket::new_with_str(url, STREAM_PROTOCOL),
+        }
+        .map_err(|_| OpenError::Failed("browser_ws_create_failed".into()))?;
         let (tx, mut rx) = mpsc::unbounded_channel();
 
         let tx_open = tx.clone();
@@ -72,7 +85,7 @@ impl WsSocket {
 
         let tx_close = tx.clone();
         let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |ev: CloseEvent| {
-            let _ = tx_close.send(RawEvent::Closed(ev.code()));
+            let _ = tx_close.send(RawEvent::Closed(ev.code(), ev.reason()));
         });
         ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
 
@@ -87,7 +100,7 @@ impl WsSocket {
             loop {
                 match rx.recv().await {
                     Some(RawEvent::Open) => return Ok(()),
-                    Some(RawEvent::Closed(code)) => return Err(Some(code)),
+                    Some(RawEvent::Closed(code, reason)) => return Err(Some((code, reason))),
                     Some(RawEvent::Error) | None => return Err(None),
                     Some(_) => continue,
                 }
@@ -106,7 +119,7 @@ impl WsSocket {
 
         match opened {
             Ok(Ok(())) => {}
-            Ok(Err(Some(code))) => return Err(OpenError::Closed(code)),
+            Ok(Err(Some((code, reason)))) => return Err(OpenError::Closed { code, reason }),
             Ok(Err(None)) => return Err(OpenError::Failed("browser_ws_handshake_failed".into())),
             Err(()) => return Err(OpenError::Failed("handshake_timeout".into())),
         }
@@ -129,8 +142,8 @@ impl WsSocket {
             loop {
                 match sock.rx.recv().await {
                     Some(RawEvent::Text(t)) => return Ok(serde_json::from_str::<Value>(&t).ok()),
-                    Some(RawEvent::Closed(code)) => return Err(Some(code)),
-                    Some(RawEvent::Binary) => return Err(Some(4400)),
+                    Some(RawEvent::Closed(code, reason)) => return Err(Some((code, reason))),
+                    Some(RawEvent::Binary) => return Err(Some((4400, String::new()))),
                     Some(RawEvent::Error) | None => return Err(None),
                     Some(RawEvent::Open) => continue,
                 }
@@ -145,7 +158,7 @@ impl WsSocket {
                 };
                 Ok((sock, info))
             }
-            Ok(Err(Some(code))) => Err(OpenError::Closed(code)),
+            Ok(Err(Some((code, reason)))) => Err(OpenError::Closed { code, reason }),
             _ => Err(OpenError::Failed("no_welcome".into())),
         }
     }
@@ -158,9 +171,24 @@ impl WsSocket {
         loop {
             match self.rx.recv().await {
                 Some(RawEvent::Text(t)) => return WsEvent::Text(t),
-                Some(RawEvent::Closed(code)) => return WsEvent::Closed(Some(code)),
-                Some(RawEvent::Binary) => return WsEvent::Closed(Some(4400)),
-                Some(RawEvent::Error) | None => return WsEvent::Closed(None),
+                Some(RawEvent::Closed(code, reason)) => {
+                    return WsEvent::Closed {
+                        code: Some(code),
+                        reason,
+                    };
+                }
+                Some(RawEvent::Binary) => {
+                    return WsEvent::Closed {
+                        code: Some(4400),
+                        reason: String::new(),
+                    };
+                }
+                Some(RawEvent::Error) | None => {
+                    return WsEvent::Closed {
+                        code: None,
+                        reason: String::new(),
+                    };
+                }
                 Some(RawEvent::Open) => continue,
             }
         }

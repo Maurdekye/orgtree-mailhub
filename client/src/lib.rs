@@ -27,14 +27,17 @@ pub mod types;
 
 pub use address::{HubAddress, DEFAULT_PORT, DISCOVERY_PORTS};
 pub use auth::{valid_slug, Auth, Identity, Secret, Slug};
-pub use capabilities::{Capabilities, DoorInfo, Health, LEGACY_MAX_ATTACHMENT_BYTES};
+pub use capabilities::{Capabilities, DoorInfo, Health, TokenProbe, LEGACY_MAX_ATTACHMENT_BYTES};
 pub use client::{HubClient, HubClientBuilder};
 #[cfg(not(target_arch = "wasm32"))]
 pub use connector::FileCursorStore;
 pub use connector::{
     ConnectorConfig, ConnectorCursors, ConnectorRunner, CursorStore, MemoryCursorStore,
 };
-pub use error::{classify_error, CancelRejectReason, Error, Refusal, Result};
+pub use error::{
+    classify_error, hub_token_error_from_code, CancelRejectReason, Error, HubTokenError,
+    HubTokenErrorKind, Refusal, Result,
+};
 pub use kind::{ClientKind, KIND_MAX_CHARS};
 pub use poll::PollSession;
 pub use rt::CancelToken;

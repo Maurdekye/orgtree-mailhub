@@ -18,12 +18,37 @@ pub struct DoorInfo {
     pub advertise: Option<String>,
 }
 
+/// Optional `X-Hub-Token` validation result returned in `/healthz` (Mail hub 2.10.0+).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct TokenProbe {
+    pub valid: bool,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
 /// Raw `/healthz` JSON payload from a Mail hub.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Health {
     pub ok: bool,
     pub name: String,
+    #[serde(default)]
+    pub hub_id: Option<String>,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub door_redacted: bool,
+    #[serde(default)]
+    pub secure_source: Option<String>,
+    #[serde(default)]
+    pub token: Option<TokenProbe>,
     #[serde(default)]
     pub orgs: Option<u64>,
     #[serde(default)]
@@ -95,6 +120,8 @@ pub struct Capabilities {
     pub stream: bool,
     /// Reserved forward-compatibility flag for Mail hub 2.9.0+ reactions.
     pub reactions: bool,
+    /// Mail hub 2.10.0+ optional per-hub access tokens (`secure_hubs`).
+    pub secure_hubs: bool,
 }
 
 impl Capabilities {
@@ -144,6 +171,7 @@ impl Capabilities {
             thread_pictures: has("thread_pictures"),
             stream: has("stream"),
             reactions: has("reactions"),
+            secure_hubs: has("secure_hubs"),
             health,
             features,
             clock_offset_ms,
