@@ -71,6 +71,12 @@ pub struct Config {
     /// them, open and closed together (v2.7.0). 500 unless the operator
     /// raises it; never less.
     pub threads_per_pair: i64,
+    /// `HUB_SECURE`: require a hub access token on every non-health request
+    /// (v2.10.0, off by default). Runtime file `"secure"` overrides it.
+    pub secure: bool,
+    /// Reconciliation cadence in milliseconds for `tokens::watch_loop` (5000 ms
+    /// default; overridable in debug/test builds via `HUB_TOKEN_RECONCILE_MS`).
+    pub token_reconcile_ms: u64,
 }
 
 /// The WebSocket stream's timers (spec section 7.1).
@@ -121,6 +127,7 @@ impl std::fmt::Debug for Config {
             .field("translate_url", &self.translate_url)
             .field("stream_max", &self.stream_max)
             .field("threads_per_pair", &self.threads_per_pair)
+            .field("secure", &self.secure)
             .finish()
     }
 }
@@ -185,6 +192,13 @@ impl Config {
             Some(v) if v.is_empty() => default,
             Some(v) => !matches!(v.as_str(), "0" | "false" | "no" | "off"),
         };
+        let secure = match get("HUB_SECURE").map(|v| py_strip(v).to_ascii_lowercase()) {
+            None => false,
+            Some(v) if v.is_empty() || matches!(v.as_str(), "0" | "false") => false,
+            Some(v) if matches!(v.as_str(), "1" | "true") => true,
+            Some(v) => anyhow::bail!("HUB_SECURE must be 0, 1, false, or true, got {v:?}"),
+        };
+        let token_reconcile_ms = token_reconcile_ms(get("HUB_TOKEN_RECONCILE_MS"));
         Ok(Config {
             hub_name: {
                 let n = py_strip(get("HUB_NAME").unwrap_or("")).to_string();
@@ -233,6 +247,8 @@ impl Config {
             stream_max: usize::try_from(int("HUB_STREAM_MAX", 1000)?.clamp(0, 1_000_000)).unwrap_or(1000),
             stream_timers: stream_timers(get("HUB_STREAM_TIMERS_MS")),
             threads_per_pair,
+            secure,
+            token_reconcile_ms,
         })
     }
 
@@ -274,6 +290,17 @@ fn stream_timers(test_override: Option<&str>) -> StreamTimers {
     }
     let _ = test_override;
     StreamTimers::default()
+}
+
+fn token_reconcile_ms(test_override: Option<&str>) -> u64 {
+    #[cfg(any(debug_assertions, feature = "test-clock"))]
+    if let Some(v) = test_override {
+        if let Ok(ms) = v.trim().parse::<u64>() {
+            return ms.clamp(50, 60_000);
+        }
+    }
+    let _ = test_override;
+    5000
 }
 
 /// `socket.gethostname()`: the hub's name when `HUB_NAME` is unset.
@@ -328,6 +355,21 @@ mod tests {
         assert!(c.runtime_config_file.is_none());
         assert!(!c.hub_name.is_empty());
         assert_eq!(c.threads_per_pair, 500, "v2.7.0: threads kept per pair");
+        assert!(!c.secure, "v2.10.0: secure hubs are off by default");
+        assert_eq!(c.token_reconcile_ms, 5000);
+    }
+
+    #[test]
+    fn secure_flag_is_strict() {
+        for off in ["", " ", "0", "false", "FALSE"] {
+            assert!(!Config::from_vars(&vars(&[("HUB_SECURE", off)])).unwrap().secure, "{off:?}");
+        }
+        for on in ["1", "true", "TRUE", " 1 "] {
+            assert!(Config::from_vars(&vars(&[("HUB_SECURE", on)])).unwrap().secure, "{on:?}");
+        }
+        for bad in ["yes", "no", "on", "off", "2", "maybe"] {
+            assert!(Config::from_vars(&vars(&[("HUB_SECURE", bad)])).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

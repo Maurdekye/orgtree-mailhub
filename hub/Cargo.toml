@@ -39,6 +39,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
+getrandom = "0.2"
 sha2 = "0.10"
 hex = "0.4"
 papaya = "0.2"

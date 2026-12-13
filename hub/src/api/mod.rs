@@ -43,9 +43,21 @@ pub const INDEX_HTML: &str = include_str!("../../static/index.html");
 /// refused 413 rather than buffered).
 pub const MAX_JSON_BODY: usize = 32 * 1024 * 1024;
 
+/// Cancels its inner `CancellationToken` when dropped (stopping `tokens::watch_loop`
+/// as soon as `Hub` is dropped, without keeping `Arc<Hub>` alive).
+pub struct CancelOnDrop(pub CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub struct Hub {
     pub cfg: Config,
     pub db: Db,
+    /// Stable non-secret hub identity UUID persisted in `hub_meta` (`hub_id`, v2.10.0).
+    pub hub_id: String,
     pub presence: Presence,
     /// the typing heartbeats of the last seconds (feature `typing`; memory
     /// only)
@@ -74,6 +86,10 @@ pub struct Hub {
     pub streams: stream::Streams,
     /// per-address rolling reaction rate limit (v2.9.0; 60 writes / 60s)
     pub reactions_rate: crate::reactions::RateLimiter,
+    /// optional hub access tokens & invalid-credential rate limiter (v2.10.0)
+    pub tokens: crate::tokens::Tokens,
+    /// stops `tokens::watch_loop` when this `Hub` drops
+    pub(crate) _watch_stop: CancelOnDrop,
 }
 
 pub type Resp = Response<Body>;
@@ -182,6 +198,10 @@ pub struct Req {
     pub body: Body,
     /// it came through the relay-only door, not the main port
     pub on_door: bool,
+    /// peer IP from `ConnectInfo<SocketAddr>`, when served over TCP
+    pub peer_ip: Option<std::net::IpAddr>,
+    /// active hub access token verified for this request (v2.10.0)
+    pub hub_token: Option<crate::tokens::AdmittedToken>,
 }
 
 /// Marks a request the public listener let through (`dispatch_public`).
@@ -194,7 +214,22 @@ impl Req {
         let query = parts.uri.query().map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect()).unwrap_or_default();
         let raw_query = parts.uri.query().map(str::to_string);
         let on_door = parts.extensions.get::<ThroughDoor>().is_some();
-        Req { method: parts.method, path: wire::decoded_path(parts.uri.path()), refusal_to: None, headers: parts.headers, query, raw_query, body, on_door }
+        let peer_ip = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0.ip());
+        Req {
+            method: parts.method,
+            path: wire::decoded_path(parts.uri.path()),
+            refusal_to: None,
+            headers: parts.headers,
+            query,
+            raw_query,
+            body,
+            on_door,
+            peer_ip,
+            hub_token: None,
+        }
     }
 
     /// A query parameter; repeated names take the last value (Starlette).
@@ -315,6 +350,7 @@ enum Route {
     LinkPut,
     LinkTake,
     LinkCancel,
+    Redeem,
     Health,
     Index,
     UiData,
@@ -406,6 +442,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/link/put" => (LinkPut, Method::POST),
         "/api/link/take" => (LinkTake, Method::POST),
         "/api/link/cancel" => (LinkCancel, Method::POST),
+        "/api/tokens/redeem" => (Redeem, Method::POST),
         "/healthz" => (Health, Method::GET),
         "/" => (Index, Method::GET),
         "/ui/data" => (UiData, Method::GET),
@@ -474,20 +511,56 @@ pub async fn dispatch(hub: Arc<Hub>, req: Request<Body>) -> Resp {
         return crate::web::preflight(origin);
     }
     let mut refusal_detail: Option<String> = None;
-    let mut resp = match route(&req.method, &path) {
-        Some(Ok(r)) => match handle(&hub, r, &mut req).await {
-            Ok(resp) => resp,
-            Err(e) => {
-                refusal_detail = e.log_detail();
-                e.into_response()
+    // v2.10.0 (`secure_hubs`): gate `/api/*` (except `/api/tokens/redeem`) and
+    // `/ui/*` BEFORE route matching / 404 / slash-redirect so unknown paths and
+    // trailing-slash variants cannot be probed without a valid hub token, while
+    // still flowing through request logging and CORS `web.mark`.
+    let required_token = if path == "/api/tokens/redeem" || path == "/" || path == "/healthz" {
+        None
+    } else if path.starts_with("/api/") {
+        Some(crate::tokens::TokenKind::Member)
+    } else if path.starts_with("/ui/") {
+        Some(crate::tokens::TokenKind::Operator)
+    } else {
+        None
+    };
+    let gate_err = match required_token {
+        Some(kind) => match hub.tokens.authorize(
+            &hub.cfg,
+            &hub.db,
+            crate::tokens::header_token(&req.headers),
+            kind,
+            req.peer_ip,
+        )
+        .await
+        {
+            crate::tokens::TokenCheck::Allowed(tok) => {
+                req.hub_token = tok;
+                None
             }
+            crate::tokens::TokenCheck::Refused(r) => Some(r.into_api_error()),
         },
-        Some(Err(allow)) => {
-            let mut r = json(StatusCode::METHOD_NOT_ALLOWED, &serde_json::json!({ "detail": "Method Not Allowed" }));
-            r.headers_mut().insert(header::ALLOW, HeaderValue::from_static(allow));
-            r
+        None => None,
+    };
+    let mut resp = if let Some(err) = gate_err {
+        refusal_detail = err.log_detail();
+        err.into_response()
+    } else {
+        match route(&req.method, &path) {
+            Some(Ok(r)) => match handle(&hub, r, &mut req).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    refusal_detail = e.log_detail();
+                    e.into_response()
+                }
+            },
+            Some(Err(allow)) => {
+                let mut r = json(StatusCode::METHOD_NOT_ALLOWED, &serde_json::json!({ "detail": "Method Not Allowed" }));
+                r.headers_mut().insert(header::ALLOW, HeaderValue::from_static(allow));
+                r
+            }
+            None => slash_redirect(&req).unwrap_or_else(|| json(StatusCode::NOT_FOUND, &serde_json::json!({ "detail": "Not Found" }))),
         }
-        None => slash_redirect(&req).unwrap_or_else(|| json(StatusCode::NOT_FOUND, &serde_json::json!({ "detail": "Not Found" }))),
     };
     let status = resp.status();
     let refusal = status.is_client_error().then_some(crate::log::Refusal { to: req.refusal_to.as_deref(), detail: refusal_detail.as_deref() });
@@ -622,6 +695,7 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         Route::LinkPut => transfers::link_put(hub, req).await,
         Route::LinkTake => transfers::link_take(hub, req).await,
         Route::LinkCancel => transfers::link_cancel(hub, req).await,
+        Route::Redeem => crate::tokens::redeem_route(hub, req).await,
         Route::DeleteConversation => {
             let with = req.path.strip_prefix("/api/conversations/").unwrap_or_default().to_string();
             history::delete_conversation(hub, req, &with).await
@@ -629,7 +703,7 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         Route::Upload => files::upload(hub, req).await,
         Route::Download => files::download(hub, req).await,
         Route::AttachmentCopy => files::copy(hub, req).await,
-        Route::Health => ops::healthz(hub, req.on_door).await,
+        Route::Health => ops::healthz(hub, req).await,
         Route::Index => Ok(ops::index()),
         Route::UiData => ops::ui_data(hub).await,
         Route::UiMessages => ops::ui_messages(hub, req).await,

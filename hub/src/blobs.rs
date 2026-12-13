@@ -33,8 +33,12 @@ pub fn attachment_limit(cfg: &Config) -> Result<u64, InvalidLimit> {
         Err(_) => return Err(InvalidLimit),
     };
     let v: Value = serde_json::from_slice(&text).map_err(|_| InvalidLimit)?;
-    // `type(limit) is int and limit > 0`: a JSON integer, not 1e3, not true
-    match v.get("max_attachment_bytes") {
+    let Value::Object(obj) = &v else { return Err(InvalidLimit) };
+    // `type(limit) is int and limit > 0`: a JSON integer, not 1e3, not true;
+    // omitted key falls back to cfg.max_file_bytes so runtime files setting
+    // only `secure` or `web_origins` stay valid.
+    match obj.get("max_attachment_bytes") {
+        None => Ok(cfg.max_file_bytes),
         Some(Value::Number(n)) if !n.is_f64() => match n.as_u64() {
             Some(l) if l > 0 => Ok(l),
             _ => Err(InvalidLimit),

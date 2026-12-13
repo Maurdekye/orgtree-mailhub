@@ -5,6 +5,10 @@
 //!     orgtree-mailhub import-sqlite [PATH] [--merge]
 //!                                             import a v1 store (default: $HUB_DATA/hub.sqlite3)
 //!     orgtree-mailhub remove-address SLUG...   take addresses off the roster (as their own unregister)
+//!     orgtree-mailhub token <create|list|revoke> ...
+//!                                             manage hub access tokens (v2.10.0)
+//!     orgtree-mailhub invite <create|list|revoke> ...
+//!                                             manage hub access invites (v2.10.0)
 //!     orgtree-mailhub healthcheck             exit 0 when the local hub answers /healthz
 //!     orgtree-mailhub version
 
@@ -14,7 +18,7 @@ use std::process::ExitCode;
 use mailhub::{import, server, Config, VERSION};
 
 const USAGE: &str =
-    "usage: orgtree-mailhub [serve | migrate | import-sqlite [PATH] [--merge] | remove-address SLUG... | healthcheck | version]";
+    "usage: orgtree-mailhub [serve | migrate | import-sqlite [PATH] [--merge] | remove-address SLUG... | token <create|list|revoke> | invite <create|list|revoke> | healthcheck | version]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -87,6 +91,18 @@ fn main() -> ExitCode {
                     println!("{s}: {}", if gone.contains(s) { "removed" } else { "not registered" });
                 }
                 Ok(())
+            }
+            "token" => {
+                mailhub::log::init_tracing(cfg.verbose);
+                let db = mailhub::db::Db::new(&cfg)?;
+                db.migrate().await?;
+                mailhub::tokens::cli_token(&db, &args[1..]).await
+            }
+            "invite" => {
+                mailhub::log::init_tracing(cfg.verbose);
+                let db = mailhub::db::Db::new(&cfg)?;
+                db.migrate().await?;
+                mailhub::tokens::cli_invite(&db, &args[1..]).await
             }
             other => Err(anyhow::anyhow!("unknown command {other:?}\n{USAGE}")),
         }

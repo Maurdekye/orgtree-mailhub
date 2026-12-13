@@ -20,7 +20,7 @@ const OTHER: &str = "https://other.example:8443";
 const EVIL: &str = "https://evil.example";
 
 const ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE";
-const ALLOW_HEADERS: &str = "X-Org-Auth, Content-Type, Range, If-Range";
+const ALLOW_HEADERS: &str = "X-Org-Auth, X-Hub-Token, Content-Type, Range, If-Range";
 const EXPOSE: &str = "Content-Range, Content-Length, Content-Disposition, Accept-Ranges, ETag, Last-Modified, Date, Retry-After";
 
 fn h<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -287,9 +287,13 @@ async fn the_runtime_file_wins_and_changes_without_a_restart() {
         let r = preflight("/api/sync", CHAT, "POST").send(&hub).await;
         assert_eq!(r.code(), 405, "{bad}");
     }
-    // a file that is not JSON: nobody (never wider than asked)
+    // a file that is not JSON: nobody (never wider than asked), and v2.10.0 fails
+    // closed with 503 hub_config_invalid because `secure` cannot be read safely
     std::fs::write(&file, b"{ not json").unwrap();
-    assert!(!allowed(CHAT).await);
+    let r = Call::new("GET", "/api/roster").header("origin", CHAT).send(&hub).await;
+    assert_eq!(r.code(), 503, "{}", r.text());
+    assert_eq!(r.json()["code"], json!("hub_config_invalid"));
+    untouched("corrupt runtime file", &r.headers);
     // back to a good file
     write(json!({ "max_attachment_bytes": 1048576, "web_origins": [CHAT] }));
     assert!(allowed(CHAT).await);

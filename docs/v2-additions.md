@@ -2080,3 +2080,59 @@ wakes and notification policy locally.
   prior `reaction_log` rows; copy deletion removes the viewer's `reaction_log`
   entry; message deletion/retention sweep cascades `message_reactions` and
   cleans `reaction_log`.
+
+## Secure hubs (feature `secure_hubs`, v2.10.0, schema 26)
+
+Optional per-hub admission control via opaque bearer tokens (`mht1_...`), **off
+by default** (`HUB_SECURE=0` and absent/false `"secure"` in
+`HUB_RUNTIME_CONFIG_FILE`). Orthogonal to per-identity `X-Org-Auth` (`401`):
+hub admission refusals return `403` with a structured JSON `"code"` (or `429` +
+`Retry-After` on invalid-credential rate limit; `503 hub_config_invalid` if the
+runtime config file is malformed).
+
+- **Token kinds**:
+  - `member`: admitted to `/api/*` (except `/api/tokens/redeem`), `/api/stream`,
+    unredacted `/healthz` (without `translation`/`secure_source`), and outbound
+    push.
+  - `operator` (read-only): admitted to `/ui/data`, `/ui/messages`, and full
+    `/healthz` (including `translation` and `secure_source`). Refused on
+    `/api/*` with `403 hub_token_scope`.
+- **Carriers**:
+  - HTTP: `X-Hub-Token: mht1_...` header (exposed in CORS
+    `Access-Control-Allow-Headers`).
+  - WebSocket `/api/stream`: native clients send `X-Hub-Token`; browsers send
+    `Sec-WebSocket-Protocol: orgtree-hub-stream.1, orgtree-hub-token.<tok>`.
+    The `101` response echoes ONLY `orgtree-hub-stream.1`. Sending both carriers
+    returns `400`. Validation runs before stream slot reservation.
+- **Health redaction & hub identity**:
+  - `/healthz` always includes `hub_id` (stable non-secret UUID in `hub_meta`),
+    `secure` (boolean), and `"secure_hubs"` in `features`.
+  - When `secure` is on and no valid `X-Hub-Token` is sent, `/healthz` stays
+    `200` for healthchecks/discovery but omits `orgs`, `queued`, `door`, and
+    `translation` (skipping DB count queries) and adds `"door_redacted": true`
+    on the main port when a door is configured.
+  - When `X-Hub-Token` is sent on `/healthz` (even while `secure` is off, for
+    staging), `/healthz` includes `"token": {"valid": true, "kind", "id",
+    "label"}` or `{"valid": false, "code"}`.
+- **Invite redemption**: `POST /api/tokens/redeem {"invite": "mhi1_...",
+  "label"?: "..."}` exchanges an active CLI-minted invite for a fresh `member`
+  token (`201 Created`, `Cache-Control: no-store`). Works while `secure` is off
+  or on; atomic indexed lookup runs before peer-IP block checks so valid
+  invites bypass shared-IP `429` blocks.
+- **Enforcement & revocation**:
+  - No loopback exemption. Unknown `/api/*` and `/ui/*` paths fail closed with
+    `403` before route matching or slash redirects, preserving CORS headers.
+  - Invalid-only peer-IP rate limiter (`10` invalid presented tokens/invites per
+    `60s` -> `60s` block -> `429 hub_token_rate_limited`); missing tokens never
+    trip it, and valid tokens/invites bypass it.
+  - CLI `orgtree-mailhub token revoke` updates `revoked_at`, deletes push
+    subscriptions admitted under that token (`device_push.admitted_by_token_id`),
+    reports `identities.created_by_token_id`, and emits `NOTIFY mailhub_tokens`.
+    Open streams close `4403` (`hub_token_revoked` / `hub_token_expired` /
+    `hub_token_required`) without delivering pending frames; parked `/api/poll`,
+    `/api/sync`, and `/api/link/take` wake immediately with `403`. Outbound push
+    worker suppresses delivery whenever `secure` is on and the subscription lacks
+    an active `member` token id.
+- **Schema 26** is additive (`access_tokens`, `access_invites`, nullable
+  `device_push.admitted_by_token_id`, nullable `identities.created_by_token_id`).
+

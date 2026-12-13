@@ -816,13 +816,20 @@ fn parse_start(v: Option<&Value>, cur: Cursor) -> ApiResult<bool> {
 pub async fn sync(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let wait_query = req.query_float("wait", 25.0)?;
     let body = req.json_object_strict().await?;
-    sync_core(hub, crate::auth::pairs(req.auth_header()), wait_query, body).await
+    let guard = Some(hub.tokens.guard(req.hub_token.as_ref()));
+    sync_core(hub, crate::auth::pairs(req.auth_header()), wait_query, body, guard).await
 }
 
 /// `POST /api/sync` without its HTTP shell: the credentials, the `wait`
 /// the query gave (the default for a body without one) and the body, answered
 /// as the route answers (the stream calls this too, v2.5.0).
-pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wait_query: f64, body: serde_json::Map<String, Value>) -> ApiResult {
+pub(crate) async fn sync_core(
+    hub: &Arc<Hub>,
+    pairs: Vec<crate::auth::Pair>,
+    wait_query: f64,
+    body: serde_json::Map<String, Value>,
+    guard: Option<crate::tokens::TokenGuard>,
+) -> ApiResult {
     let callers = super::mail::authed_callers_of(hub, pairs).await?;
     if callers.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
@@ -891,6 +898,9 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
     let answer = async {
         let mut stop = false;
         loop {
+            if let Some(g) = &guard {
+                g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
+            }
             // Re-verify owner before taking a presence slot so an unregistered
             // or turned-over sync exits with 401 and never recreates a slot.
             {
@@ -935,14 +945,31 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
             // 2026-10-13): a fresh one it was not told yet
             let typing_news = || in_use && typing.is_some_and(|seen| hub.typing.news(&slug, seen, Instant::now()));
             if batch.news() || start_now || stop || online_news() || Instant::now() >= deadline {
+                if let Some(g) = &guard {
+                    g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
+                }
                 return sync_answer(hub, &slug, &viewer_fp, &device, cur, batch, start_now, typing).await;
             }
             // nothing but a heartbeat: answered from memory unless the slot retired
             if let (false, true, Some(seen)) = (slot.is_retired(), typing_news(), typing) {
+                if let Some(g) = &guard {
+                    g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
+                }
                 return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after, reactions_after);
             }
             loop {
                 let woke = tokio::select! {
+                    (code, detail) = async {
+                        match &guard {
+                            Some(g) => g.terminated(hub).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        return Err(super::ApiError::Body(
+                            StatusCode::FORBIDDEN,
+                            json!({ "detail": detail, "code": code }),
+                        ));
+                    }
                     w = listener.wait() => w,
                     _ = tokio::time::sleep_until(deadline.into()) => Woke::Changed,
                     _ = hub.shutdown.cancelled() => {
@@ -957,6 +984,9 @@ pub(crate) async fn sync_core(hub: &Arc<Hub>, pairs: Vec<crate::auth::Pair>, wai
                     break;
                 }
                 if let (true, Some(seen)) = (typing_news(), typing) {
+                    if let Some(g) = &guard {
+                        g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
+                    }
                     return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after, reactions_after);
                 }
             }

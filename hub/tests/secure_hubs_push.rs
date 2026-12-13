@@ -86,12 +86,20 @@ async fn register_user(h: &Arc<Hub>, name: &str, token: Option<&str>) -> (String
 }
 
 async fn dispatch_all(h: &Arc<Hub>, sql: &tokio_postgres::Client) -> usize {
-    sql.batch_execute(
-        "UPDATE device_push SET next_attempt = now() - interval '1 second' WHERE next_attempt IS NOT NULL",
-    )
-    .await
-    .unwrap();
-    mailhub::push::dispatch_due(h).await.unwrap()
+    let mut total = 0;
+    for _ in 0..20 {
+        sql.batch_execute(
+            "UPDATE device_push SET next_attempt = now() - interval '1 second' WHERE next_attempt IS NOT NULL",
+        )
+        .await
+        .unwrap();
+        let n = mailhub::push::dispatch_due(h).await.unwrap();
+        total += n;
+        if n == 0 {
+            break;
+        }
+    }
+    total
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

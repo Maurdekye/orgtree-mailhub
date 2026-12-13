@@ -464,7 +464,9 @@ pub async fn link_take(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     };
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
+    let guard = hub.tokens.guard(req.hub_token.as_ref());
     loop {
+        guard.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
         let waiter = hub.presence.link_waiter();
         let c = hub.db.get().await?;
         let row = db::query_opt(
@@ -481,6 +483,12 @@ pub async fn link_take(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             return refuse(StatusCode::NOT_FOUND, "nothing waits under that code");
         }
         tokio::select! {
+            (code, detail) = guard.terminated(hub) => {
+                return Err(ApiError::Body(
+                    StatusCode::FORBIDDEN,
+                    json!({ "detail": detail, "code": code }),
+                ));
+            }
             _ = waiter => {}
             _ = tokio::time::sleep_until(deadline.into()) => {}
             _ = hub.shutdown.cancelled() => return refuse(StatusCode::NOT_FOUND, "nothing waits under that code"),

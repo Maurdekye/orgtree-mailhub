@@ -406,11 +406,12 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             let ms = now.timestamp_millis();
             let (n_at, a_at, k_at) = (name_at.map(|t| t.min(ms)), about_at.map(|t| t.min(ms)), kind_at.map(|t| t.min(ms)));
             let initial_kind = asked_kind.as_deref().unwrap_or(crate::kinds::DEFAULT_KIND);
+            let created_by_token_id: Option<&str> = req.hub_token.as_ref().map(|t| t.id.as_str());
             let inserted = db::execute(
                 &tx,
-                "INSERT INTO identities (slug, fingerprint, org_name, username, blurb, registered_at, last_seen, kind, name_at, about_at, kind_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10) ON CONFLICT (slug) DO NOTHING",
-                &[&slug, &fp, &org_name, &username, &blurb, &now, &initial_kind, &n_at, &a_at, &k_at],
+                "INSERT INTO identities (slug, fingerprint, org_name, username, blurb, registered_at, last_seen, kind, name_at, about_at, kind_at, created_by_token_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10, $11) ON CONFLICT (slug) DO NOTHING",
+                &[&slug, &fp, &org_name, &username, &blurb, &now, &initial_kind, &n_at, &a_at, &k_at, &created_by_token_id],
             )
             .await?;
             let mut reg_lock_wake: Vec<String> = Vec::new();
@@ -599,7 +600,8 @@ pub async fn poll(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             Err(_) => (None, None, None, false),
         }
     };
-    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, cancels, query_ck || body_ck).await
+    let guard = Some(hub.tokens.guard(req.hub_token.as_ref()));
+    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, cancels, query_ck || body_ck, guard).await
 }
 
 /// The largest body a poll reads (its thread cursors; anything larger is
@@ -771,6 +773,7 @@ pub(crate) async fn poll_core(
     reactions: Option<Value>,
     cancels: Option<Value>,
     client_kinds: bool,
+    guard: Option<crate::tokens::TokenGuard>,
 ) -> ApiResult {
     let callers = authed_callers_of(hub, pairs).await?;
     if callers.is_empty() {
@@ -791,6 +794,9 @@ pub(crate) async fn poll_core(
     // dropped before it answers, the client hung up (v2.0.2: gone soon)
     let answer = async {
         loop {
+            if let Some(g) = &guard {
+                g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
+            }
             // Re-verify every authenticated owner before touching presence
             // slots or reading data: if an address unregistered or changed
             // owner while parked, drop it (or 401 if none remain) so a
@@ -824,11 +830,30 @@ pub(crate) async fn poll_core(
             let reaction_news = rx_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
             let cancel_news = c_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
             if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || cancel_news || Instant::now() >= deadline {
+                if let Some(g) = &guard {
+                    g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
+                }
                 return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, rx_news, c_news, client_kinds).await;
             }
             tokio::select! {
+                (code, detail) = async {
+                    match &guard {
+                        Some(g) => g.terminated(hub).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    return Err(ApiError::Body(
+                        StatusCode::FORBIDDEN,
+                        json!({ "detail": detail, "code": code }),
+                    ));
+                }
                 _ = listener.wait() => {}
-                _ = tokio::time::sleep_until(deadline.into()) => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, client_kinds).await,
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    if let Some(g) = &guard {
+                        g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
+                    }
+                    return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, client_kinds).await;
+                }
                 _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, client_kinds).await,
             }
         }

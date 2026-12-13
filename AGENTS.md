@@ -1,5 +1,47 @@
 # Mail hub development invariants
 
+- 2026-12-13: Secure hubs (feature `secure_hubs`, 2.10.0, schema 26;
+  docs/v2-additions.md "Secure hubs"). Optional per-hub access tokens (`mht1_...`,
+  kinds `member` and read-only `operator`), OFF by default (`HUB_SECURE=0`;
+  overridable live via `HUB_RUNTIME_CONFIG_FILE` `"secure"` boolean; malformed
+  runtime file fails closed with `503 hub_config_invalid`). Orthogonal to
+  `X-Org-Auth` (`401`): admission failures return `403` + structured `"code"`
+  (`hub_token_*` / `invite_*`), never `401`, with zero loopback exemption and
+  CORS headers preserved on pre-route `403`/`429` refusals.
+  - `hub/src/tokens.rs` stores only SHA-256 hashes in `access_tokens` /
+    `access_invites`, maintains an in-memory map synced via PostgreSQL
+    `LISTEN mailhub_tokens` (strictly `LISTEN` before snapshot) + 5s periodic
+    reconciliation (`watch_loop` holds `Weak<Hub>` + `CancelOnDrop` stop token),
+    debounces `last_used_at` (60s), and enforces an invalid-only peer-IP rate
+    limiter (10 bad / 60s -> 429; missing tokens never trip it; valid tokens and
+    valid unspent invites bypass it).
+  - `/api/stream` validates `X-Hub-Token` (native) or un-echoed
+    `Sec-WebSocket-Protocol: orgtree-hub-token.<tok>` (browser; dual carrier
+    returns `400`) BEFORE `Reservation::take()`, and closes `4403` immediately
+    on revoke, natural expiry, or runtime `secure: false -> true` flip without
+    delivering pending frames. Parked `/api/poll`, `/api/sync`, and
+    `/api/link/take` check `TokenGuard` and wake immediately with `403`.
+  - Outbound push (`hub/src/push.rs`) stamps `device_push.admitted_by_token_id`
+    on `POST /api/push` (including staged tokens while `secure=false`, preserving
+    existing values via `COALESCE`), drops rows on `token revoke`, and suppresses
+    delivery whenever `secure` is on without an active `member` token id.
+  - CLI-only administration (`orgtree-mailhub token|invite <create|list|revoke>`);
+    no network HTTP admin API. `hubtool.py` refuses 3xx redirects without
+    forwarding headers and stores per-profile hub tokens in `clients.sqlite3`
+    (`hub_tokens`) via `set-token` / `addhub --token-stdin|--invite-stdin`.
+  - Schema 26 is additive (`IF NOT EXISTS`); tests faking schema < 26 may drop
+    `access_tokens`, `access_invites`, `device_push.admitted_by_token_id`, and
+    `identities.created_by_token_id`.
+  [decided: user 2026-12-13 m786a7c2d0418, ma8ba90da66ff, m05012268b5dd via
+  Orgtree docket mail-hub-secure-hubs-optional-access-tokens-requ; verified:
+  hub/migrations/0026_secure_hubs.sql, hub/src/tokens.rs, hub/src/config.rs,
+  hub/src/server.rs, hub/src/api/{mod,ops,stream,mail,sync,transfers}.rs,
+  hub/src/{push,blobs,web,sweep,main,db}.rs, hub/static/index.html,
+  client/src/{error,capabilities,transport,client,stream,stream_native,stream_web,lib}.rs,
+  client/src/types/tokens.rs, hubtool.py; hub/tests/secure_hubs.rs,
+  hub/tests/secure_hubs_push.rs, client/tests/secure_hubs.rs,
+  tests/test_hubtool_secure.py]
+
 - 2026-12-06: System client kind (feature `client_kind_system`, 2.9.0, no
   schema change; docs/v2-additions.md "Symmetric client kinds"). Adds `system`
   and `system/<X>` as a fourth recognized base kind in `hub/src/kinds.rs`

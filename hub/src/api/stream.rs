@@ -48,6 +48,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 struct Counts {
     open: usize,
     welcomed: usize,
+    with_token: usize,
+    without_token: usize,
     by_slug: HashMap<String, usize>,
 }
 
@@ -58,29 +60,41 @@ pub struct Streams {
 }
 
 impl Streams {
-    /// (open, welcomed), for the operator view.
+    /// (open, welcomed), for callers that only need totals.
     pub fn counts(&self) -> (usize, usize) {
         let c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (c.open, c.welcomed)
+    }
+
+    /// (open, welcomed, with_token, without_token), for `/ui/data` rollout visibility.
+    pub fn counts_detailed(&self) -> (usize, usize, usize, usize) {
+        let c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (c.open, c.welcomed, c.with_token, c.without_token)
     }
 }
 
 /// One open stream's place in the counts; leaving drops it.
 struct Reservation {
     hub: Arc<Hub>,
+    has_token: bool,
     slugs: Option<Vec<String>>,
 }
 
 impl Reservation {
     /// Take a place, or refuse: `max` streams open, or 128 not yet welcomed.
-    fn take(hub: &Arc<Hub>) -> Option<Reservation> {
+    fn take(hub: &Arc<Hub>, has_token: bool) -> Option<Reservation> {
         let mut c = hub.streams.inner.lock().unwrap_or_else(|e| e.into_inner());
         if c.open >= hub.cfg.stream_max || c.open - c.welcomed >= PRE_WELCOME {
             return None;
         }
         c.open += 1;
+        if has_token {
+            c.with_token += 1;
+        } else {
+            c.without_token += 1;
+        }
         drop(c);
-        Some(Reservation { hub: hub.clone(), slugs: None })
+        Some(Reservation { hub: hub.clone(), has_token, slugs: None })
     }
 
     /// Welcomed: count it against each address, unless one has 16 already.
@@ -102,6 +116,11 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         let mut c = self.hub.streams.inner.lock().unwrap_or_else(|e| e.into_inner());
         c.open = c.open.saturating_sub(1);
+        if self.has_token {
+            c.with_token = c.with_token.saturating_sub(1);
+        } else {
+            c.without_token = c.without_token.saturating_sub(1);
+        }
         if let Some(slugs) = self.slugs.take() {
             c.welcomed = c.welcomed.saturating_sub(1);
             for s in slugs {
@@ -116,18 +135,32 @@ impl Drop for Reservation {
     }
 }
 
-/// A refusal before the upgrade: status, `{"detail"}`, maybe one header.
-struct Refused(StatusCode, String, Option<(HeaderName, &'static str)>);
+/// A refusal before the upgrade: status, `{"detail", "code"?}`, maybe one header.
+struct Refused {
+    status: StatusCode,
+    detail: String,
+    code: Option<&'static str>,
+    header: Option<(HeaderName, HeaderValue)>,
+}
 
 impl Refused {
     fn new(status: StatusCode, detail: &str, header: Option<(HeaderName, &'static str)>) -> Refused {
-        Refused(status, detail.to_string(), header)
+        Refused {
+            status,
+            detail: detail.to_string(),
+            code: None,
+            header: header.map(|(k, v)| (k, HeaderValue::from_static(v))),
+        }
     }
 
     fn response(&self) -> Resp {
-        let mut r = json_resp(self.0, &json!({ "detail": self.1 }));
-        if let Some((k, v)) = &self.2 {
-            r.headers_mut().insert(k.clone(), HeaderValue::from_static(v));
+        let body = match self.code {
+            Some(code) => json!({ "detail": self.detail, "code": code }),
+            None => json!({ "detail": self.detail }),
+        };
+        let mut r = json_resp(self.status, &body);
+        if let Some((k, v)) = &self.header {
+            r.headers_mut().insert(k.clone(), v.clone());
         }
         r
     }
@@ -145,7 +178,7 @@ pub async fn handshake(hub: Arc<Hub>, req: Request<Body>) -> Resp {
     let door = req.extensions().get::<super::ThroughDoor>().is_some();
     let (resp, detail) = match admit(&hub, req, door).await {
         Ok(r) => (r, None),
-        Err(refused) => (refused.response(), Some(refused.1)),
+        Err(refused) => (refused.response(), Some(refused.detail)),
     };
     let status = resp.status();
     let refusal = detail.as_deref().map(|d| log::Refusal { to: None, detail: Some(d) });
@@ -180,7 +213,46 @@ async fn admit(hub: &Arc<Hub>, req: Request<Body>, door: bool) -> Result<Resp, R
     if !crate::web::asker(&hub.cfg, &parts.headers).may_upgrade() {
         return Err(Refused::new(StatusCode::FORBIDDEN, "this web app's address is not allowed by this hub", None));
     }
-    let Some(reservation) = Reservation::take(hub) else {
+    // v2.10.0 (`secure_hubs`): validate hub access token BEFORE Reservation::take()
+    // so unauthenticated upgrades cannot exhaust stream slots.
+    let peer_ip = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let header_tok = crate::tokens::header_token(&parts.headers).map(str::to_string);
+    let proto_tok = match crate::tokens::ws_protocol_token(&parts.headers) {
+        Ok(t) => t,
+        Err(why) => return Err(Refused::new(StatusCode::BAD_REQUEST, why, None)),
+    };
+    if header_tok.is_some() && proto_tok.is_some() {
+        return Err(Refused::new(StatusCode::BAD_REQUEST, "send credentials once", None));
+    }
+    let presented = header_tok.as_deref().or(proto_tok.as_deref());
+    let admitted = match hub.tokens.authorize(
+        &hub.cfg,
+        &hub.db,
+        presented,
+        crate::tokens::TokenKind::Member,
+        peer_ip,
+    )
+    .await
+    {
+        crate::tokens::TokenCheck::Allowed(tok) => tok,
+        crate::tokens::TokenCheck::Refused(r) => {
+            let hdr = r
+                .retry_after
+                .and_then(|s| HeaderValue::from_str(&s.to_string()).ok())
+                .map(|v| (header::RETRY_AFTER, v));
+            return Err(Refused {
+                status: r.status,
+                detail: r.detail.to_string(),
+                code: Some(r.code),
+                header: hdr,
+            });
+        }
+    };
+    let guard = hub.tokens.guard(admitted.as_ref());
+    let Some(reservation) = Reservation::take(hub, admitted.is_some()) else {
         return Err(Refused::new(StatusCode::SERVICE_UNAVAILABLE, "too many streams", Some((header::RETRY_AFTER, "30"))));
     };
     let mut creds = None;
@@ -204,7 +276,7 @@ async fn admit(hub: &Arc<Hub>, req: Request<Body>, door: bool) -> Result<Resp, R
         .protocols([PROTO])
         .max_message_size(MAX_MESSAGE * 16)
         .max_frame_size(MAX_MESSAGE * 16)
-        .on_upgrade(move |ws| run(hub2, ws, reservation, creds, door));
+        .on_upgrade(move |ws| run(hub2, ws, reservation, creds, door, guard));
     // the 101 echoes the one subprotocol (axum does when the client offered it)
     if resp.headers().get(header::SEC_WEBSOCKET_PROTOCOL).is_none() {
         resp.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(PROTO));
@@ -262,7 +334,7 @@ fn start(hub: &Arc<Hub>, creds: &HeaderValue, f: RequestFrame) -> Pending {
     let pairs = auth::pairs(Some(creds));
     let hub = hub.clone();
     let (route, fut): (&'static str, Fut) = if f.sync {
-        ("/api/sync", Box::pin(async move { super::sync::sync_core(&hub, pairs, 25.0, f.body).await }))
+        ("/api/sync", Box::pin(async move { super::sync::sync_core(&hub, pairs, 25.0, f.body, None).await }))
     } else {
         let wait = match f.body.get("wait") {
             None | Some(Value::Null) => Ok(25.0),
@@ -279,7 +351,7 @@ fn start(hub: &Arc<Hub>, creds: &HeaderValue, f: RequestFrame) -> Pending {
         let cancels = f.body.get("cancels").cloned();
         let client_kinds = super::mail::parse_client_kinds(f.body.get("client_kinds"));
         ("/api/poll", match (wait, client_kinds) {
-            (Ok(w), Ok(ck)) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w, threads, reactions, cancels, ck).await }),
+            (Ok(w), Ok(ck)) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w, threads, reactions, cancels, ck, None).await }),
             (Err(input), _) => Box::pin(async move { Err(ApiError::Body(StatusCode::UNPROCESSABLE_ENTITY, wire::query_error("wait", true, &input))) }),
             (_, Err(e)) => Box::pin(async move { Err(e) }),
         })
@@ -311,11 +383,11 @@ async fn close(ws: &mut WebSocket, code: u16, reason: &'static str) {
     }
 }
 
-async fn run(hub: Arc<Hub>, mut ws: WebSocket, mut place: Reservation, creds: Option<(HeaderValue, Vec<String>)>, door: bool) {
+async fn run(hub: Arc<Hub>, mut ws: WebSocket, mut place: Reservation, creds: Option<(HeaderValue, Vec<String>)>, door: bool, guard: crate::tokens::TokenGuard) {
     let started = std::time::Instant::now();
     let mut answers = 0u64;
     let mut slugs: Vec<String> = Vec::new();
-    let end = session(&hub, &mut ws, &mut place, creds, door, &mut slugs, &mut answers).await;
+    let end = session(&hub, &mut ws, &mut place, creds, door, guard, &mut slugs, &mut answers).await;
     if place.slugs.is_some() || !slugs.is_empty() || end.code != 0 {
         log::line(&json!({
             "ts": clock::now_iso(), "stream": "close", "slugs": if place.slugs.is_some() { json!(slugs) } else { json!([]) },
@@ -324,36 +396,42 @@ async fn run(hub: Arc<Hub>, mut ws: WebSocket, mut place: Reservation, creds: Op
     }
 }
 
-async fn session(hub: &Arc<Hub>, ws: &mut WebSocket, place: &mut Reservation, header_creds: Option<(HeaderValue, Vec<String>)>, door: bool, slugs_out: &mut Vec<String>, answers: &mut u64) -> End {
+async fn session(hub: &Arc<Hub>, ws: &mut WebSocket, place: &mut Reservation, header_creds: Option<(HeaderValue, Vec<String>)>, door: bool, guard: crate::tokens::TokenGuard, slugs_out: &mut Vec<String>, answers: &mut u64) -> End {
     let timers = hub.cfg.stream_timers;
     // ------------------------------------------------------------ hello
     let hello_by = Instant::now() + timers.hello;
     let hello: Map<String, Value> = loop {
-        match tokio::time::timeout_at(hello_by, ws.recv()).await {
-            Err(_) => {
-                close(ws, 4408, "no hello").await;
-                return End { code: 4408, by: "hub" };
+        tokio::select! {
+            (code, _) = guard.terminated(hub) => {
+                close(ws, 4403, code).await;
+                return End { code: 4403, by: "hub" };
             }
-            Ok(None) | Ok(Some(Err(_))) => return End { code: 1006, by: "network" },
-            Ok(Some(Ok(Message::Text(t)))) => {
-                if t.len() > MAX_MESSAGE {
-                    close(ws, 1009, "message too big").await;
-                    return End { code: 1009, by: "hub" };
+            res = tokio::time::timeout_at(hello_by, ws.recv()) => match res {
+                Err(_) => {
+                    close(ws, 4408, "no hello").await;
+                    return End { code: 4408, by: "hub" };
                 }
-                match serde_json::from_str::<Value>(t.as_str()) {
-                    Ok(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("hello") => break o,
-                    _ => {
-                        close(ws, 4400, "expected hello").await;
-                        return End { code: 4400, by: "hub" };
+                Ok(None) | Ok(Some(Err(_))) => return End { code: 1006, by: "network" },
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    if t.len() > MAX_MESSAGE {
+                        close(ws, 1009, "message too big").await;
+                        return End { code: 1009, by: "hub" };
+                    }
+                    match serde_json::from_str::<Value>(t.as_str()) {
+                        Ok(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("hello") => break o,
+                        _ => {
+                            close(ws, 4400, "expected hello").await;
+                            return End { code: 4400, by: "hub" };
+                        }
                     }
                 }
+                Ok(Some(Ok(Message::Close(f)))) => return End { code: f.map(|f| f.code).unwrap_or(1005), by: "client" },
+                Ok(Some(Ok(Message::Binary(_)))) => {
+                    close(ws, 4400, "text frames only").await;
+                    return End { code: 4400, by: "hub" };
+                }
+                Ok(Some(Ok(_))) => continue,
             }
-            Ok(Some(Ok(Message::Close(f)))) => return End { code: f.map(|f| f.code).unwrap_or(1005), by: "client" },
-            Ok(Some(Ok(Message::Binary(_)))) => {
-                close(ws, 4400, "text frames only").await;
-                return End { code: 4400, by: "hub" };
-            }
-            Ok(Some(Ok(_))) => continue,
         }
     };
     if !hello.get("v").and_then(Value::as_u64).is_some_and(|v| v >= 1) {
@@ -397,6 +475,10 @@ async fn session(hub: &Arc<Hub>, ws: &mut WebSocket, place: &mut Reservation, he
             return End { code: 4400, by: "hub" };
         }
     };
+    if let Err(refusal) = guard.check_now(hub) {
+        close(ws, 4403, refusal.code).await;
+        return End { code: 4403, by: "hub" };
+    }
     if !place.welcome(&slugs) {
         close(ws, 4429, "too many streams for this address").await;
         return End { code: 4429, by: "hub" };
@@ -423,6 +505,13 @@ async fn session(hub: &Arc<Hub>, ws: &mut WebSocket, place: &mut Reservation, he
         let idle_at = idle_from + timers.idle;
         let heard_by = last_rx + timers.pong;
         tokio::select! {
+            (code, _) = guard.terminated(hub) => {
+                // Token revoked, expired, or hub flipped secure=true without a token:
+                // drop any parked request immediately without delivering its answer.
+                drop(pending.take());
+                close(ws, 4403, code).await;
+                return End { code: 4403, by: "hub" };
+            }
             _ = hub.shutdown.cancelled() => {
                 // a parked request answers as HTTP answers on shutdown; then 1012
                 if let Some(mut p) = pending.take() {
@@ -486,6 +575,10 @@ async fn session(hub: &Arc<Hub>, ws: &mut WebSocket, place: &mut Reservation, he
             }
             r = async { match pending.as_mut() { Some(p) => p.fut.as_mut().await, None => std::future::pending().await } } => {
                 let Some(p) = pending.take() else { continue };
+                if let Err(refusal) = guard.check_now(hub) {
+                    close(ws, 4403, refusal.code).await;
+                    return End { code: 4403, by: "hub" };
+                }
                 match tokio::time::timeout(timers.write, deliver(&slugs, ws, p.id, p.route, p.started, answers, r)).await {
                     Ok(true) => idle_from = Instant::now(),
                     Ok(false) => return End { code: 1006, by: "network" },

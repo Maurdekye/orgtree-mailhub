@@ -60,6 +60,7 @@ All configuration is environment variables (compose reads `.env`; see
 | `HUB_PUBLIC_ADVERTISE` | unset | where clients reach the public listener from outside, when that is not where it listens: under compose this host's address and `HUB_PUBLIC_HOST_PORT` (e.g. `100.64.1.2:7378`), or a tunnel's URL. `/healthz` on the main port shows it as `door.advertise`, so Hubchat can put it in a phone's setup code (v2.0.2) |
 | `HUB_STREAM_MAX` | `1000` | WebSocket streams (`GET /api/stream`, v2.5.0) that may be open at once. `0` turns the stream off: `/healthz` stops listing `stream` and clients long-poll as before. Environment only: a change needs a restart. See [The WebSocket stream](#the-websocket-stream) |
 | `HUB_THREADS_PER_PAIR` | `500` | threads (v2.7.0) two addresses keep between them, open and closed together. A whole number from 500 up: the limit can be raised, never lowered. At the limit a new thread is refused; the threads that exist still take mail and reopen. `/healthz` says it as `max_threads_per_pair`. Environment only: a change needs a restart. See [Threads](#threads) |
+| `HUB_SECURE` | `0` (off) | secure hubs (v2.10.0, feature `secure_hubs`): `1`/`true` requires a hub access token on every `/api/*` route, `/api/stream`, outbound push, and `/ui/data` + `/ui/messages`. Off by default (`0`/`false`/empty). `HUB_RUNTIME_CONFIG_FILE`'s `"secure"` boolean overrides it live without restart (malformed runtime file fails closed with `503 hub_config_invalid`). See [Secure hubs](#secure-hubs) |
 | `HUB_WEB_ORIGINS` | unset | web apps allowed to reach the hub from a browser: comma-separated exact origins (`https://chat.example.com`), or `*`; the runtime file's `web_origins` list wins. A WebSocket handshake that carries an `Origin` header is allowed only for a listed origin (the literal `null` never); native clients send none |
 | `HUB_CONTAINER_NAME` | `orgtree-mailhub` | compose only: the container's name. Container names are host-global (volumes are compose-project-prefixed, names are not), so a second instance on one host must override it |
 
@@ -154,6 +155,48 @@ quick tunnel and refuses to tunnel the full port.
 TLS is not built in: on a closed network plain HTTP is the ruled default.
 If you want TLS, put a reverse proxy (e.g. Caddy) in front of the public
 listener, never of the full port — see README.
+
+## Secure hubs (optional access tokens, v2.10.0)
+
+By default (`HUB_SECURE=0`), the hub operates identically to earlier releases:
+open registration governed by network reachability.
+
+Setting `HUB_SECURE=1` (or `"secure": true` in `HUB_RUNTIME_CONFIG_FILE`) adds
+an optional **hub-level admission layer** orthogonal to per-identity
+`X-Org-Auth` ownership:
+
+- **Two token kinds:** `member` (all client `/api/*` routes, `/api/stream`, and
+  outbound push) and read-only `operator` (`/ui/data`, `/ui/messages`, and full
+  `/healthz` including translation status). There is no loopback exemption.
+- **CLI-only administration:** tokens and short-lived invite codes are managed
+  exclusively through `orgtree-mailhub` CLI (never over network HTTP):
+  ```bash
+  docker compose exec mailhub orgtree-mailhub token create --label "Desktop" --kind member --json
+  docker compose exec mailhub orgtree-mailhub token create --label "Ops View" --kind operator --json
+  docker compose exec mailhub orgtree-mailhub token list --json
+  docker compose exec mailhub orgtree-mailhub token revoke <tok_id> --json
+
+  docker compose exec mailhub orgtree-mailhub invite create --label "Phone" --uses 1 --expires 10m --json
+  docker compose exec mailhub orgtree-mailhub invite list --json
+  docker compose exec mailhub orgtree-mailhub invite revoke <inv_id> --json
+  ```
+- **Staged rollout:** mint tokens/invites and configure your clients *while
+  `HUB_SECURE=0`* (tokens are already validated by `GET /healthz` and recorded
+  on push subscriptions), then flip `"secure": true` in `runtime.json` or set
+  `HUB_SECURE=1`. Unauthenticated `/api/stream` sockets close `4403
+  hub_token_required` on the flip; staged clients with valid tokens stay online.
+- **Revocation is immediate:** `token revoke` sets `revoked_at`, deletes push
+  subscriptions admitted under that token, lists identities created under it
+  (identities stay unless removed with `remove-address`), and sends PostgreSQL
+  `NOTIFY mailhub_tokens` so open streams close `4403 hub_token_revoked` and
+  parked HTTP calls wake immediately with `403`.
+- **Transport boundary:** bearer tokens are accepted over plain HTTP for local
+  and private-LAN compatibility, so anyone who can sniff or intercept unencrypted
+  LAN/Wi-Fi traffic can steal an `X-Hub-Token`. Use Tailscale or an HTTPS
+  reverse proxy whenever traffic traverses an untrusted network.
+- **Operator UI:** `GET /` remains a static HTML shell; when `secure` is on, it
+  prompts for an `operator` token kept strictly in page memory (never saved to
+  `localStorage`, `sessionStorage`, or the URL).
 
 ## Backup and restore
 

@@ -28,8 +28,9 @@ use crate::config::Config;
 /// The methods a listed page may use: every method an `/api/*` route takes.
 pub const ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE";
 /// The request headers a listed page may send beyond the browser's own:
-/// the credentials, a JSON or file body's type, and a resumed download's.
-pub const ALLOW_HEADERS: &str = "X-Org-Auth, Content-Type, Range, If-Range";
+/// the credentials, optional hub access token, a JSON or file body's type,
+/// and a resumed download's.
+pub const ALLOW_HEADERS: &str = "X-Org-Auth, X-Hub-Token, Content-Type, Range, If-Range";
 /// The answer headers a listed page may read beyond the browser's defaults:
 /// what a download, a resumed download and a retry need.
 pub const EXPOSE_HEADERS: &str = "Content-Range, Content-Length, Content-Disposition, Accept-Ranges, ETag, Last-Modified, Date, Retry-After";

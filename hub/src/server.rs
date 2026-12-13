@@ -33,7 +33,32 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
     if removed > 0 {
         tracing::info!(removed, "removed partial uploads left by a previous run");
     }
-    let hub = Arc::new(Hub { cfg, db, presence: Presence::default(), typing: Default::default(), shutdown: CancellationToken::new(), writing: papaya::HashSet::new(), door: std::sync::OnceLock::new(), push_dns: Arc::new(tokio::sync::Semaphore::new(8)), push_delivery_dns: Arc::new(tokio::sync::Semaphore::new(4)), push_dns_addresses: Arc::new(papaya::HashSet::new()), translate: Default::default(), streams: Default::default(), blocks: Default::default(), lockdown: Default::default(), reactions_rate: Default::default() });
+    let hub_id = crate::tokens::ensure_hub_id(&db).await.context("could not initialize hub_id")?;
+    let watch_stop = CancellationToken::new();
+    let hub = Arc::new(Hub {
+        cfg,
+        db,
+        hub_id,
+        presence: Presence::default(),
+        typing: Default::default(),
+        shutdown: CancellationToken::new(),
+        writing: papaya::HashSet::new(),
+        door: std::sync::OnceLock::new(),
+        push_dns: Arc::new(tokio::sync::Semaphore::new(8)),
+        push_delivery_dns: Arc::new(tokio::sync::Semaphore::new(4)),
+        push_dns_addresses: Arc::new(papaya::HashSet::new()),
+        translate: Default::default(),
+        streams: Default::default(),
+        blocks: Default::default(),
+        lockdown: Default::default(),
+        reactions_rate: Default::default(),
+        tokens: Default::default(),
+        _watch_stop: api::CancelOnDrop(watch_stop.clone()),
+    });
+    // v2.10.0 (`secure_hubs`): load access tokens and start LISTEN before returning
+    hub.tokens.load_initial(&hub.cfg, &hub.db).await.context("could not load access tokens")?;
+    let watch_ready = crate::tokens::spawn_watch_loop(&hub, watch_stop);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), watch_ready).await;
     // v2.6.0: who blocks whom (the mirror for heartbeats and sync prints)
     {
         let c = hub.db.get().await.context("could not read the blocks")?;
@@ -109,10 +134,18 @@ pub async fn serve(cfg: Config) -> Result<()> {
         });
     }
     let stop = hub.shutdown.clone();
-    let full = axum::serve(full_listener, full_app(hub.clone())).with_graceful_shutdown(stop.clone().cancelled_owned());
+    let full = axum::serve(
+        full_listener,
+        full_app(hub.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(stop.clone().cancelled_owned());
     let result = match public_listener {
         Some(pl) => {
-            let public = axum::serve(pl, public_app(hub.clone())).with_graceful_shutdown(stop.cancelled_owned());
+            let public = axum::serve(
+                pl,
+                public_app(hub.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(stop.cancelled_owned());
             let (a, b) = tokio::join!(full.into_future(), public.into_future());
             a.and(b)
         }

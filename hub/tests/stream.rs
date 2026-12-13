@@ -851,7 +851,11 @@ async fn t15_a_parked_stream_request_is_presence() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(r.hub.presence.online(&ann.0), "online while a stream request is parked");
     let info = Call::new("GET", "/ui/data").send(&r.hub).await.json();
-    assert_eq!(info["streams"], json!({ "open": 1, "welcomed": 1 }), "the operator view counts streams: {info}");
+    assert_eq!(
+        info["streams"],
+        json!({ "open": 1, "welcomed": 1, "with_token": 0, "without_token": 1 }),
+        "the operator view counts streams: {info}"
+    );
     drop(ws);
     tokio::time::sleep(Duration::from_millis(500)).await;
     r.hub.presence.advance(Duration::from_secs(300));

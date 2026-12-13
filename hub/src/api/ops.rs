@@ -17,22 +17,31 @@ use crate::db;
 use crate::wire::{self, pg_text};
 
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
-pub async fn healthz(hub: &Arc<Hub>, on_door: bool) -> ApiResult {
-    let c = hub.db.get().await?;
-    let row = db::query_one(
-        &c,
-        "SELECT (SELECT count(*) FROM identities), (SELECT count(*) FROM messages WHERE state = 'queued')",
-        &[],
-    )
-    .await?;
+pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let sec = crate::tokens::effective_secure(&hub.cfg);
+    if matches!(sec, crate::tokens::SecureState::Invalid) {
+        return Err(ApiError::Body(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "detail": "hub security configuration is invalid", "code": "hub_config_invalid" }),
+        ));
+    }
     let Ok(limit) = blobs::attachment_limit(&hub.cfg) else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "attachment limit configuration is invalid");
     };
+    let (admitted, token_info) = match crate::tokens::header_token(&req.headers) {
+        Some(raw) => {
+            let (tok, info) = hub.tokens.probe_health_token(&hub.db, raw, req.peer_ip).await;
+            (tok, Some(info))
+        }
+        None => (None, None),
+    };
+    let secure = sec.is_enabled();
+    let redacted = secure && admitted.is_none();
     let mut health = json!({
         "ok": true,
         "name": hub.cfg.hub_name,
-        "orgs": row.get::<_, i64>(0),
-        "queued": row.get::<_, i64>(1),
+        "hub_id": hub.hub_id,
+        "secure": secure,
         "retention_days": hub.cfg.retention_days,
         "max_attachment_bytes": limit,
         // G8: the same limit, named for what it bounds now: one message,
@@ -46,22 +55,56 @@ pub async fn healthz(hub: &Arc<Hub>, on_door: bool) -> ApiResult {
         // can estimate each one's offset (lazy history orders by hub times)
         "now": clock::now().timestamp_millis(),
     });
+    let on_door = req.on_door;
+    if !redacted {
+        let c = hub.db.get().await?;
+        let row = db::query_one(
+            &c,
+            "SELECT (SELECT count(*) FROM identities), (SELECT count(*) FROM messages WHERE state = 'queued')",
+            &[],
+        )
+        .await?;
+        if let Value::Object(o) = &mut health {
+            o.insert("orgs".into(), json!(row.get::<_, i64>(0)));
+            o.insert("queued".into(), json!(row.get::<_, i64>(1)));
+        }
+        // v2.4.0: translation, for the hub's owner (Orgtree's Hosting tab): on
+        // or off, whether its key works, this month's spend. Never at the door.
+        // On a secure hub, operator token only.
+        let show_translation = !on_door
+            && (!secure
+                || admitted
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::tokens::TokenKind::Operator));
+        if show_translation {
+            if let Value::Object(o) = &mut health {
+                o.insert("translation".into(), crate::translate::health(hub, &c).await?);
+            }
+        }
+    }
     // where the relay-only door listens, so a client on this machine can
     // hand its address to a phone. The main port only: a client on the door
     // already has its address, and strangers there get no internal ones.
     if let (false, Some(door), Value::Object(o)) = (on_door, hub.door.get(), &mut health) {
-        let mut d = json!({ "port": door.port(), "bind": door.ip().to_string() });
-        // where clients reach it, when the operator says that differs
-        // (Docker's port mapping, a tunnel): HUB_PUBLIC_ADVERTISE, v2.0.2
-        if let Some(a) = &hub.cfg.public_advertise {
-            d["advertise"] = json!(a);
+        if redacted {
+            o.insert("door_redacted".into(), json!(true));
+        } else {
+            let mut d = json!({ "port": door.port(), "bind": door.ip().to_string() });
+            // where clients reach it, when the operator says that differs
+            // (Docker's port mapping, a tunnel): HUB_PUBLIC_ADVERTISE, v2.0.2
+            if let Some(a) = &hub.cfg.public_advertise {
+                d["advertise"] = json!(a);
+            }
+            o.insert("door".into(), d);
         }
-        o.insert("door".into(), d);
     }
-    // v2.4.0: translation, for the hub's owner (Orgtree's Hosting tab): on
-    // or off, whether its key works, this month's spend. Never at the door.
-    if let (false, Value::Object(o)) = (on_door, &mut health) {
-        o.insert("translation".into(), crate::translate::health(hub, &c).await?);
+    if !on_door && admitted.as_ref().is_some_and(|t| t.kind == crate::tokens::TokenKind::Operator) {
+        if let (Some(src), Value::Object(o)) = (sec.source(), &mut health) {
+            o.insert("secure_source".into(), json!(src));
+        }
+    }
+    if let (Some(info), Value::Object(o)) = (token_info, &mut health) {
+        o.insert("token".into(), info);
     }
     ok(health)
 }
@@ -79,7 +122,7 @@ fn features(hub: &Hub) -> Vec<&'static str> {
 /// The protocol additions this hub serves (docs/v2-additions.md), so a
 /// client can tell what a hub supports without probing routes.
 pub const FEATURES: &[&str] =
-    &["person", "profile", "profile_pictures", "reply_to", "sync", "devices", "history", "delete", "long_messages", "message_limit", "directory", "uploads", "link", "device_keys", "active", "lazy_history", "door", "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible", "translate", "webpush", "last_active", "blocking", "lockdown", "profile_at", "attachment-copy", "threads", "private_read", "client_kinds", "cancel_send", "thread_pictures", "reactions", "client_kind_system"];
+    &["person", "profile", "profile_pictures", "reply_to", "sync", "devices", "history", "delete", "long_messages", "message_limit", "directory", "uploads", "link", "device_keys", "active", "lazy_history", "door", "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible", "translate", "webpush", "last_active", "blocking", "lockdown", "profile_at", "attachment-copy", "threads", "private_read", "client_kinds", "cancel_send", "thread_pictures", "reactions", "client_kind_system", "secure_hubs"];
 
 /// v1 read the page in text mode, so line endings reached the browser as
 /// `\n` whatever the checkout's were; the embedded copy is served the same.
@@ -103,8 +146,8 @@ pub async fn ui_data(hub: &Arc<Hub>) -> ApiResult {
             o.insert("queued".into(), json!(counts.get(&slug).copied().unwrap_or(0)));
         }
     }
-    let (open, welcomed) = hub.streams.counts();
-    ok(json!({ "name": hub.cfg.hub_name, "version": crate::VERSION, "retention_days": hub.cfg.retention_days, "orgs": rows, "streams": { "open": open, "welcomed": welcomed } }))
+    let (open, welcomed, with_token, without_token) = hub.streams.counts_detailed();
+    ok(json!({ "name": hub.cfg.hub_name, "version": crate::VERSION, "retention_days": hub.cfg.retention_days, "orgs": rows, "streams": { "open": open, "welcomed": welcomed, "with_token": with_token, "without_token": without_token } }))
 }
 
 /// Newest first, `limit` clamped to 1..500, keyset-paged by

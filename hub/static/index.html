@@ -123,6 +123,25 @@
              margin-top: 8px; border-top: 1px solid var(--line-soft);
              cursor: pointer; user-select: none; }
   .offhead:hover { color: var(--ink); }
+  /* v2.10.0 (`secure_hubs`): in-memory-only operator token prompt */
+  .signout { margin-left: auto; background: none; color: var(--dim);
+             border: 1px solid var(--line); border-radius: 5px;
+             padding: 2px 8px; font: inherit; font-size: 11.5px; cursor: pointer; }
+  .signout:hover { color: var(--ink-strong); background: var(--panel-2); }
+  .hidden { display: none !important; }
+  #authbox { max-width: 440px; margin: 48px auto; padding: 18px 20px;
+             background: var(--panel); border: 1px solid var(--line);
+             border-radius: 8px; }
+  #authbox h2 { margin: 0 0 6px; font-size: 14px; color: var(--ink-strong); }
+  #authbox p { margin: 0 0 12px; font-size: 12px; color: var(--dim); }
+  #authbox .row { display: flex; gap: 8px; }
+  #authbox input { flex: 1; background: var(--side); color: var(--ink-strong);
+                   border: 1px solid var(--line); border-radius: 5px;
+                   padding: 6px 8px; font: 12.5px var(--mono); }
+  #authbox button { background: var(--accent); color: #111; border: none;
+                    border-radius: 5px; padding: 6px 12px; font: 600 12px inherit;
+                    cursor: pointer; }
+  #autherr { margin-top: 8px; font-size: 12px; color: var(--bad); min-height: 16px; }
 </style>
 </head>
 <body>
@@ -131,8 +150,20 @@
   <span class="chip" id="stats"></span>
   <span class="dim">read-only · everything here is visible to anyone who can
     reach this page — run the hub on a box you control</span>
+  <button class="signout hidden" id="signout" onclick="signOut()">Sign out</button>
 </header>
-<main>
+<div id="authbox" class="hidden">
+  <h2>Operator access token required</h2>
+  <p>This hub is secured. Enter an operator token (kept in page memory only —
+    cleared on reload or sign-out).</p>
+  <form class="row" onsubmit="signIn(event)">
+    <input type="password" id="tokinput" autocomplete="off" spellcheck="false"
+           placeholder="mht1_…">
+    <button type="submit">Sign in</button>
+  </form>
+  <div id="autherr"></div>
+</div>
+<main id="app">
   <aside id="orgs"></aside>
   <section>
     <div id="mlist"></div>
@@ -141,6 +172,7 @@
 </main>
 <script>
 'use strict'
+let opToken = ''      // in-memory only; never persisted to storage or URL
 let filter = ''       // '' = global · '<slug>' = one client row ·
                       // 'client:<username>' = a whole client group
 let sel = ''          // selected message id — '' = nothing (the default)
@@ -228,9 +260,61 @@ function threadChip (x) {
     : ''
 }
 
+function uiHeaders () {
+  return opToken ? { 'X-Hub-Token': opToken } : {}
+}
+
+function showAuthPrompt (msg) {
+  MSGS = []; sel = ''; vis = WINDOW; atEnd = false
+  el('orgs').innerHTML = ''
+  el('mlist').innerHTML = ''
+  el('mread').innerHTML = ''
+  el('app').classList.add('hidden')
+  el('authbox').classList.remove('hidden')
+  el('autherr').textContent = msg || ''
+  el('stats').textContent = 'operator sign-in required'
+  el('signout').classList.toggle('hidden', !opToken)
+}
+
+function hideAuthPrompt () {
+  el('authbox').classList.add('hidden')
+  el('app').classList.remove('hidden')
+  el('autherr').textContent = ''
+  el('signout').classList.toggle('hidden', !opToken)
+}
+
+async function fetchUiJson (url) {
+  const r = await fetch(url, { headers: uiHeaders() })
+  if (r.status === 403 || r.status === 429) {
+    let detail = 'Operator access token required.'
+    try { const j = await r.json(); if (j && j.detail) detail = j.detail } catch (e) {}
+    showAuthPrompt(detail)
+    return null
+  }
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+function signIn (ev) {
+  ev.preventDefault()
+  const v = (el('tokinput').value || '').trim()
+  if (!v) { el('autherr').textContent = 'Enter an operator token.'; return }
+  opToken = v
+  el('tokinput').value = ''
+  refresh()
+}
+
+function signOut () {
+  opToken = ''
+  el('tokinput').value = ''
+  refresh()
+}
+
 async function refresh () {
   try {
-    const d = await (await fetch('/ui/data')).json()
+    const d = await fetchUiJson('/ui/data')
+    if (!d) return
+    hideAuthPrompt()
     el('hubname').textContent = d.name + ' · mail hub' + (d.version ? ' ' + d.version : '')
     document.title = d.name + ' · orgtree mail hub'
     const total = d.orgs.reduce((a, o) => a + o.queued, 0)
@@ -314,8 +398,8 @@ async function refresh () {
       if (showOff) side.push(...section(off))
     }
     el('orgs').innerHTML = side.join('')
-    const m = await (await fetch('/ui/messages?limit=' + TOP
-      + filterArg())).json()
+    const m = await fetchUiJson('/ui/messages?limit=' + TOP + filterArg())
+    if (!m) return
     // merge: the fresh head (state changes live there) + the already
     // paged-in older tail. Anything the head re-covers takes the head's
     // copy; rows a deep scroll accumulated stay put.
@@ -344,9 +428,10 @@ async function more () {
   renderMail()
   try {
     const last = MSGS[MSGS.length - 1]
-    const m = await (await fetch('/ui/messages?limit=' + TOP + filterArg()
+    const m = await fetchUiJson('/ui/messages?limit=' + TOP + filterArg()
       + '&before_at=' + encodeURIComponent(last.received_at)
-      + '&before_n=' + (last.n ?? 0))).json()
+      + '&before_n=' + (last.n ?? 0))
+    if (!m) return
     const seen = new Set(MSGS.map((x) => x.id))
     const older = m.messages.filter((x) => !seen.has(x.id))
     if (!older.length) atEnd = true
@@ -387,6 +472,8 @@ window.copyId = copyId
 window.pick = pick
 window.selmsg = selmsg
 window.toggleOff = toggleOff
+window.signIn = signIn
+window.signOut = signOut
 el('mlist').addEventListener('scroll', () => {
   const l = el('mlist')
   if (l.scrollHeight - l.scrollTop - l.clientHeight < 240) more()

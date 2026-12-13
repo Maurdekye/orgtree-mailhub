@@ -461,17 +461,20 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                 "sync this device before registering push; signed-out devices cannot register",
             );
         }
+        let admitted_token_id: Option<&str> = req.hub_token.as_ref().map(|t| t.id.as_str());
         db::execute(
             &tx,
             // A browser's row starts at the newest message (and newest reaction
             // when `reactions: true`) there is: history from before enabling
             // push is never announced. The same subscription registered again
             // keeps what it has announced.
+            // v2.10.0 (`secure_hubs`): record admitting token id when presented
+            // (including while `secure=false` for pre-enablement staging, P1).
             "INSERT INTO device_push (slug, device_id, registration, endpoint, p256dh, auth, next_attempt, destination,
-                                      kind, vapid, navigate, preview, notified_until, threads, cancel_send, push_reactions, reaction_notified_until)
+                                      kind, vapid, navigate, preview, notified_until, threads, cancel_send, push_reactions, reaction_notified_until, admitted_by_token_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
                      CASE WHEN $9 = 'webpush' THEN (SELECT COALESCE(max(n), 0) FROM messages) END, $13, $14, $15,
-                     CASE WHEN $9 = 'webpush' AND $15 THEN (SELECT COALESCE(max(n), 0) FROM message_reactions) END)
+                     CASE WHEN $9 = 'webpush' AND $15 THEN (SELECT COALESCE(max(n), 0) FROM message_reactions) END, $16)
              ON CONFLICT (slug, device_id) DO UPDATE SET
                registration = CASE WHEN (device_push.endpoint, device_push.p256dh, device_push.auth, device_push.kind, device_push.vapid)
                  IS DISTINCT FROM (EXCLUDED.endpoint, EXCLUDED.p256dh, EXCLUDED.auth, EXCLUDED.kind, EXCLUDED.vapid)
@@ -487,6 +490,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                  THEN CASE WHEN device_push.kind = 'webpush' AND device_push.push_reactions
                    THEN device_push.reaction_notified_until ELSE EXCLUDED.reaction_notified_until END
                  ELSE NULL END,
+               admitted_by_token_id = COALESCE(EXCLUDED.admitted_by_token_id, device_push.admitted_by_token_id),
                endpoint = EXCLUDED.endpoint, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth,
                kind = EXCLUDED.kind, vapid = EXCLUDED.vapid, navigate = EXCLUDED.navigate, preview = EXCLUDED.preview,
                threads = EXCLUDED.threads, cancel_send = EXCLUDED.cancel_send,
@@ -507,6 +511,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                 &s.web.as_ref().is_some_and(|w| w.threads),
                 &s.web.as_ref().is_some_and(|w| w.cancel_send),
                 &s.reactions,
+                &admitted_token_id,
             ],
         )
         .await?;
@@ -628,6 +633,8 @@ struct Wake {
     retract_seq: i64,
     /// A browser's row with `push_reactions`: newest reaction announced (`message_reactions.n`).
     reaction_notified_until: Option<i64>,
+    /// v2.10.0 (`secure_hubs`): admitting `access_tokens.id`, if presented at `POST /api/push`.
+    admitted_by_token_id: Option<String>,
 }
 
 /// Lease a small batch, then release the DB connection before any HTTP.
@@ -651,7 +658,7 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
            FROM due WHERE p.slug = due.slug AND p.device_id = due.device_id
          RETURNING p.slug, p.device_id, p.registration, p.pending, p.attempts, p.endpoint, p.p256dh, p.auth, p.destination,
                    p.vapid, p.navigate, p.preview, p.notified_until, p.threads, p.cancel_send, p.retract_pending, p.retract_seq,
-                   p.push_reactions, p.reaction_notified_until",
+                   p.push_reactions, p.reaction_notified_until, p.admitted_by_token_id",
         &[&clock::now(), &(slots as i64), &busy],
     )
     .await?;
@@ -687,6 +694,7 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
                 retract_pending: r.get(15),
                 retract_seq: r.get(16),
                 reaction_notified_until: r.get(18),
+                admitted_by_token_id: r.get(19),
             }
         })
         .collect())
@@ -796,6 +804,9 @@ enum Delivery {
     Deferred,
     /// A browser's push with nothing to say: not sent, and the wake is done.
     Nothing,
+    /// Suppressed because `secure` is enabled and the subscription has no active
+    /// member access token: zero outbound HTTP, no 5s spin on retractions.
+    Suppressed,
 }
 
 /// `notification`: a browser's push, the payload it carries.
@@ -1004,6 +1015,21 @@ fn rows_to_notes(rows: &[tokio_postgres::Row], threads: bool) -> Vec<webpush::No
 
 /// One claimed wake, from what it says to its record.
 async fn handle(hub: &Hub, wake: &Wake) -> anyhow::Result<()> {
+    match crate::tokens::effective_secure(&hub.cfg) {
+        crate::tokens::SecureState::Invalid => {
+            return finish(hub, wake, Delivery::Deferred, Announced::default(), false).await;
+        }
+        crate::tokens::SecureState::Enabled { .. } => {
+            let admitted = wake
+                .admitted_by_token_id
+                .as_deref()
+                .is_some_and(|id| hub.tokens.is_active_member_id(id));
+            if !admitted {
+                return finish(hub, wake, Delivery::Suppressed, Announced::default(), false).await;
+            }
+        }
+        crate::tokens::SecureState::Disabled { .. } => {}
+    }
     let (result, announced, retracted) = match &wake.subscription.web {
         None => (deliver(&wake.subscription, hub, None).await, Announced::default(), false),
         Some(web) => {
@@ -1070,6 +1096,17 @@ async fn finish(hub: &Hub, wake: &Wake, result: Delivery, announced: Announced, 
                    next_attempt = CASE WHEN pending = $4 AND retract_pending IS NULL THEN NULL ELSE $5::timestamptz + interval '5 seconds' END
                  WHERE slug = $1 AND device_id = $2 AND registration = $3",
                 &[&wake.slug, &wake.device, &wake.registration, &wake.pending, &now],
+            )
+            .await?;
+        }
+        Delivery::Suppressed => {
+            db::execute(
+                &c,
+                "UPDATE device_push SET attempts = 0,
+                   retract_pending = CASE WHEN retract_seq = $6 THEN NULL ELSE retract_pending END,
+                   next_attempt = CASE WHEN pending = $4 AND retract_seq = $6 THEN NULL ELSE $5::timestamptz + interval '5 seconds' END
+                 WHERE slug = $1 AND device_id = $2 AND registration = $3",
+                &[&wake.slug, &wake.device, &wake.registration, &wake.pending, &now, &wake.retract_seq],
             )
             .await?;
         }

@@ -55,7 +55,7 @@ EXPECTED = {
 
 
 # keys v2's /healthz adds beside v1's (checked present, then set aside)
-HEALTHZ_ADDITIONS = ("version", "features", "max_message_bytes", "now")
+HEALTHZ_ADDITIONS = ("version", "features", "max_message_bytes", "now", "hub_id", "secure")
 # what a v1 route shows after the first 20,000 characters of a longer body:
 # v1 cut such a body silently, v2 keeps it whole and says so (G6)
 CONTINUES = re.compile(r"\n\n\[message continues: (\d+) bytes — open it in a client that supports long messages\]$")
