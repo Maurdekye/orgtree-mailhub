@@ -2135,4 +2135,3 @@ runtime config file is malformed).
     an active `member` token id.
 - **Schema 26** is additive (`access_tokens`, `access_invites`, nullable
   `device_push.admitted_by_token_id`, nullable `identities.created_by_token_id`).
-
