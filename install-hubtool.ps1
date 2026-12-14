@@ -35,7 +35,7 @@ function Install-OrgtreeHubtool {
     # The hubtool.py this installer accepts: the SHA-256 of the file released
     # beside it. tests/test_install_hubtool.py keeps it equal to the repo's
     # hubtool.py; tools/hubtool-assets.py refuses to build a release otherwise.
-    $HubtoolSha256 = '93434cc051ef3617129a6b6bf7b894dc044033697e8a45709b72904ece28268f'
+    $HubtoolSha256 = 'ae2eea6a5bbfb52b14a4f391f96b86b2f76364c321531db2a5c2b83e2eeff01a'
     $Base = if ($env:HUBTOOL_BASE_URL) { $env:HUBTOOL_BASE_URL.TrimEnd('/') }
             else { 'https://github.com/Maurdekye/orgtree-mailhub/releases/latest/download' }
     $Server = 'mailhub'
