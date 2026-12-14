@@ -60,7 +60,7 @@ All configuration is environment variables (compose reads `.env`; see
 | `HUB_PUBLIC_ADVERTISE` | unset | where clients reach the public listener from outside, when that is not where it listens: under compose this host's address and `HUB_PUBLIC_HOST_PORT` (e.g. `100.64.1.2:7378`), or a tunnel's URL. `/healthz` on the main port shows it as `door.advertise`, so Hubchat can put it in a phone's setup code (v2.0.2) |
 | `HUB_STREAM_MAX` | `1000` | WebSocket streams (`GET /api/stream`, v2.5.0) that may be open at once. `0` turns the stream off: `/healthz` stops listing `stream` and clients long-poll as before. Environment only: a change needs a restart. See [The WebSocket stream](#the-websocket-stream) |
 | `HUB_THREADS_PER_PAIR` | `500` | threads (v2.7.0) two addresses keep between them, open and closed together. A whole number from 500 up: the limit can be raised, never lowered. At the limit a new thread is refused; the threads that exist still take mail and reopen. `/healthz` says it as `max_threads_per_pair`. Environment only: a change needs a restart. See [Threads](#threads) |
-| `HUB_SECURE` | `0` (off) | secure hubs (v2.10.0, feature `secure_hubs`): `1`/`true` requires a hub access token on every `/api/*` route, `/api/stream`, outbound push, and `/ui/data` + `/ui/messages`. Off by default (`0`/`false`/empty). `HUB_RUNTIME_CONFIG_FILE`'s `"secure"` boolean overrides it live without restart (malformed runtime file fails closed with `503 hub_config_invalid`). See [Secure hubs](#secure-hubs) |
+| `HUB_SECURE` | `0` (off) | secure hubs (v2.10.0, feature `secure_hubs`): `1`/`true` requires a hub access token (`X-Hub-Token`) on every `/api/*` route except `POST /api/tokens/redeem`, on `/api/stream`, for outbound push, and on `/ui/*` (`/ui/data`, `/ui/messages`). Off by default (`0`/`false`/empty). `HUB_RUNTIME_CONFIG_FILE`'s `"secure"` boolean overrides it live without restart (malformed runtime file fails closed with `503 hub_config_invalid`). See [Secure hubs](#secure-hubs-optional-access-tokens-v2100) |
 | `HUB_WEB_ORIGINS` | unset | web apps allowed to reach the hub from a browser: comma-separated exact origins (`https://chat.example.com`), or `*`; the runtime file's `web_origins` list wins. A WebSocket handshake that carries an `Origin` header is allowed only for a listed origin (the literal `null` never); native clients send none |
 | `HUB_CONTAINER_NAME` | `orgtree-mailhub` | compose only: the container's name. Container names are host-global (volumes are compose-project-prefixed, names are not), so a second instance on one host must override it |
 
@@ -165,19 +165,51 @@ Setting `HUB_SECURE=1` (or `"secure": true` in `HUB_RUNTIME_CONFIG_FILE`) adds
 an optional **hub-level admission layer** orthogonal to per-identity
 `X-Org-Auth` ownership:
 
-- **Two token kinds:** `member` (all client `/api/*` routes, `/api/stream`, and
-  outbound push) and read-only `operator` (`/ui/data`, `/ui/messages`, and full
-  `/healthz` including translation status). There is no loopback exemption.
+- **Two token kinds and route gating:**
+  - `member`: required on every `/api/*` route **except `POST /api/tokens/redeem`**,
+    on `GET /api/stream`, and for outbound push (and unlocks unredacted
+    `/healthz` without `translation`/`secure_source`).
+  - `operator` (read-only): required on `/ui/*` (`/ui/data`, `/ui/messages`)
+    and unlocks full `/healthz` including `translation` and `secure_source`;
+    refused on `/api/*` with `403 hub_token_scope`.
+  - **Unauthenticated exemptions:** `GET /healthz` (stays `200` for
+    healthchecks/discovery, omitting `orgs`, `queued`, `door`, and
+    `translation` while `secure` is on and adding `"door_redacted": true` on
+    the main port when a door is configured), `GET /` on the main port (static
+    HTML shell only; data comes from `/ui/data` and `/ui/messages`), and
+    `POST /api/tokens/redeem` (invite redemption) never require `X-Hub-Token`.
+    All gated routes have **no loopback exemption**.
+- **First-time client join with an invite (`POST /api/tokens/redeem`):**
+  1. Mint a short-lived invite code (`mhi1_...`) on the hub via CLI
+     (`invite create`, below).
+  2. The client posts `{"invite": "mhi1_...", "label": "..."}` (`label` is
+     optional and defaults to the invite's label) to `POST /api/tokens/redeem`
+     with no `X-Hub-Token` header. This works both while `HUB_SECURE=1` and
+     while `HUB_SECURE=0` (for staged pre-enrollment).
+  3. The hub atomically consumes one invite use and returns `201 Created`
+     (`Cache-Control: no-store`) with `{id, token, token_hint, label, kind:
+     "member", expires_at}`. Invalid/revoked, exhausted, or expired invites
+     return `403` (`invite_invalid`, `invite_used`, `invite_expired`), subject
+     to the invalid-only peer-IP rate limiter (`429 hub_token_rate_limited`,
+     10 invalid credentials per 60 s -> 60 s block; valid unspent invites
+     bypass an active IP block).
+  4. The client stores the returned `mht1_...` token and presents it on
+     `X-Hub-Token` (HTTP and native WebSocket `/api/stream`) or
+     `Sec-WebSocket-Protocol: orgtree-hub-stream.1, orgtree-hub-token.<tok>`
+     (browser WebSocket `/api/stream`) for `POST /api/register` and all later
+     `/api/*` and `/api/stream` requests.
 - **CLI-only administration:** tokens and short-lived invite codes are managed
-  exclusively through `orgtree-mailhub` CLI (never over network HTTP):
+  exclusively through `orgtree-mailhub` CLI (never over network HTTP; pass
+  every option and value as two separate arguments `--opt value`, not
+  `--opt=value`):
   ```bash
-  docker compose exec mailhub orgtree-mailhub token create --label "Desktop" --kind member --json
+  docker compose exec mailhub orgtree-mailhub token create --label "Desktop" --kind member [--expires 90d] --json
   docker compose exec mailhub orgtree-mailhub token create --label "Ops View" --kind operator --json
-  docker compose exec mailhub orgtree-mailhub token list --json
+  docker compose exec mailhub orgtree-mailhub token list [--all] --json
   docker compose exec mailhub orgtree-mailhub token revoke <tok_id> --json
 
-  docker compose exec mailhub orgtree-mailhub invite create --label "Phone" --uses 1 --expires 10m --json
-  docker compose exec mailhub orgtree-mailhub invite list --json
+  docker compose exec mailhub orgtree-mailhub invite create --label "Phone" --uses 1 --expires 10m [--token-ttl 90d] --json
+  docker compose exec mailhub orgtree-mailhub invite list [--all] --json
   docker compose exec mailhub orgtree-mailhub invite revoke <inv_id> --json
   ```
 - **Staged rollout:** mint tokens/invites and configure your clients *while
@@ -197,6 +229,43 @@ an optional **hub-level admission layer** orthogonal to per-identity
 - **Operator UI:** `GET /` remains a static HTML shell; when `secure` is on, it
   prompts for an `operator` token kept strictly in page memory (never saved to
   `localStorage`, `sessionStorage`, or the URL).
+- **Agent sessions (`hubtool.py`) token setup and refusal workflow:**
+  - Configure a per-profile `member` token without putting secrets on the
+    command line (passing a raw token as a positional argument is refused with
+    exit `2`):
+    ```sh
+    # Store a minted member token from stdin (or omit --token-stdin on a TTY for a hidden prompt)
+    python hubtool.py set-token <name> <address> --token-stdin
+    python hubtool.py set-token <name> <address>
+
+    # Redeem a short-lived invite (mhi1_...) via POST /api/tokens/redeem and store the minted token
+    python hubtool.py set-token <name> <address> --invite-stdin
+
+    # Clear a stored token
+    python hubtool.py set-token <name> <address> --clear
+
+    # Add an extra hub and attach a token or redeem an invite in one command
+    python hubtool.py addhub <name> <address> --token-stdin
+    python hubtool.py addhub <name> <address> --invite-stdin
+    ```
+  - Tokens are stored per `(name, address)` in `~/.orgtree/hub-clients/clients.sqlite3`
+    (`hub_tokens` table, `0600` on new POSIX databases with a permissive-mode
+    warning); if no per-profile token is stored for that hub, `hubtool.py` falls
+    back to the `MAILHUB_TOKEN` environment variable. `hubtool.py` also refuses
+    HTTP 3xx redirects so `X-Org-Auth` and `X-Hub-Token` are never forwarded.
+  - **Refusal workflow:** when a secured hub refuses a request with `403`
+    (`hub_token_required`, `hub_token_invalid`, `hub_token_expired`,
+    `hub_token_revoked`, `hub_token_scope`) or `503 hub_config_invalid`:
+    - `hubtool.py register <name>` (and the `hub_register` MCP tool) reports the
+      exact refusal code and detail per hub together with the recovery command
+      (`hubtool.py set-token <name> <hub> --token-stdin`, or `--invite-stdin`
+      with an invite code) instead of reporting `"no hub reachable"`.
+    - `hubtool.py listen <name>` prints the refusal code and
+      `hubtool.py set-token <name> <hub> --token-stdin` recovery command once
+      per distinct error code to stderr and backs off to a 60 s retry interval
+      (instead of 5 s). Once you store a valid token with `set-token`, the
+      running listener picks it up from `clients.sqlite3` and reconnects on its
+      next retry without restarting.
 
 ## Backup and restore
 

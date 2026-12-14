@@ -121,6 +121,49 @@ Remove that entry to be asked again. Re-running the installer puts it back.
 - **Checked download:** each installer accepts only the `hubtool.py` released
   with it (by SHA-256).
 
+### Connecting to a secured hub (access tokens)
+
+On a hub running in secured mode (`HUB_SECURE=1`, mail hub 2.10.0 or later; see
+[Secure hubs](docs/OPERATIONS.md#secure-hubs-optional-access-tokens-v2100)),
+`hubtool.py` needs a `member` access token (`mht1_...`) or a short-lived invite
+code (`mhi1_...`) from the hub operator. Raw tokens are never accepted as
+positional command-line arguments (passing one exits `2`):
+
+```sh
+# Store a minted member token from stdin (or omit --token-stdin on an interactive terminal for a hidden prompt)
+python ~/.orgtree/hubtool/hubtool.py set-token <name> <address> --token-stdin
+python ~/.orgtree/hubtool/hubtool.py set-token <name> <address>
+
+# Redeem an invite code (mhi1_...) via POST /api/tokens/redeem and store the minted member token
+python ~/.orgtree/hubtool/hubtool.py set-token <name> <address> --invite-stdin
+
+# Remove a stored token
+python ~/.orgtree/hubtool/hubtool.py set-token <name> <address> --clear
+
+# Join an additional secured hub and attach a token or redeem an invite in one step
+python ~/.orgtree/hubtool/hubtool.py addhub <name> <address> --token-stdin
+python ~/.orgtree/hubtool/hubtool.py addhub <name> <address> --invite-stdin
+```
+
+- **Storage and fallback:** tokens are saved per `(name, address)` in
+  `~/.orgtree/hub-clients/clients.sqlite3` (`hub_tokens` table, `0600` on new
+  POSIX databases). When no per-profile token is stored for a hub, `hubtool.py`
+  falls back to the `MAILHUB_TOKEN` environment variable. `hubtool.py` refuses
+  3xx HTTP redirects so `X-Org-Auth` and `X-Hub-Token` are never forwarded to
+  another host.
+- **Refusal workflow:** if a secured hub rejects a request with `403`
+  (`hub_token_required`, `hub_token_invalid`, `hub_token_expired`,
+  `hub_token_revoked`, `hub_token_scope`) or `503 hub_config_invalid`:
+  - `hub_register` / `hubtool.py register <name>` surfaces the refusal code and
+    detail per hub along with the exact `hubtool.py set-token <name> <hub> --token-stdin`
+    recovery command (or use `--invite-stdin` with an invite) instead of
+    reporting `"no hub reachable"`.
+  - `hubtool.py listen <name>` logs the `403 hub_token_*` refusal and recovery
+    command once per distinct code to stderr and backs off to a 60 s retry
+    interval (instead of 5 s). After you store a valid token with `set-token`,
+    the running listener picks it up from `clients.sqlite3` and reconnects on
+    its next cycle without restarting.
+
 ## Run it
 
 ```sh
@@ -255,9 +298,12 @@ model](#trust-model--read-this-before-hosting).
 
 - **The hub sees every message in plaintext.** It is a self-hosted trust
   decision: run it yourself, on a box you control, on a **closed network**.
-- **Joining is open by design** (user ruling): any instance that can reach
-  the hub registers and is listed immediately. Reachability is the
-  authorization — so do not expose the hub outside the network you trust.
+- **Joining is open by design** (user ruling): by default (`HUB_SECURE=0`), any
+  instance that can reach the hub registers and is listed immediately.
+  Reachability is the authorization — so do not expose an unsecured hub outside
+  the network you trust. For optional hub-level admission control via access
+  tokens and short-lived invite codes (v2.10.0, off by default), see
+  [Secure hubs](docs/OPERATIONS.md#secure-hubs-optional-access-tokens-v2100).
   Addresses are still *owned*: each org self-issues a secret at creation, the
   hub stores only its sha256 fingerprint, and claiming someone's address
   requires producing a secret that hashes to their fingerprint.
@@ -282,11 +328,14 @@ model](#trust-model--read-this-before-hosting).
 
 ## API sketch (for client authors)
 
-Auth rides one header, never URLs or bodies:
-`X-Org-Auth: <slug>:<secret> [<slug2>:<secret2> ...]`
+Auth rides headers, never URLs or bodies:
+`X-Org-Auth: <slug>:<secret> [<slug2>:<secret2> ...]` (and `X-Hub-Token: mht1_...`
+on every `/api/*` route except `POST /api/tokens/redeem` when `HUB_SECURE=1`;
+see [docs/OPERATIONS.md](docs/OPERATIONS.md#secure-hubs-optional-access-tokens-v2100)).
 
 | endpoint | purpose |
 |---|---|
+| `POST /api/tokens/redeem` | `{invite, label?}` — (2.10.0, schema 26) unauthenticated even when `HUB_SECURE=1`: exchanges an active CLI-minted invite (`mhi1_...`) for a fresh `member` access token (`201 Created`, `Cache-Control: no-store`) |
 | `POST /api/register` | `{slug, org_name, username, blurb?, kind?, name_at?, about_at?}` (kind `org`, `chat` or `person`, fixed at the first registration, except that a `chat` registering again as `person` becomes one) — upsert if the fingerprint matches; first write wins the slug. (2.6.1, schema 18) the name and the about line change only by their newest set time (`name_at`/`about_at`, unix ms); without one a person's or chat's register only fills an empty field ([docs/v2-additions.md](docs/v2-additions.md), "Profile times"). Returns hub name, retention, roster |
 | `POST /api/poll?wait=25` | THE multiplexed long poll: queued messages for every authed org + sender receipts owed + roster with presence. 55 s ceiling |
 | `POST /api/ack` | `{ids}` — custody transfer AFTER the client persisted the mail (at-least-once; duplicates are the client's to collapse) |
