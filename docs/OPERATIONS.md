@@ -193,25 +193,31 @@ an optional **hub-level admission layer** orthogonal to per-identity
      to the invalid-only peer-IP rate limiter (`429 hub_token_rate_limited`,
      10 invalid credentials per 60 s -> 60 s block; valid unspent invites
      bypass an active IP block).
-  4. The client stores the returned `mht1_...` token and presents it on
-     `X-Hub-Token` (HTTP and native WebSocket `/api/stream`) or
-     `Sec-WebSocket-Protocol: orgtree-hub-stream.1, orgtree-hub-token.<tok>`
-     (browser WebSocket `/api/stream`) for `POST /api/register` and all later
-     `/api/*` and `/api/stream` requests.
+  4. The client stores the returned `mht1_...` token. For `POST /api/register`
+     and all later HTTP `/api/*` requests (except `POST /api/tokens/redeem`),
+     it sends the token in the `X-Hub-Token` header. For the WebSocket stream
+     (`GET /api/stream`), native clients likewise send `X-Hub-Token`, while
+     browser clients (which cannot set WebSocket upgrade headers) send it in
+     the second subprotocol entry `Sec-WebSocket-Protocol:
+     orgtree-hub-stream.1, orgtree-hub-token.<tok>`.
 - **CLI-only administration:** tokens and short-lived invite codes are managed
   exclusively through `orgtree-mailhub` CLI (never over network HTTP; pass
   every option and value as two separate arguments `--opt value`, not
   `--opt=value`):
   ```bash
-  docker compose exec mailhub orgtree-mailhub token create --label "Desktop" --kind member [--expires 90d] --json
+  docker compose exec mailhub orgtree-mailhub token create --label "Desktop" --kind member --json
   docker compose exec mailhub orgtree-mailhub token create --label "Ops View" --kind operator --json
-  docker compose exec mailhub orgtree-mailhub token list [--all] --json
+  docker compose exec mailhub orgtree-mailhub token list --json
   docker compose exec mailhub orgtree-mailhub token revoke <tok_id> --json
 
-  docker compose exec mailhub orgtree-mailhub invite create --label "Phone" --uses 1 --expires 10m [--token-ttl 90d] --json
-  docker compose exec mailhub orgtree-mailhub invite list [--all] --json
+  docker compose exec mailhub orgtree-mailhub invite create --label "Phone" --uses 1 --expires 10m --json
+  docker compose exec mailhub orgtree-mailhub invite list --json
   docker compose exec mailhub orgtree-mailhub invite revoke <inv_id> --json
   ```
+  Optional flags: add `--expires 90d` (duration or RFC 3339 timestamp) to
+  `token create`, add `--token-ttl 90d` to `invite create` to cap redeemed
+  tokens' lifetime, and add `--all` to `token list` or `invite list` to include
+  revoked and expired rows.
 - **Staged rollout:** mint tokens/invites and configure your clients *while
   `HUB_SECURE=0`* (tokens are already validated by `GET /healthz` and recorded
   on push subscriptions), then flip `"secure": true` in `runtime.json` or set
@@ -253,19 +259,21 @@ an optional **hub-level admission layer** orthogonal to per-identity
     warning); if no per-profile token is stored for that hub, `hubtool.py` falls
     back to the `MAILHUB_TOKEN` environment variable. `hubtool.py` also refuses
     HTTP 3xx redirects so `X-Org-Auth` and `X-Hub-Token` are never forwarded.
-  - **Refusal workflow:** when a secured hub refuses a request with `403`
-    (`hub_token_required`, `hub_token_invalid`, `hub_token_expired`,
-    `hub_token_revoked`, `hub_token_scope`) or `503 hub_config_invalid`:
-    - `hubtool.py register <name>` (and the `hub_register` MCP tool) reports the
-      exact refusal code and detail per hub together with the recovery command
-      (`hubtool.py set-token <name> <hub> --token-stdin`, or `--invite-stdin`
-      with an invite code) instead of reporting `"no hub reachable"`.
-    - `hubtool.py listen <name>` prints the refusal code and
-      `hubtool.py set-token <name> <hub> --token-stdin` recovery command once
-      per distinct error code to stderr and backs off to a 60 s retry interval
-      (instead of 5 s). Once you store a valid token with `set-token`, the
-      running listener picks it up from `clients.sqlite3` and reconnects on its
-      next retry without restarting.
+  - **Refusal workflow:**
+    - `hubtool.py register <name>` (and the `hub_register` MCP tool): on `403`
+      (`hub_token_required`, `hub_token_invalid`, `hub_token_expired`,
+      `hub_token_revoked`, `hub_token_scope`) or `503 hub_config_invalid`,
+      reports the exact refusal code and detail per hub together with the
+      recovery command (`hubtool.py set-token <name> <hub> --token-stdin`, or
+      `--invite-stdin` with an invite code) instead of reporting `"no hub
+      reachable"`.
+    - `hubtool.py listen <name>`: on `403 hub_token_*` only, prints the refusal
+      code and `hubtool.py set-token <name> <hub> --token-stdin` recovery
+      command once per distinct error code to stderr and backs off to a 60 s
+      retry interval; `503` (including `503 hub_config_invalid`) and other
+      errors keep the ordinary 5 s retry. Once you store a valid token with
+      `set-token`, the running listener picks it up from `clients.sqlite3` and
+      reconnects on its next retry without restarting.
 
 ## Backup and restore
 

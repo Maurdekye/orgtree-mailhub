@@ -151,18 +151,19 @@ python ~/.orgtree/hubtool/hubtool.py addhub <name> <address> --invite-stdin
   falls back to the `MAILHUB_TOKEN` environment variable. `hubtool.py` refuses
   3xx HTTP redirects so `X-Org-Auth` and `X-Hub-Token` are never forwarded to
   another host.
-- **Refusal workflow:** if a secured hub rejects a request with `403`
-  (`hub_token_required`, `hub_token_invalid`, `hub_token_expired`,
-  `hub_token_revoked`, `hub_token_scope`) or `503 hub_config_invalid`:
-  - `hub_register` / `hubtool.py register <name>` surfaces the refusal code and
-    detail per hub along with the exact `hubtool.py set-token <name> <hub> --token-stdin`
-    recovery command (or use `--invite-stdin` with an invite) instead of
-    reporting `"no hub reachable"`.
-  - `hubtool.py listen <name>` logs the `403 hub_token_*` refusal and recovery
-    command once per distinct code to stderr and backs off to a 60 s retry
-    interval (instead of 5 s). After you store a valid token with `set-token`,
-    the running listener picks it up from `clients.sqlite3` and reconnects on
-    its next cycle without restarting.
+- **Refusal workflow:**
+  - `hub_register` / `hubtool.py register <name>`: on `403`
+    (`hub_token_required`, `hub_token_invalid`, `hub_token_expired`,
+    `hub_token_revoked`, `hub_token_scope`) or `503 hub_config_invalid`,
+    surfaces the refusal code and detail per hub along with the exact
+    `hubtool.py set-token <name> <hub> --token-stdin` recovery command (or use
+    `--invite-stdin` with an invite) instead of reporting `"no hub reachable"`.
+  - `hubtool.py listen <name>`: on `403 hub_token_*` only, logs the refusal
+    code and recovery command once per distinct code to stderr and backs off to
+    a 60 s retry interval; `503` (including `503 hub_config_invalid`) and other
+    errors keep the ordinary 5 s retry. After you store a valid token with
+    `set-token`, the running listener picks it up from `clients.sqlite3` and
+    reconnects on its next cycle without restarting.
 
 ## Run it
 
