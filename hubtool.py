@@ -418,6 +418,147 @@ def _redeem_invite(hub: str, invite: str, label: str) -> dict[str, Any]:
         return cast("dict[str, Any]", json.loads(r.read().decode("utf-8") or "{}"))
 
 
+_INVITE_FILE_FORMAT = "orgtree-mailhub-invite"
+_INVITE_FILE_MAX_BYTES = 16 * 1024
+_INVITE_FILE_MAX_HUBS = 8
+
+
+def _load_invite_file(path: str) -> dict[str, Any]:
+    """Read and validate a `.mailhub-invite` (or legacy 2.10.0 admin JSON) file."""
+    with open(path, "rb") as fh:
+        raw = fh.read(_INVITE_FILE_MAX_BYTES + 1)
+    if len(raw) > _INVITE_FILE_MAX_BYTES:
+        raise ValueError(f"invite file is too large (max {_INVITE_FILE_MAX_BYTES} bytes)")
+    text = raw.decode("utf-8").lstrip("\ufeff")
+    doc = json.loads(text)
+    if not isinstance(doc, dict):
+        raise ValueError("invite file must be a JSON object")
+    fmt = doc.get("format")
+    legacy = False
+    if fmt is not None:
+        if fmt != _INVITE_FILE_FORMAT:
+            raise ValueError(f"unsupported invite file format {fmt!r}")
+        ver = doc.get("version")
+        if not isinstance(ver, int) or isinstance(ver, bool):
+            raise ValueError("invite file is missing numeric version")
+        if ver > 1:
+            raise ValueError(f"this invite file uses newer version {ver} — update hubtool")
+        if ver < 1:
+            raise ValueError(f"invalid invite file version {ver}")
+    else:
+        if "version" in doc:
+            raise ValueError("invite file has 'version' without 'format'")
+        legacy = True
+
+    inv = doc.get("invite")
+    if (not isinstance(inv, str) or not inv.strip().startswith("mhi1_")
+            or len(inv.strip()) <= 5 or len(inv.strip()) > 256
+            or any(ord(c) <= 32 or ord(c) >= 127 for c in inv.strip())):
+        raise ValueError("invite file is missing a valid mhi1_... invite code")
+
+    hubs: list[str] = []
+    if not legacy:
+        raw_hubs: list[Any] = []
+        if "hubs" in doc and doc["hubs"] is not None:
+            if not isinstance(doc["hubs"], list):
+                raise ValueError("invite file 'hubs' must be an array")
+            raw_hubs = doc["hubs"]
+        elif isinstance(doc.get("hub"), str) and doc["hub"].strip():
+            raw_hubs = [doc["hub"]]
+        for entry in raw_hubs:
+            if not isinstance(entry, str):
+                raise ValueError("each entry in 'hubs' must be a string URL")
+            u = entry.strip().rstrip("/")
+            if not (u.startswith("http://") or u.startswith("https://")):
+                raise ValueError(f"hub URL must start with http:// or https://: {entry!r}")
+            why = _bad_hub_address(u)
+            if why:
+                raise ValueError(f"invalid hub URL {entry!r}: {why}")
+            if u not in hubs:
+                if len(hubs) >= _INVITE_FILE_MAX_HUBS:
+                    raise ValueError(f"invite file may contain at most {_INVITE_FILE_MAX_HUBS} hubs")
+                hubs.append(u)
+
+    hub_id = None if legacy else doc.get("hub_id")
+    if hub_id is not None and (not isinstance(hub_id, str) or not hub_id.strip()):
+        hub_id = None
+    return {
+        "hubs": hubs,
+        "invite": inv.strip(),
+        "hub_id": hub_id.strip() if isinstance(hub_id, str) else None,
+        "legacy": legacy,
+    }
+
+
+def _redeem_from_invite_file(nm: str, path: str, explicit_addr: str | None) -> tuple[int, str | None, dict[str, Any]]:
+    """Probe target hub(s), verify hub_id when present, redeem invite, and store token."""
+    try:
+        parsed = _load_invite_file(path)
+    except Exception as e:                                           # noqa: BLE001
+        return 2, None, {"error": f"invalid invite file: {e}"}
+
+    if explicit_addr:
+        addr = _norm_hub(explicit_addr)
+        why = _bad_hub_address(addr)
+        if why:
+            return 2, None, {"error": f"bad hub address {explicit_addr!r}: {why}"}
+        candidates = [addr]
+    else:
+        candidates = list(parsed["hubs"])
+        if not candidates:
+            return 2, None, {
+                "error": "invite file has no hub address; pass <address> explicitly"
+            }
+
+    expected_hub_id = parsed["hub_id"]
+    chosen: str | None = None
+    last_err = "no hub reachable"
+    for cand in candidates:
+        try:
+            hz = _healthz(cand)
+        except Exception as e:                                       # noqa: BLE001
+            _, _, detail = _http_error_info(e)
+            last_err = f"{cand}: {detail}"
+            continue
+        if not isinstance(hz, dict) or not hz.get("ok"):
+            last_err = f"{cand}: not a healthy Mail hub"
+            continue
+        feats = hz.get("features") or []
+        if "secure_hubs" not in feats:
+            return 1, None, {"error": f"{cand} does not support secure-hub invites (needs Mail hub 2.10.0+)"}
+        actual_hub_id = hz.get("hub_id")
+        if expected_hub_id and isinstance(actual_hub_id, str) and actual_hub_id.strip() and actual_hub_id.strip() != expected_hub_id:
+            return 1, None, {
+                "error": f"{cand} is a different hub (hub_id mismatch); invite was not spent",
+                "code": "hub_id_mismatch",
+            }
+        chosen = _norm_hub(cand)
+        break
+
+    if not chosen:
+        return 1, None, {"error": f"could not reach hub: {last_err}"}
+
+    try:
+        out = _redeem_invite(chosen, parsed["invite"], label=f"hubtool:{nm}")
+    except Exception as e:                                           # noqa: BLE001
+        _, code, detail = _http_error_info(e)
+        return 1, None, {"error": detail, **({"code": code} if code else {})}
+
+    tok = str(out.get("token") or "").strip()
+    if not tok:
+        return 1, None, {"error": "hub did not return a token"}
+    _set_hub_token(nm, chosen, tok)
+    return 0, chosen, {
+        "stored": True,
+        "name": nm,
+        "hub": chosen,
+        "id": out.get("id"),
+        "token_hint": out.get("token_hint") or tok[:9],
+        "kind": out.get("kind"),
+        "expires_at": out.get("expires_at"),
+    }
+
+
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -3363,9 +3504,9 @@ def cli(argv: list[str]) -> int:
         print(json.dumps(out), flush=True)
         return 1 if out.get("error") else 0
     if verb == "set-token":
-        if len(argv) < 3 or len(argv) > 4:
+        if len(argv) < 3 or len(argv) > 5:
             print("usage: hubtool.py set-token <name> <address> "
-                  "[--token-stdin | --invite-stdin | --clear]", flush=True)
+                  "[--invite-file PATH | --token-stdin | --invite-stdin | --clear]", flush=True)
             return 2
         nm = _norm_name(argv[1])
         addr = _norm_hub(argv[2])
@@ -3374,10 +3515,18 @@ def cli(argv: list[str]) -> int:
             print(json.dumps({"error": f"bad hub address {argv[2]!r}: {why}"}),
                   flush=True)
             return 2
+        if len(argv) == 5 and argv[3] == "--invite-file":
+            rc, _chosen, info = _redeem_from_invite_file(nm, argv[4], addr)
+            print(json.dumps(info), flush=True)
+            return rc
+        if len(argv) == 5:
+            print("usage: hubtool.py set-token <name> <address> "
+                  "[--invite-file PATH | --token-stdin | --invite-stdin | --clear]", flush=True)
+            return 2
         flag = argv[3] if len(argv) == 4 else ""
         if flag and flag not in ("--token-stdin", "--invite-stdin", "--clear"):
             print("refusing raw token/argument on command line; use "
-                  "--token-stdin, --invite-stdin, --clear, or interactive prompt",
+                  "--invite-file PATH, --token-stdin, --invite-stdin, --clear, or interactive prompt",
                   flush=True)
             return 2
         if flag == "--clear":
@@ -3419,8 +3568,8 @@ def cli(argv: list[str]) -> int:
         elif sys.stdin.isatty():
             tok = getpass.getpass(f"Access token for {addr}: ").strip()
         else:
-            print("non-interactive stdin: pass --token-stdin, --invite-stdin, "
-                  "or --clear", flush=True)
+            print("non-interactive stdin: pass --invite-file PATH, --token-stdin, "
+                  "--invite-stdin, or --clear", flush=True)
             return 2
         if not tok:
             print(json.dumps({"error": "empty access token"}), flush=True)
@@ -3434,9 +3583,27 @@ def cli(argv: list[str]) -> int:
         }), flush=True)
         return 0
     if verb in ("addhub", "drophub"):
+        if verb == "addhub" and len(argv) in (4, 5) and (
+            (len(argv) == 4 and argv[2] == "--invite-file")
+            or (len(argv) == 5 and argv[3] == "--invite-file")
+        ):
+            nm = _norm_name(argv[1])
+            if not _ident(nm, mint=False).get("uid"):
+                print(json.dumps({"error": f"no identity named {nm!r} — register first"}),
+                      flush=True)
+                return 1
+            explicit_addr = argv[2] if len(argv) == 5 else None
+            invite_path = argv[4] if len(argv) == 5 else argv[3]
+            rc, chosen, info = _redeem_from_invite_file(nm, invite_path, explicit_addr)
+            if rc != 0 or not chosen:
+                print(json.dumps(info), flush=True)
+                return rc
+            out = _hubs_edit(nm, add=chosen, remove="")
+            print(json.dumps(out), flush=True)
+            return 1 if out.get("error") else 0
         if len(argv) < 3 or (verb == "drophub" and len(argv) > 3) or len(argv) > 4:
             print(f"usage: hubtool.py {verb} <name> <address>"
-                  + (" [--token-stdin | --invite-stdin]" if verb == "addhub" else ""),
+                  + (" [--invite-file PATH | --token-stdin | --invite-stdin]" if verb == "addhub" else ""),
                   flush=True)
             return 2
         nm = _norm_name(argv[1])
@@ -3445,7 +3612,7 @@ def cli(argv: list[str]) -> int:
             flag = argv[3]
             if flag not in ("--token-stdin", "--invite-stdin"):
                 print("refusing raw token/argument on command line; use "
-                      "--token-stdin or --invite-stdin", flush=True)
+                      "--invite-file PATH, --token-stdin, or --invite-stdin", flush=True)
                 return 2
             secret_in = (sys.stdin.readline() or "").strip()
             if not secret_in:
