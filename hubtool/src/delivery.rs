@@ -112,6 +112,50 @@ fn marker_is_readable_by_legacy_listener_and_excludes_second_writer() {
     assert!(matches!(claim_marker(&path).unwrap(), Marker::Busy(pid) if pid == me));
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn exited_listener_does_not_block_marker_takeover() {
+    use std::process::{Command, Stdio};
+
+    assert!(alive(std::process::id()));
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("bot.json.listening");
+    // A legacy listener writes its PID and immediately closes the marker.
+    // Run only test discovery in the child, with no network or user state.
+    let mut child = Command::new(env::current_exe().unwrap())
+        .arg("--list")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    fs::write(&path, pid.to_string()).unwrap();
+    #[cfg(windows)]
+    {
+        // Keep the process handle open even after the child exits.
+        assert!(child.wait().unwrap().success());
+        assert!(matches!(claim_marker(&path).unwrap(), Marker::Held(_)));
+        drop(child);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Observe the exit without reaping the zombie until after the check.
+        let mut info = std::mem::MaybeUninit::uninit();
+        // SAFETY: waitid writes to valid siginfo_t storage for our own child.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        let result = claim_marker(&path);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(rc, 0);
+        assert!(matches!(result.unwrap(), Marker::Held(_)));
+    }
+}
+
 impl App {
     async fn poll(
         &self,
