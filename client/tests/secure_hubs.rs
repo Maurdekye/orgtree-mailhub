@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use mailhub_client::{
     classify_error, Auth, Capabilities, Error, Health, HubClient, HubTokenErrorKind, Identity,
-    PollConfig, Secret, StreamConfig,
+    InviteFile, PollConfig, Secret, StreamConfig, INVITE_FILE_MAX_BYTES,
 };
 use serde_json::{json, Value};
 
@@ -366,4 +366,73 @@ async fn client_access_token_redeem_and_stream_4403_end_to_end() {
     assert!(batch2.messages.is_empty());
     let seen = state.ws_tokens_seen.lock().unwrap();
     assert_eq!(seen.last().and_then(|o| o.as_deref()), Some(tok2));
+}
+
+#[test]
+fn invite_file_parse_serialize_redaction_and_rejections() {
+    let raw = br#"{
+        "format": "orgtree-mailhub-invite",
+        "version": 1,
+        "hubs": ["https://hub.example.com/", "http://100.64.1.2:7378"],
+        "invite": "mhi1_secret_code_0123456789abcdef",
+        "hub_name": "Example Hub",
+        "hub_id": "11111111-2222-3333-4444-555555555555",
+        "label": "Phone",
+        "expires_at": "2026-12-16T10:00:00Z"
+    }"#;
+    let parsed = InviteFile::parse_bytes(raw).unwrap();
+    assert!(!parsed.legacy_admin_json);
+    assert_eq!(parsed.hubs, vec!["https://hub.example.com", "http://100.64.1.2:7378"]);
+    assert_eq!(parsed.invite.expose_secret(), "mhi1_secret_code_0123456789abcdef");
+    assert_eq!(parsed.hub_name.as_deref(), Some("Example Hub"));
+    assert_eq!(parsed.hub_id.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+    assert_eq!(parsed.label.as_deref(), Some("Phone"));
+
+    let dbg = format!("{parsed:?}");
+    assert!(!dbg.contains("mhi1_secret_code"), "Debug leaked invite secret: {dbg}");
+    assert!(dbg.contains("[REDACTED]"));
+
+    let roundtrip = InviteFile::parse_bytes(parsed.to_json_pretty().unwrap().as_bytes()).unwrap();
+    assert_eq!(roundtrip, parsed);
+
+    // Address-less canonical file is valid.
+    let addrless = InviteFile::parse_bytes(br#"{
+        "format": "orgtree-mailhub-invite",
+        "version": 1,
+        "invite": "mhi1_addrless_code_12345"
+    }"#).unwrap();
+    assert!(addrless.hubs.is_empty());
+    assert!(!addrless.legacy_admin_json);
+
+    // Singular "hub" field tolerated when "hubs" is absent.
+    let singular = InviteFile::parse_bytes(br#"{
+        "format": "orgtree-mailhub-invite",
+        "version": 1,
+        "hub": "https://single.example.com/",
+        "invite": "mhi1_single_code_12345"
+    }"#).unwrap();
+    assert_eq!(singular.hubs, vec!["https://single.example.com"]);
+
+    // Legacy 2.10.0 `invite create --json` output accepted as address-less fallback.
+    let legacy = InviteFile::parse_bytes(br#"{
+        "id": "inv_0123456789abcdef",
+        "invite": "mhi1_legacy_code_12345",
+        "label": "Old script",
+        "kind": "member",
+        "expires_at": "2026-12-16T10:00:00Z"
+    }"#).unwrap();
+    assert!(legacy.legacy_admin_json);
+    assert!(legacy.hubs.is_empty());
+    assert!(legacy.hub_id.is_none());
+    assert_eq!(legacy.label.as_deref(), Some("Old script"));
+
+    // Rejections: oversize, newer version, bad format, bad invite, bad URL.
+    let too_big = vec![b' '; INVITE_FILE_MAX_BYTES + 1];
+    assert!(InviteFile::parse_bytes(&too_big).is_err());
+    let newer = InviteFile::parse_bytes(br#"{"format":"orgtree-mailhub-invite","version":2,"invite":"mhi1_abc"}"#).unwrap_err();
+    assert!(newer.to_string().contains("update"), "{newer}");
+    assert!(InviteFile::parse_bytes(br#"{"format":"other","version":1,"invite":"mhi1_abc"}"#).is_err());
+    assert!(InviteFile::parse_bytes(br#"{"format":"orgtree-mailhub-invite","version":1,"invite":"not_an_invite"}"#).is_err());
+    assert!(InviteFile::parse_bytes(br#"{"format":"orgtree-mailhub-invite","version":1,"hubs":["https://user:pass@hub.example.com"],"invite":"mhi1_abc"}"#).is_err());
+    assert!(InviteFile::parse_bytes(br#"{"format":"orgtree-mailhub-invite","version":1,"hubs":["ftp://hub.example.com"],"invite":"mhi1_abc"}"#).is_err());
 }
