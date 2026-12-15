@@ -183,4 +183,3 @@ if __name__ == "__main__":
         unittest.main()
     finally:
         shutil.rmtree(fixture._TMP)
-
