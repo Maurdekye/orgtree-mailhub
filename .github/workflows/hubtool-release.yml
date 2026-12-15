@@ -94,6 +94,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: docs
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hubtool-release
@@ -105,7 +109,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh release create "$TAG" --verify-tag --draft --latest=false --title "hubtool ${TAG#hubtool-v}" \
-            --notes "Rust hubtool for Windows x64 and Linux x64 (static musl). See README for setup. The Python fallback is included for this release." dist/*
+            --notes-file "docs/hubtool-release-notes-${TAG#hubtool-v}.md" dist/*
           gh api "repos/$GH_REPO/releases?per_page=100" | jq -e --arg tag "$TAG" '.[] | select(.draft and .tag_name == $tag)' > draft.json
           mkdir check
           for file in dist/*; do

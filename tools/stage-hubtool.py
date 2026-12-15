@@ -20,6 +20,9 @@ def stage(binaries, dest, tag):
     expected = f"hubtool-v{version}"
     if tag and tag != expected:
         raise SystemExit(f"Expected {expected}, got {tag}")
+    notes = ROOT / f"docs/hubtool-release-notes-{version}.md"
+    if not notes.is_file() or not notes.read_text(encoding="utf8").strip():
+        raise SystemExit(f"Missing release notes for {expected}")
     dest.mkdir(parents=True, exist_ok=True)
     if list(dest.iterdir()):
         raise SystemExit("Stage in an empty directory")

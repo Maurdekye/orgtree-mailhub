@@ -500,6 +500,8 @@ The README pins a `hubtool-vX.Y.Z` release. The CLI has its own
 Both use temporary homes and local fake hubs.
 
 Update the CLI package version, lockfile and README URLs together.
+Write `docs/hubtool-release-notes-X.Y.Z.md` for the new version. Staging
+checks that the file exists and the draft uses it as the release body.
 A push to `ci-test/hubtool` runs `hubtool-release.yml` and uploads workflow
 artifacts only. It tests both release executables, checks static linking
 on Linux, stamps the installer templates in `hubtool/` with the release
