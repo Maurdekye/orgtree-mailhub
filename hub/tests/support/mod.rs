@@ -29,6 +29,18 @@ use http_body_util::BodyExt;
 use mailhub::{api, server, Config, Hub};
 use serde_json::Value;
 
+/// With `HUB_TEST_TRACE` set, the harness writes one line to stderr per step (server start, database,
+/// every request's start and end, teardown), each with the milliseconds since the process's first line
+/// and the test's thread name. For finding where a test stands still (known-issues item 12); silent
+/// otherwise.
+pub fn trace(what: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    if let Some(t0) = ON.get_or_init(|| std::env::var_os("HUB_TEST_TRACE").map(|_| Instant::now())) {
+        let th = std::thread::current();
+        eprintln!("[trace {:>7} ms {}] {}", t0.elapsed().as_millis(), th.name().unwrap_or("?"), what());
+    }
+}
+
 pub struct TestPg {
     pub admin_url: String,
     child: Option<Child>,
@@ -130,6 +142,7 @@ impl TestPg {
             }
         }
         let run_dir = runs.join(format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        trace(|| "pg: copying the template cluster".to_string());
         copy_dir(&root.join("template").join("data"), &run_dir.join("data")).expect("copy the template cluster");
         let port = free_port();
         let log = std::fs::File::create(run_dir.join("postgres.log")).expect("postgres.log");
@@ -146,6 +159,7 @@ impl TestPg {
             .spawn()
             .expect("start the test PostgreSQL server");
         kill_with_us(&child);
+        trace(|| format!("pg: server started, pid {} port {port}", child.id()));
         let admin_url = format!("postgres://hubtest:{}@127.0.0.1:{port}/postgres", password.trim());
         TestPg { admin_url, child: Some(child), run_dir: Some(run_dir), bin: Some(bin) }
     }
@@ -154,20 +168,29 @@ impl TestPg {
     pub async fn fresh_db(&self, name: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(60);
         let (client, conn) = loop {
-            match tokio_postgres::connect(&self.admin_url, tokio_postgres::NoTls).await {
-                Ok(c) => break c,
-                Err(e) if Instant::now() < deadline => {
-                    let _ = e;
+            // Each attempt is bounded: a connect that never answers (the port taken by something else between
+            // `free_port` and the server's start, or a server still starting under load) is tried again, and
+            // the test fails with the reason after the deadline instead of standing still (2026-12-04: one test
+            // of tests/threads.rs was still running when a whole-suite run was stopped, cause not found).
+            match tokio::time::timeout(Duration::from_secs(5), tokio_postgres::connect(&self.admin_url, tokio_postgres::NoTls)).await {
+                Ok(Ok(c)) => break c,
+                Ok(Err(_)) | Err(_) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                Err(e) => panic!("the test database server never accepted connections: {e}"),
+                Ok(Err(e)) => panic!("the test database server never accepted connections: {e}"),
+                Err(_) => panic!("the test database server never answered a connection (60 s)"),
             }
         };
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        trace(|| "pg: connected".to_string());
         let db = format!("{name}_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        client.batch_execute(&format!("CREATE DATABASE {db}")).await.expect("create the test database");
+        tokio::time::timeout(Duration::from_secs(60), client.batch_execute(&format!("CREATE DATABASE {db}")))
+            .await
+            .unwrap_or_else(|_| panic!("creating the test database {db} did not finish in 60 s"))
+            .expect("create the test database");
+        trace(|| format!("pg: database {db} created"));
         replace_db(&self.admin_url, &db)
     }
 }
@@ -188,6 +211,7 @@ impl Drop for TestPg {
     fn drop(&mut self) {
         if let (Some(mut child), Some(bin), Some(dir)) = (self.child.take(), self.bin.take(), self.run_dir.take()) {
             let ctl = if cfg!(windows) { "pg_ctl.exe" } else { "pg_ctl" };
+            trace(|| "pg: teardown starts".to_string());
             let _ = Command::new(bin.join(ctl))
                 .args(["stop", "-m", "immediate", "-D"])
                 .arg(dir.join("data"))
@@ -202,6 +226,7 @@ impl Drop for TestPg {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
+            trace(|| "pg: teardown done".to_string());
         }
     }
 }
@@ -223,7 +248,10 @@ pub async fn hub(url: &str, data: &Path, extra: &[(&str, &str)]) -> Arc<Hub> {
         vars.insert(k.to_string(), v.to_string());
     }
     let cfg = Config::from_vars(&vars).expect("test config");
-    server::prepare(cfg).await.expect("prepare the hub")
+    trace(|| "hub: prepare starts (migrations)".to_string());
+    let hub = server::prepare(cfg).await.expect("prepare the hub");
+    trace(|| "hub: prepared".to_string());
+    hub
 }
 
 /// A direct connection for assertions, with the hub's search path.
@@ -303,6 +331,14 @@ impl<'a> Call<'a> {
     }
 
     pub async fn send(self, hub: &Arc<Hub>) -> Resp {
+        let label = format!("{} {}", self.method, self.path);
+        trace(|| format!("> {label}"));
+        let r = self.send_untraced(hub).await;
+        trace(|| format!("< {label} {}", r.code()));
+        r
+    }
+
+    async fn send_untraced(self, hub: &Arc<Hub>) -> Resp {
         let uri = http::Uri::builder().path_and_query(self.path).build().expect("test uri");
         let mut b = Request::builder().method(self.method).uri(uri).header("host", "hub");
         if let Some(a) = &self.auth {
