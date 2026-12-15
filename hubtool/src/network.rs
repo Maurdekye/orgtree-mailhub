@@ -265,7 +265,7 @@ impl App {
             for (i, h) in hubs.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO identity_hubs VALUES(?,?,?)",
-                    rusqlite::params![p.name, i, h],
+                    rusqlite::params![p.name, i as i64, h],
                 )?;
             }
             if !r.is_empty() {

@@ -171,7 +171,7 @@ impl Store {
                 for (i, h) in list(&v, "hubs").iter().filter_map(V::as_str).enumerate() {
                     tx.execute(
                         "INSERT OR IGNORE INTO identity_hubs VALUES(?,?,?)",
-                        params![n, i, h.trim_end_matches('/')],
+                        params![n, i as i64, h.trim_end_matches('/')],
                     )?;
                 }
                 if let Some(rings) = v["seen"].as_object().filter(|r| !r.is_empty()) {
