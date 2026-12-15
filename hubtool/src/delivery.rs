@@ -53,6 +53,41 @@ fn alive(pid: u32) -> bool {
             || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied)
 }
 
+enum Marker {
+    Held(fs::File),
+    Busy(u32),
+}
+
+fn claim_marker(path: &std::path::Path) -> io::Result<Marker> {
+    let mut lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    let pid = fs::read_to_string(path)?.trim().parse::<u32>().unwrap_or(0);
+    if lock.try_lock().is_err() || pid > 0 && pid != std::process::id() && alive(pid) {
+        return Ok(Marker::Busy(pid));
+    }
+    lock.set_len(0)?;
+    write!(lock, "{}", std::process::id())?;
+    lock.flush()?;
+
+    Ok(Marker::Held(lock))
+}
+
+#[test]
+fn marker_is_readable_by_legacy_listener_and_excludes_second_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("bot.json.listening");
+    let Marker::Held(_guard) = claim_marker(&path).unwrap() else {
+        panic!("expected to own a new marker");
+    };
+    let me = std::process::id();
+    assert_eq!(fs::read_to_string(&path).unwrap(), me.to_string());
+    assert!(matches!(claim_marker(&path).unwrap(), Marker::Busy(pid) if pid == me));
+}
+
 impl App {
     async fn poll(
         &self,
@@ -229,23 +264,13 @@ impl App {
     }
     pub async fn listen(&self, p: &Profile) -> Result<u8> {
         let path = self.store.dir.join(format!("{}.json.listening", p.name));
-        let mut lock = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
-        let pid = fs::read_to_string(&path)?
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(0);
-        if lock.try_lock().is_err() || pid > 0 && pid != std::process::id() && alive(pid) {
-            println!("another live listener (pid {pid}) already listens as {} — two listeners on one name split the mailbox at random. If that session is yours and dead, delete {}",p.id.slug(),path.display());
-            return Ok(0);
-        }
-        lock.set_len(0)?;
-        write!(lock, "{}", std::process::id())?;
-        lock.flush()?;
+        let _guard = match claim_marker(&path)? {
+            Marker::Held(file) => file,
+            Marker::Busy(pid) => {
+                println!("another live listener (pid {pid}) already listens as {} — two listeners on one name split the mailbox at random. If that session is yours and dead, delete {}",p.id.slug(),path.display());
+                return Ok(0);
+            }
+        };
         println!("listening as {} on {} …", p.id.slug(), p.hubs.join(", "));
         io::stdout().flush()?;
         let mut pumps = FuturesUnordered::new();
