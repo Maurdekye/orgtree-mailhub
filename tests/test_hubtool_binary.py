@@ -107,6 +107,8 @@ class Binary(unittest.TestCase):
         self.slug = cli("register", "bot")["slug"]
 
     def test_schema_and_discovery(self):
+        self.assertIn("hubtool 1.", run("--version"))
+        self.assertIn("listen|register", run("--help"))
         replies = run(data='{"id":1,"method":"initialize"}\n{"id":2,"method":"tools/list"}\n').splitlines()
         self.assertEqual(json.loads(replies[0])["result"]["instructions"], fixture.hubtool._INSTRUCTIONS)
         self.assertEqual(json.loads(replies[1])["result"]["tools"], fixture.hubtool.TOOLS)

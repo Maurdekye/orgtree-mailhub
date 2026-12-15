@@ -1,0 +1,118 @@
+name: hubtool-release
+
+on:
+  push:
+    branches: ['ci-test/hubtool']
+    tags: ['hubtool-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            exe: hubtool.exe
+            asset: hubtool-windows-x64.exe
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            exe: hubtool
+            asset: hubtool-linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+      HUBTOOL_BIN: hubtool/target/${{ matrix.target }}/release/${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and test the release target
+        run: |
+          rustup target add "$TARGET"
+          cargo build --manifest-path hubtool/Cargo.toml --locked --release --target "$TARGET"
+          cargo test --manifest-path hubtool/Cargo.toml --locked --release --target "$TARGET"
+          python -B tests/test_hubtool_secure.py
+          python -B tests/test_hubtool_binary.py
+          cp "$HUBTOOL_BIN" "$ASSET"
+      - name: Verify static x86-64 ELF
+        if: runner.os == 'Linux'
+        run: |
+          file "$ASSET"
+          readelf -h "$ASSET" | grep 'Advanced Micro Devices X86-64'
+          readelf -l -d "$ASSET" > elf.txt
+          if grep -E 'INTERP|NEEDED' elf.txt; then exit 1; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  stage:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: hubtool-*
+          merge-multiple: true
+          path: binaries
+      - name: Pin downloads, verify checksums and exercise installers
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          python3 tools/stage-hubtool.py binaries dist --tag "$TAG"
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+          sh -n dist/install-hubtool.sh
+          python3 tests/test_hubtool_install_binary.py dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hubtool-release
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/hubtool-v')
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hubtool-release
+          path: dist
+      - name: Create a separate draft and verify the uploaded files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --verify-tag --draft --latest=false --title "hubtool ${TAG#hubtool-v}" \
+            --notes "Rust hubtool for Windows x64 and Linux x64 (static musl). See README for setup. The Python fallback is included for this release." dist/*
+          gh api "repos/$GH_REPO/releases?per_page=100" | jq -e --arg tag "$TAG" '.[] | select(.draft and .tag_name == $tag)' > draft.json
+          mkdir check
+          for file in dist/*; do
+            name=${file#dist/}
+            id=$(jq -er --arg name "$name" '.assets[] | select(.name == $name) | .id' draft.json)
+            gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "check/$name"
+          done
+          jq -e '.assets | length == 6' draft.json
+          diff -r dist check
+          (cd check && sha256sum --strict --check SHA256SUMS)

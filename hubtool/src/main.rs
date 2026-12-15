@@ -131,6 +131,17 @@ impl App {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("hubtool {}", env!("CARGO_PKG_VERSION"));
+            return std::process::ExitCode::SUCCESS;
+        }
+        Some("--help" | "-h") => {
+            cli::usage(cli::HELP);
+            return std::process::ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
     let result = async {
         if args.first().is_some_and(|x| x == "preapprove") {
             return settings::preapprove(&args);

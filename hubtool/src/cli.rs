@@ -11,7 +11,7 @@ fn invalid(msg: &str) -> u8 {
     println!("{}", error(msg));
     2
 }
-const HELP:&str="[listen|register|unregister|send|react|list|fetch|history|message|threads|thread|hubs|addhub|drophub|set-token|defaulthub|preapprove] …  (no verb = MCP server on stdio)";
+pub const HELP:&str="[listen|register|unregister|send|react|list|fetch|history|message|threads|thread|hubs|addhub|drophub|set-token|defaulthub|preapprove] …  (no verb = MCP server on stdio)";
 fn arg(a: &[String], i: usize) -> &str {
     a.get(i).map_or("", String::as_str)
 }
