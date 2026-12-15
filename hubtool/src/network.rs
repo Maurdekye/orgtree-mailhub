@@ -245,9 +245,11 @@ impl App {
             hubs.push(a.clone());
             match self.join(p, &a).await {
                 Ok(_) => out["registered"] = json!(a),
-                Err(e) => out["warning"] = json!(format!(
+                Err(e) => {
+                    out["warning"] = json!(format!(
                     "{a} added but unreachable ({e}) — the listener registers there when it is up"
-                )),
+                ))
+                }
             }
         }
         if !r.is_empty() {

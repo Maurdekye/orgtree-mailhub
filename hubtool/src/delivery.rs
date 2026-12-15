@@ -32,25 +32,40 @@ fn line(m: &V, via: Option<&str>) -> String {
 #[cfg(windows)]
 fn alive(pid: u32) -> bool {
     use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        Foundation::{CloseHandle, STILL_ACTIVE},
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     };
-    // SAFETY: a non-null handle returned by OpenProcess is closed exactly once.
+    // OpenProcess can succeed after exit while a parent holds a handle.
+    // SAFETY: the query writes to a valid u32 and we close our handle once.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
             return false;
         }
+        let mut code = 0;
+        let running = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
         CloseHandle(handle);
-        true
+        running
     }
 }
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
     // SAFETY: signal zero only queries existence and permission.
-    pid <= i32::MAX as u32
-        && (unsafe { libc::kill(pid as i32, 0) } == 0
-            || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied)
+    if unsafe { libc::kill(pid as i32, 0) } != 0 {
+        return io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied;
+    }
+    // A zombie still has a PID. Linux stat's state follows the last ')' of
+    // the command name. Keep the existence check if procfs is unavailable.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) {
+        if let Some(end) = stat.iter().rposition(|&b| b == b')') {
+            return !matches!(stat.get(end + 2), Some(b'Z' | b'X' | b'x'));
+        }
+    }
+    true
 }
 
 enum Marker {
