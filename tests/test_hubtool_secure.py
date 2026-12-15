@@ -268,10 +268,170 @@ def test_secure_hub_token_storage_invite_redeem_and_register_errors() -> None:
         srv.shutdown()
 
 
+def test_invite_file_addhub_and_set_token() -> None:
+    if _BINARY:
+        print("  skip invite-file test against standalone binary")
+        return
+    expected_token = "mht1_file_member_token_1234567890abcdefghijk"
+    expected_invite = "mhi1_file_invite_code_123456"
+    expected_hub_id = "11111111-2222-3333-4444-555555555555"
+    redeem_calls: list[dict[str, Any]] = []
+
+    class FakeInviteHub(http.server.BaseHTTPRequestHandler):
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/healthz":
+                self._send_json(200, {
+                    "ok": True,
+                    "name": "file-hub",
+                    "hub_id": expected_hub_id,
+                    "version": "2.10.1",
+                    "secure": True,
+                    "features": ["secure_hubs", "client_kinds"],
+                })
+                return
+            self._send_json(404, {"detail": "Not Found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+            if self.path == "/api/tokens/redeem":
+                redeem_calls.append(body)
+                if body.get("invite") == expected_invite:
+                    self._send_json(201, {
+                        "id": "tok_file0123456789",
+                        "token": expected_token,
+                        "token_hint": expected_token[:9],
+                        "label": body.get("label") or "hubtool",
+                        "kind": "member",
+                        "expires_at": None,
+                    })
+                else:
+                    self._send_json(403, {"detail": "invalid invite code", "code": "invite_invalid"})
+                return
+            if self.path == "/api/register":
+                if self.headers.get("X-Hub-Token") == expected_token:
+                    self._send_json(200, {"ok": True, "name": "file-hub", "roster": []})
+                else:
+                    self._send_json(403, {"detail": "access token required", "code": "hub_token_required"})
+                return
+            self._send_json(404, {"detail": "Not Found"})
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    srv, hub_url = _start_server(FakeInviteHub)
+    try:
+        hubtool._ident("file-bot")
+        hubtool._ident("file-bot2")
+
+        # 1. Canonical .mailhub-invite with hubs -> addhub <name> --invite-file <path> (no address arg needed).
+        inv_path = os.path.join(_TMP, "join.mailhub-invite")
+        with open(inv_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "format": "orgtree-mailhub-invite",
+                "version": 1,
+                "hubs": [hub_url],
+                "invite": expected_invite,
+                "hub_name": "file-hub",
+                "hub_id": expected_hub_id,
+                "label": "Bot",
+            }, fh)
+
+        # Unknown profile refuses BEFORE calling /api/tokens/redeem (does not spend invite).
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        sys.stdout = buf
+        try:
+            rc_missing = hubtool.cli(["addhub", "no-such-bot", "--invite-file", inv_path])
+        finally:
+            sys.stdout = old_stdout
+        assert rc_missing == 1 and len(redeem_calls) == 0, f"unknown profile must fail before redeem: {rc_missing} {redeem_calls}"
+
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        sys.stdout = buf
+        try:
+            rc = hubtool.cli(["addhub", "file-bot", "--invite-file", inv_path])
+        finally:
+            sys.stdout = old_stdout
+        out_str = buf.getvalue()
+        assert rc == 0, f"addhub --invite-file failed ({rc}): {out_str}"
+        assert expected_token not in out_str and expected_invite not in out_str, f"leaked secret: {out_str}"
+        con = sqlite3.connect(os.path.join(hubtool._ID_DIR, "clients.sqlite3"))
+        row = con.execute(
+            "SELECT token FROM hub_tokens WHERE name = ? AND address = ?",
+            ("file-bot", hub_url),
+        ).fetchone()
+        con.close()
+        assert row is not None and row[0] == expected_token, f"expected stored token, got {row}"
+        print("  ok   addhub --invite-file adds hub and stores token without typing address")
+
+        # 2. hub_id mismatch refuses BEFORE calling POST /api/tokens/redeem.
+        calls_before = len(redeem_calls)
+        wrong_id_path = os.path.join(_TMP, "wrong-id.mailhub-invite")
+        with open(wrong_id_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "format": "orgtree-mailhub-invite",
+                "version": 1,
+                "hubs": [hub_url],
+                "invite": expected_invite,
+                "hub_id": "99999999-9999-9999-9999-999999999999",
+            }, fh)
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        sys.stdout = buf
+        try:
+            rc = hubtool.cli(["set-token", "file-bot", hub_url, "--invite-file", wrong_id_path])
+        finally:
+            sys.stdout = old_stdout
+        assert rc == 1, f"hub_id mismatch must fail (1), got {rc}: {buf.getvalue()}"
+        assert len(redeem_calls) == calls_before, "hub_id mismatch must not call /api/tokens/redeem!"
+        print("  ok   hub_id mismatch refuses before spending invite")
+
+        # 3. Address-less file (no hubs, no hub_id) works with explicit <address>, fails cleanly without <address>.
+        addrless_path = os.path.join(_TMP, "addrless.mailhub-invite")
+        with open(addrless_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "format": "orgtree-mailhub-invite",
+                "version": 1,
+                "invite": expected_invite,
+                "label": "No address",
+            }, fh)
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        sys.stdout = buf
+        try:
+            rc_no_addr = hubtool.cli(["addhub", "file-bot2", "--invite-file", addrless_path])
+        finally:
+            sys.stdout = old_stdout
+        assert rc_no_addr == 2, f"address-less addhub without <address> must exit 2, got {rc_no_addr}: {buf.getvalue()}"
+
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        sys.stdout = buf
+        try:
+            rc_with_addr = hubtool.cli(["addhub", "file-bot2", hub_url, "--invite-file", addrless_path])
+        finally:
+            sys.stdout = old_stdout
+        assert rc_with_addr == 0, f"address-less addhub with explicit <address> failed ({rc_with_addr}): {buf.getvalue()}"
+        print("  ok   address-less .mailhub-invite requires explicit address and redeems cleanly")
+    finally:
+        srv.shutdown()
+
+
 def main() -> None:
     try:
         test_redirect_refused_without_forwarding_headers()
         test_secure_hub_token_storage_invite_redeem_and_register_errors()
+        test_invite_file_addhub_and_set_token()
         print("ALL HUBTOOL SECURE-HUB CHECKS PASSED")
     finally:
         shutil.rmtree(_TMP, ignore_errors=True)
