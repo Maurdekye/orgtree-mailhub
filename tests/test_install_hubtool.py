@@ -108,8 +108,11 @@ def _powershell_parses():
 
 def _readme_names_the_released_urls():
     readme = read("README.md")
+    version = read("hubtool/Cargo.toml").split('version = "')[1].split('"')[0]
+    pinned = RELEASE.replace("latest/download", f"download/hubtool-v{version}")
     for name in assets.INSTALLERS:
-        assert f"{RELEASE}/{name}" in readme, f"README lacks {RELEASE}/{name}"
+        assert f"{pinned}/{name}" in readme, f"README lacks {pinned}/{name}"
+        assert pinned.replace(f"hubtool-v{version}", "@TAG@") in read("hubtool/" + name)
     for name in assets.INSTALLERS:
         assert RELEASE in read(name), f"{name} does not download from {RELEASE}"
 
