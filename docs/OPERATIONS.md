@@ -179,13 +179,25 @@ an optional **hub-level admission layer** orthogonal to per-identity
     HTML shell only; data comes from `/ui/data` and `/ui/messages`), and
     `POST /api/tokens/redeem` (invite redemption) never require `X-Hub-Token`.
     All gated routes have **no loopback exemption**.
-- **First-time client join with an invite (`POST /api/tokens/redeem`):**
-  1. Mint a short-lived invite code (`mhi1_...`) on the hub via CLI
-     (`invite create`, below).
-  2. The client posts `{"invite": "mhi1_...", "label": "..."}` (`label` is
-     optional and defaults to the invite's label) to `POST /api/tokens/redeem`
-     with no `X-Hub-Token` header. This works both while `HUB_SECURE=1` and
-     while `HUB_SECURE=0` (for staged pre-enrollment).
+- **First-time client join with an invite file (`.mailhub-invite`, v2.10.1):**
+  1. Mint a shareable `.mailhub-invite` file on the hub via CLI (`invite create`,
+     below). By default `invite create` writes a `.mailhub-invite` file (UTF-8
+     JSON, `format: "orgtree-mailhub-invite"`, `version: 1`, `0600` on POSIX)
+     and prints only a non-secret summary to stdout — never echoing `mhi1_` to
+     terminal scrollback. Pass `--hub <url>` (repeatable) or set
+     `HUB_PUBLIC_ADVERTISE` to embed reachable hub address(es); omit both (or
+     pass `--no-hub`) to create an address-less invite file that the recipient
+     can try against any hub address they enter. Use `--out <path>` (with
+     optional `--force`) or `--out -` to stream the file to stdout from a
+     container (`kubectl exec ... -- orgtree-mailhub invite create ... --out -
+     > invite.mailhub-invite`).
+  2. Hand the `.mailhub-invite` file to the recipient over a private channel.
+     Orgtree (4.13.0+) and Hubchat (1.8.1+) accept it directly (double-click,
+     in-app import, or drag-and-drop), probe `GET /healthz`, check `hub_id` if
+     present in the file, and post `{"invite": "mhi1_...", "label": "..."}`
+     (`label` is optional and defaults to the invite's label) to
+     `POST /api/tokens/redeem` with no `X-Hub-Token` header. This works both
+     while `HUB_SECURE=1` and while `HUB_SECURE=0` (for staged pre-enrollment).
   3. The hub atomically consumes one invite use and returns `201 Created`
      (`Cache-Control: no-store`) with `{id, token, token_hint, label, kind:
      "member", expires_at}`. Invalid/revoked, exhausted, or expired invites
@@ -200,24 +212,29 @@ an optional **hub-level admission layer** orthogonal to per-identity
      browser clients (which cannot set WebSocket upgrade headers) send it in
      the second subprotocol entry `Sec-WebSocket-Protocol:
      orgtree-hub-stream.1, orgtree-hub-token.<tok>`.
-- **CLI-only administration:** tokens and short-lived invite codes are managed
-  exclusively through `orgtree-mailhub` CLI (never over network HTTP; pass
-  every option and value as two separate arguments `--opt value`, not
-  `--opt=value`):
+- **CLI-only administration:** tokens and invites are managed exclusively
+  through `orgtree-mailhub` CLI (never over network HTTP; pass every option and
+  value as two separate arguments `--opt value`, not `--opt=value`):
   ```bash
   docker compose exec mailhub orgtree-mailhub token create --label "Desktop" --kind member --json
   docker compose exec mailhub orgtree-mailhub token create --label "Ops View" --kind operator --json
   docker compose exec mailhub orgtree-mailhub token list --json
   docker compose exec mailhub orgtree-mailhub token revoke <tok_id> --json
 
-  docker compose exec mailhub orgtree-mailhub invite create --label "Phone" --uses 1 --expires 10m --json
+  # Shareable .mailhub-invite file (default and canonical way to share invites):
+  docker compose exec mailhub orgtree-mailhub invite create --label "Phone" --hub https://hub.example.com --out - > phone.mailhub-invite
+  # Address-less .mailhub-invite file (recipient enters the hub address when opening):
+  docker compose exec mailhub orgtree-mailhub invite create --label "Phone" --no-hub --out - > phone.mailhub-invite
+  # Machine-readable admin output for scripts only (writes no file unless --out PATH is also given):
+  docker compose exec mailhub orgtree-mailhub invite create --label "Script" --uses 1 --expires 10m --json
   docker compose exec mailhub orgtree-mailhub invite list --json
   docker compose exec mailhub orgtree-mailhub invite revoke <inv_id> --json
   ```
   Optional flags: add `--expires 90d` (duration or RFC 3339 timestamp) to
-  `token create`, add `--token-ttl 90d` to `invite create` to cap redeemed
-  tokens' lifetime, and add `--all` to `token list` or `invite list` to include
-  revoked and expired rows.
+  `token create` or `invite create`, add `--uses N` and `--token-ttl 90d` to
+  `invite create` to cap uses or redeemed tokens' lifetime, add `--out PATH`
+  (with `--force` to overwrite) when writing directly to disk, and add `--all`
+  to `token list` or `invite list` to include revoked and expired rows.
 - **Staged rollout:** mint tokens/invites and configure your clients *while
   `HUB_SECURE=0`* (tokens are already validated by `GET /healthz` and recorded
   on push subscriptions), then flip `"secure": true` in `runtime.json` or set
@@ -244,13 +261,20 @@ an optional **hub-level admission layer** orthogonal to per-identity
     hubtool set-token <name> <address> --token-stdin
     hubtool set-token <name> <address>
 
-    # Redeem a short-lived invite (mhi1_...) via POST /api/tokens/redeem and store the minted token
+    # Redeem a .mailhub-invite file and store the minted token (hubtool.py)
+    hubtool set-token <name> <address> --invite-file /path/to/invite.mailhub-invite
+
+    # Redeem a short-lived invite (mhi1_...) from stdin via POST /api/tokens/redeem
     hubtool set-token <name> <address> --invite-stdin
 
     # Clear a stored token
     hubtool set-token <name> <address> --clear
 
-    # Add an extra hub and attach a token or redeem an invite in one command
+    # Add an extra hub from a .mailhub-invite file (omit <address> if the file includes hubs)
+    hubtool addhub <name> --invite-file /path/to/invite.mailhub-invite
+    hubtool addhub <name> <address> --invite-file /path/to/invite.mailhub-invite
+
+    # Add an extra hub and attach a token or redeem an invite from stdin
     hubtool addhub <name> <address> --token-stdin
     hubtool addhub <name> <address> --invite-stdin
     ```

@@ -2135,3 +2135,14 @@ runtime config file is malformed).
     an active `member` token id.
 - **Schema 26** is additive (`access_tokens`, `access_invites`, nullable
   `device_push.admitted_by_token_id`, nullable `identities.created_by_token_id`).
+- **Shareable `.mailhub-invite` files (v2.10.1, no wire/schema change)**:
+  `orgtree-mailhub invite create` writes a UTF-8 JSON `.mailhub-invite` file
+  (<= 16 KiB, `0600` on POSIX) by default (`format: "orgtree-mailhub-invite"`,
+  `version: 1`, `invite: "mhi1_..."`, optional `hubs` array of up to 8
+  `http://`/`https://` URLs populated from repeatable `--hub` or
+  `HUB_PUBLIC_ADVERTISE` unless `--no-hub` is passed, optional `hub_name` when
+  `HUB_NAME` is explicitly set, `hub_id` from `hub_meta`, `label`, and
+  `expires_at`). Minting never requires an address; `--out <path|->` (with
+  `--force`) controls output destination, and `--json` remains the scripting
+  mode without creating a file. `orgtree-mailhub-client::InviteFile` parses
+  both v1 `.mailhub-invite` files and legacy 2.10.0 admin JSON output.

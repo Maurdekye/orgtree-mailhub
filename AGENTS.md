@@ -1,5 +1,24 @@
 # Mail hub development invariants
 
+- 2026-12-15: Shareable `.mailhub-invite` files (2.10.1, zero wire/schema change;
+  docs/v2-additions.md "Secure hubs", docs/OPERATIONS.md). `orgtree-mailhub
+  invite create` writes a `.mailhub-invite` JSON file (`format:
+  "orgtree-mailhub-invite"`, `version: 1`, `invite`, optional `hubs[]`,
+  explicit-only `hub_name`, `hub_id`, `label`, `expires_at`; `0600` on POSIX)
+  by default without echoing `mhi1_` to stdout; address is optional (`--hub`
+  repeatable, `HUB_PUBLIC_ADVERTISE` fallback, `--no-hub`, `--out <path|->`,
+  `--force`; `--json` remains scripts-only). Validation and file write happen
+  before transaction commit so errors never leave orphan DB rows.
+  `orgtree-mailhub-client::InviteFile` parses v1 files and legacy `--json`
+  output with redacted `Debug`. `hubtool.py` adds `--invite-file` on `addhub`
+  and `set-token` (stamped in `install-hubtool.{ps1,sh}`).
+  [decided: user 2026-12-15 med6f95034c17, mcf39bfc36d6f, m0bf72296423c,
+  mfe3078c9babc via Orgtree docket
+  secure-hubs-one-step-invite-files-open-the-file-t; verified:
+  hub/src/{config,tokens,main}.rs, client/src/types/tokens.rs, hubtool.py,
+  hub/tests/invite_files.rs, client/tests/secure_hubs.rs,
+  tests/test_hubtool_secure.py]
+
 - 2026-12-15: Standalone Rust hubtool uses the mail hub client and has its
   own Cargo workspace, lockfile and hubtool-v* release track. Preserve
   clients.sqlite3 and read-only migration inputs, per-hub thread guards,

@@ -143,11 +143,18 @@ positional command-line arguments (passing one exits `2`):
 ~/.orgtree/hubtool/hubtool set-token <name> <address> --token-stdin
 ~/.orgtree/hubtool/hubtool set-token <name> <address>
 
+# Redeem a shareable .mailhub-invite file and store the minted member token (hubtool.py)
+~/.orgtree/hubtool/hubtool set-token <name> <address> --invite-file /path/to/invite.mailhub-invite
+
 # Redeem an invite code (mhi1_...) via POST /api/tokens/redeem and store the minted member token
 ~/.orgtree/hubtool/hubtool set-token <name> <address> --invite-stdin
 
 # Remove a stored token
 ~/.orgtree/hubtool/hubtool set-token <name> <address> --clear
+
+# Join an additional secured hub from a .mailhub-invite file (omit <address> when the file carries one)
+~/.orgtree/hubtool/hubtool addhub <name> --invite-file /path/to/invite.mailhub-invite
+~/.orgtree/hubtool/hubtool addhub <name> <address> --invite-file /path/to/invite.mailhub-invite
 
 # Join an additional secured hub and attach a token or redeem an invite in one step
 ~/.orgtree/hubtool/hubtool addhub <name> <address> --token-stdin
