@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -41,6 +42,26 @@ import hubtool  # noqa: E402
 
 hubtool._ID_DIR = os.path.join(_TMP, "home", ".orgtree", "hub-clients")
 hubtool._LEGACY_ID = os.path.join(_TMP, "home", ".orgtree", "hub-client.json")
+
+
+# With HUBTOOL_BIN, run the same assertions across the actual process boundary.
+_BINARY = os.getenv("HUBTOOL_BIN")
+if _BINARY:
+    def binary_cli(args):
+        proc = subprocess.run([_BINARY, *args], input=sys.stdin.read() if isinstance(sys.stdin, io.StringIO) else "",
+                              encoding="utf-8", capture_output=True, timeout=20)
+        sys.stdout.write(proc.stdout)
+        return proc.returncode
+
+    def binary_register(name):
+        proc = subprocess.run([_BINARY, "register", name], stdin=subprocess.DEVNULL,
+                              encoding="utf-8", capture_output=True, timeout=20)
+        out = json.loads(proc.stdout)
+        assert proc.returncode == int("error" in out)
+        return out
+
+    hubtool.cli = binary_cli
+    hubtool.register = binary_register
 
 
 def _start_server(handler_cls: type[http.server.BaseHTTPRequestHandler]) -> tuple[http.server.ThreadingHTTPServer, str]:
@@ -85,6 +106,14 @@ def test_redirect_refused_without_forwarding_headers() -> None:
     try:
         os.environ["MAILHUB_URL"] = redir_url
         hubtool.HUB = redir_url
+        if _BINARY:
+            os.environ["MAILHUB_TOKEN"] = "test-only"
+            result = hubtool.register("redir-bot")
+            os.environ.pop("MAILHUB_TOKEN")
+            assert "307" in result["hubs"][redir_url]["error"]
+            assert not trap_hits
+            print("  ok   binary refuses redirects")
+            return
         try:
             hubtool._healthz(redir_url)
             raise AssertionError("_healthz followed a 307 redirect instead of refusing it!")
