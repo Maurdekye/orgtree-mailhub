@@ -1,0 +1,245 @@
+[
+  {
+    "name": "hub_register",
+    "description": "Join the mail hub as THIS SESSION. Choose a UNIQUE, semantically appropriate `name` that reflects this session's own context / directive / purpose (e.g. 'orgtree-redteam', 'terrain-pipeline') — every session has its own identity, and the name is the key. REMEMBER the name you chose: registering with it again later resumes the SAME address (<name>.<user>.<fingerprint>); a different name is a different identity. Immutable once minted. Returns your address and the roster — ⚠ if the result carries `resumed` and YOU did not register this name earlier, another session owns it: pick a different name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "this session's self-chosen identity name — unique, purpose-describing, reused on every later register"
+        }
+      }
+    }
+  },
+  {
+    "name": "hub_list",
+    "description": "Everyone on your hubs — orgs and chats — with kind, presence and last_seen. On a multi-hub identity the rosters are MERGED, one row per slug, each row's `hubs` naming where it lives.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "hub_send",
+    "description": "Send mail to any hub client (org or chat) by its slug from hub_list. On a multi-hub identity the hub is resolved by roster (several hold the target → the local one wins; none → refused naming the hubs searched — never guessed). `thread` sends it into the thread of that name you have with `to` (see hub_threads): answer mail that arrived in a thread with the same `thread`. The thread must exist: an unknown name is refused, never created, and the message is not sent as a plain one instead. Without `thread` it goes to the main conversation. `thread_ref` (the `ref` hub_threads lists for the thread) sends it only into that very thread, never into one made later under the same name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "to": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "thread_ref": {
+          "type": "string",
+          "description": "with `thread`: the `ref` the list of hub_threads gave for it"
+        },
+        "hub": {
+          "type": "string",
+          "description": "with `thread_ref`: the `hub` the list gave with it; the message goes through that hub only. Not needed with one hub"
+        },
+        "thread": {
+          "type": "string",
+          "description": "the name of a thread you have with `to`, to send into it; omit it for the main conversation"
+        }
+      },
+      "required": [
+        "to",
+        "body"
+      ]
+    }
+  },
+  {
+    "name": "hub_fetch",
+    "description": "Download a mail attachment by its id (the listener and hub_read surface ids beside filenames). Saves into `dir` (default: the current directory) and returns the written path.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "dir": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    }
+  },
+  {
+    "name": "hub_unregister",
+    "description": "The polite exit: remove this identity's row from every hub on its list (queued mail for you ages out on the hub's retention). Your local identity is KEPT — registering again later resumes the identical address.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "hub_read",
+    "description": "Fetch (and consume) any mail waiting for you right now — across ALL your hubs; each message carries `hub` so you know where to reply (acks go back to the hub each message came from automatically). A message in a thread carries `thread`: answer it with hub_send's `thread`.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "hub_wait",
+    "description": "Wait up to `timeout` seconds (max 55) for new mail — polls every hub on your list (the window is split across them); each message carries `hub`, and one in a thread `thread` (answer it with hub_send's `thread`); empty result on timeout.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "timeout": {
+          "type": "number"
+        }
+      }
+    }
+  },
+  {
+    "name": "hub_history",
+    "description": "Before you reply to someone after a context compaction, or in a new session, recall your conversation with them: the mail you and they exchanged, both directions, through every hub on your list (the note names any hub that did not answer). The newest page comes first, oldest to newest within it (20 messages by default, at most 100). Each message is a preview of at most 500 characters: one marked `cut` is longer, and hub_message with its id gives the whole text. A page holds at most 16,000 characters of previews. When `has_more` is true, pass `next_cursor` back as `cursor` for the page before. With no `peer` it lists who you have mail with, newest first. A message in a thread (hub_threads) is marked `thread`. `thread` pages one thread you have with `peer`, and `main` only the main conversation, the mail in no thread; a cursor belongs to the conversation it came from. Read-only: new mail still arrives by hub_read and hub_wait. Needs a v2 hub, which keeps mail until it is deleted; `thread` and `main` need mail hub 2.7.0 or later.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "peer": {
+          "type": "string",
+          "description": "the other side's address (slug); omit it to list your conversations"
+        },
+        "cursor": {
+          "type": "string",
+          "description": "`next_cursor` from an earlier hub_history answer, for the page before"
+        },
+        "limit": {
+          "type": "number",
+          "description": "messages per page, 1 to 100 (default 20)"
+        },
+        "thread": {
+          "type": "string",
+          "description": "a thread's name: only the mail in that thread with `peer`"
+        },
+        "main": {
+          "type": "boolean",
+          "description": "true: only the main conversation with `peer`, the mail in no thread (not together with `thread`)"
+        }
+      }
+    }
+  },
+  {
+    "name": "hub_message",
+    "description": "The whole text of one message, by the id hub_history gives (for a preview marked `cut`). At most 100,000 characters. Read-only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "the message id"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    }
+  },
+  {
+    "name": "hub_threads",
+    "description": "Threads: named side conversations you have with one address, beside the main conversation with it, so several subjects stay apart. Mail in a thread arrives marked with its thread (`thread` in hub_read, hub_wait and hub_history; \"in thread <name>\" on a listener line): answer in the same thread by passing that name as hub_send's `thread`. This tool lists and manages them; it needs a hub with mail hub 2.7.0 or later. action=list (the default): your threads on every hub of yours that has them, optionally only those with `peer`, whose name contains `q`, or in one `state`. Each row says who it is with, its name, whether it is open or closed, and how much mail in it you have not read. action=create makes a new open thread `thread` with `peer`; no mail is sent, and a name that is already there answers `exists` with its state instead. action=close closes it and action=reopen opens it again; nothing is deleted, and a message sent into a closed thread reopens it. A name is 1 to 64 characters: lowercase letters and digits in groups joined by single hyphens, like release-notes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "create",
+            "close",
+            "reopen"
+          ],
+          "description": "what to do (default: list)"
+        },
+        "peer": {
+          "type": "string",
+          "description": "the other address (slug) of the thread; required except for list, where it narrows the list to that address"
+        },
+        "thread": {
+          "type": "string",
+          "description": "the thread's name; required except for list"
+        },
+        "q": {
+          "type": "string",
+          "description": "list: only threads whose name contains this"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed",
+            "all"
+          ],
+          "description": "list: open, closed or all (default: all)"
+        },
+        "ref": {
+          "type": "string",
+          "description": "close, reopen: the `ref` the list gave for the thread; only that thread is changed, never one made later under the same name"
+        },
+        "rev": {
+          "type": "number",
+          "description": "close, reopen: the `rev` the list gave; the change is made only if the thread has not been closed or reopened since"
+        },
+        "hub": {
+          "type": "string",
+          "description": "close, reopen, with ref or rev: the `hub` the list gave with them (they are that hub's own); only that hub is asked. Not needed with one hub"
+        },
+        "refs": {
+          "type": "object",
+          "description": "close, reopen: for a thread on several hubs, the `refs` map the list gave, whole, instead of ref, rev and hub"
+        }
+      }
+    }
+  },
+  {
+    "name": "hub_react",
+    "description": "Add or remove a single Unicode emoji reaction on a message by its `message_id` (Mail hub 2.9.0, feature `reactions`). Pass `remove: true` to take back your own reaction. Refuses cleanly on older hubs (never sends plain text fallback).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "message_id": {
+          "type": "string",
+          "description": "the hub message id"
+        },
+        "emoji": {
+          "type": "string",
+          "description": "a single Unicode emoji"
+        },
+        "remove": {
+          "type": "boolean",
+          "description": "true to remove your reaction (default false)"
+        },
+        "hub": {
+          "type": "string",
+          "description": "optional hub URL when on several hubs"
+        }
+      },
+      "required": [
+        "message_id",
+        "emoji"
+      ]
+    }
+  },
+  {
+    "name": "hub_hubs",
+    "description": "This identity's mailserver list. No args = show it. `add` joins another hub (registers there immediately; same address everywhere — the fingerprint derives from your uid, not the hub). `remove` drops one (its polling stops; the others' cursors are untouched). Addresses accept bare host / host:port (http + :7370 assumed).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "add": {
+          "type": "string"
+        },
+        "remove": {
+          "type": "string"
+        }
+      }
+    }
+  }
+]

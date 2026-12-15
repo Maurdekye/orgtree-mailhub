@@ -24,6 +24,8 @@ pub mod tls;
 pub mod transfers;
 pub mod transport;
 pub mod types;
+#[cfg(not(target_arch = "wasm32"))]
+mod wire;
 
 pub use address::{HubAddress, DEFAULT_PORT, DISCOVERY_PORTS};
 pub use auth::{valid_slug, Auth, Identity, Secret, Slug};
