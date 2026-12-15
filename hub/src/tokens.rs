@@ -10,7 +10,9 @@
 //! in memory.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,11 @@ use crate::db::{self, Db};
 pub const HEADER_NAME: &str = "x-hub-token";
 pub const WS_TOKEN_PROTO_PREFIX: &str = "orgtree-hub-token.";
 pub const NOTIFY_CHANNEL: &str = "mailhub_tokens";
+
+pub const INVITE_FILE_FORMAT: &str = "orgtree-mailhub-invite";
+pub const INVITE_FILE_VERSION: u32 = 1;
+pub const INVITE_FILE_MAX_HUBS: usize = 8;
+pub const INVITE_FILE_MAX_URL_LEN: usize = 255;
 
 const LABEL_MAX_CHARS: usize = 120;
 const LAST_USED_DEBOUNCE: Duration = Duration::from_secs(60);
@@ -1244,14 +1251,14 @@ pub async fn cli_token(db: &Db, args: &[String]) -> Result<()> {
     }
 }
 
-pub async fn cli_invite(db: &Db, args: &[String]) -> Result<()> {
+pub async fn cli_invite(db: &Db, cfg: &Config, args: &[String]) -> Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
     match sub {
-        "create" => cli_invite_create(db, rest).await,
+        "create" => cli_invite_create(db, cfg, rest).await,
         "list" => cli_invite_list(db, rest).await,
         "revoke" => cli_invite_revoke(db, rest).await,
-        _ => bail!("usage: orgtree-mailhub invite <create --label LABEL [--uses N] [--expires DUR|ISO] [--token-ttl DUR] [--json] | list [--all] [--json] | revoke ID [--json]>"),
+        _ => bail!("usage: orgtree-mailhub invite <create --label LABEL [--hub URL]... [--no-hub] [--out PATH|-] [--force] [--uses N] [--expires DUR|ISO] [--token-ttl DUR] [--json] | list [--all] [--json] | revoke ID [--json]>"),
     }
 }
 
@@ -1451,11 +1458,105 @@ async fn cli_token_revoke(db: &Db, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn cli_invite_create(db: &Db, args: &[String]) -> Result<()> {
+fn validate_invite_hub_url(raw: &str, allow_bare_host_port: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("hub URL cannot be empty");
+    }
+    if trimmed.len() > INVITE_FILE_MAX_URL_LEN {
+        bail!("hub URL must be at most {INVITE_FILE_MAX_URL_LEN} characters");
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        bail!("hub URL must not contain whitespace or control characters");
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if allow_bare_host_port {
+        format!("http://{trimmed}")
+    } else {
+        bail!("--hub URL must start with http:// or https://, got {trimmed:?}");
+    };
+    let parsed = reqwest::Url::parse(&candidate)
+        .with_context(|| format!("invalid hub URL {trimmed:?}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("hub URL scheme must be http or https, got {:?}", parsed.scheme());
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        bail!("hub URL has no host: {trimmed:?}");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("hub URL must not contain embedded credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("hub URL must not contain a query string or fragment");
+    }
+    let normalized = parsed.as_str().trim_end_matches('/').to_string();
+    if normalized.len() > INVITE_FILE_MAX_URL_LEN {
+        bail!("hub URL must be at most {INVITE_FILE_MAX_URL_LEN} characters");
+    }
+    Ok(normalized)
+}
+
+fn default_invite_filename(label: &str, id: &str) -> PathBuf {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let short_id = &id[..id.len().min(12)];
+    if slug.is_empty() {
+        PathBuf::from(format!("{short_id}.mailhub-invite"))
+    } else {
+        PathBuf::from(format!("{slug}-{short_id}.mailhub-invite"))
+    }
+}
+
+fn write_secret_invite_file(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if force {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("could not write invite file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    f.write_all(bytes)
+        .and_then(|()| f.flush())
+        .with_context(|| format!("could not write invite file {}", path.display()))?;
+    Ok(())
+}
+
+async fn cli_invite_create(db: &Db, cfg: &Config, args: &[String]) -> Result<()> {
     let mut label: Option<String> = None;
     let mut max_uses: i32 = 1;
     let mut expires_raw: Option<String> = None;
     let mut token_ttl_raw: Option<String> = None;
+    let mut raw_hubs: Vec<String> = Vec::new();
+    let mut no_hub = false;
+    let mut out_arg: Option<String> = None;
+    let mut force = false;
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
@@ -1480,10 +1581,26 @@ async fn cli_invite_create(db: &Db, args: &[String]) -> Result<()> {
                 i += 1;
                 token_ttl_raw = Some(args.get(i).ok_or_else(|| anyhow!("--token-ttl requires a duration"))?.clone());
             }
+            "--hub" => {
+                i += 1;
+                raw_hubs.push(args.get(i).ok_or_else(|| anyhow!("--hub requires a URL"))?.clone());
+            }
+            "--no-hub" => no_hub = true,
+            "--out" => {
+                i += 1;
+                out_arg = Some(args.get(i).ok_or_else(|| anyhow!("--out requires a file path or '-'"))?.clone());
+            }
+            "--force" => force = true,
             "--json" => as_json = true,
             other => bail!("unknown option {other:?} for invite create"),
         }
         i += 1;
+    }
+    if no_hub && !raw_hubs.is_empty() {
+        bail!("--hub and --no-hub cannot be combined");
+    }
+    if as_json && out_arg.as_deref() == Some("-") {
+        bail!("--json and --out - cannot both write to stdout");
     }
     let label = validate_label(label.as_deref().ok_or_else(|| anyhow!("--label is required"))?)
         .map_err(|e| anyhow!("{e}"))?;
@@ -1496,7 +1613,80 @@ async fn cli_invite_create(db: &Db, args: &[String]) -> Result<()> {
         Some(ref d) => Some(parse_duration_secs(d)?),
         None => None,
     };
+
+    let mut hubs: Vec<String> = Vec::new();
+    for raw in &raw_hubs {
+        let u = validate_invite_hub_url(raw, false)?;
+        if !hubs.contains(&u) {
+            if hubs.len() >= INVITE_FILE_MAX_HUBS {
+                bail!("at most {INVITE_FILE_MAX_HUBS} --hub URLs are allowed");
+            }
+            hubs.push(u);
+        }
+    }
+    if hubs.is_empty() && !no_hub {
+        if let Some(adv) = cfg.public_advertise.as_deref() {
+            hubs.push(validate_invite_hub_url(adv, true)?);
+        }
+    }
+
     let (id, raw_invite, hash) = mint_invite_material()?;
+
+    // Determine output destination & validate before writing to PostgreSQL so
+    // bad paths or existing files without --force never leave orphan invites.
+    enum OutputMode {
+        JsonOnly,
+        StdoutInviteFile,
+        File { path: PathBuf, also_json: bool },
+    }
+    let mode = match out_arg.as_deref() {
+        Some("-") => OutputMode::StdoutInviteFile,
+        Some(p) => {
+            if p.is_empty() {
+                bail!("--out path cannot be empty");
+            }
+            OutputMode::File { path: PathBuf::from(p), also_json: as_json }
+        }
+        None if as_json => OutputMode::JsonOnly,
+        None => OutputMode::File { path: default_invite_filename(&label, &id), also_json: false },
+    };
+
+    if let OutputMode::File { ref path, .. } = mode {
+        if path.is_dir() {
+            bail!("{} is a directory; pass a file path to --out", path.display());
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                bail!("parent directory {} does not exist", parent.display());
+            }
+        }
+        if !force && path.exists() {
+            bail!("{} already exists (pass --force to overwrite)", path.display());
+        }
+    }
+
+    let invite_file_bytes = match mode {
+        OutputMode::JsonOnly => None,
+        OutputMode::StdoutInviteFile | OutputMode::File { .. } => {
+            let hub_id = ensure_hub_id(db).await?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("format".into(), json!(INVITE_FILE_FORMAT));
+            obj.insert("version".into(), json!(INVITE_FILE_VERSION));
+            if !hubs.is_empty() {
+                obj.insert("hubs".into(), json!(hubs));
+            }
+            obj.insert("invite".into(), json!(raw_invite));
+            if cfg.hub_name_explicit {
+                obj.insert("hub_name".into(), json!(cfg.hub_name));
+            }
+            obj.insert("hub_id".into(), json!(hub_id));
+            obj.insert("label".into(), json!(label));
+            obj.insert("expires_at".into(), json!(clock::iso(expires_at)));
+            let mut s = serde_json::to_string_pretty(&Value::Object(obj))?;
+            s.push('\n');
+            Some(s)
+        }
+    };
 
     let mut c = db.get().await?;
     let tx = c.transaction().await?;
@@ -1508,29 +1698,76 @@ async fn cli_invite_create(db: &Db, args: &[String]) -> Result<()> {
     )
     .await?;
     db::execute(&tx, "SELECT pg_notify($1, 'changed')", &[&NOTIFY_CHANNEL]).await?;
-    tx.commit().await?;
 
-    if as_json {
-        println!(
-            "{}",
-            json!({
-                "id": id,
-                "invite": raw_invite,
-                "label": label,
-                "kind": "member",
-                "max_uses": max_uses,
-                "uses": 0,
-                "token_ttl_secs": token_ttl_secs,
-                "created_at": clock::iso(now),
-                "expires_at": clock::iso(expires_at),
-            })
-        );
-    } else {
-        println!("id:         {id}");
-        println!("label:      {label}");
-        println!("uses:       0/{max_uses}");
-        println!("expires_at: {}", clock::iso(expires_at));
-        println!("invite:     {raw_invite}");
+    let mut created_path: Option<PathBuf> = None;
+    if let OutputMode::File { ref path, .. } = mode {
+        let existed = path.exists();
+        if let Err(e) = write_secret_invite_file(path, invite_file_bytes.as_deref().unwrap_or("").as_bytes(), force) {
+            drop(tx);
+            return Err(e);
+        }
+        if !existed {
+            created_path = Some(path.clone());
+        }
+    }
+
+    if let Err(e) = tx.commit().await {
+        if let Some(p) = created_path {
+            let _ = std::fs::remove_file(p);
+        }
+        return Err(e.into());
+    }
+
+    match mode {
+        OutputMode::StdoutInviteFile => {
+            print!("{}", invite_file_bytes.as_deref().unwrap_or(""));
+        }
+        OutputMode::JsonOnly => {
+            println!(
+                "{}",
+                json!({
+                    "id": id,
+                    "invite": raw_invite,
+                    "label": label,
+                    "kind": "member",
+                    "max_uses": max_uses,
+                    "uses": 0,
+                    "token_ttl_secs": token_ttl_secs,
+                    "created_at": clock::iso(now),
+                    "expires_at": clock::iso(expires_at),
+                })
+            );
+        }
+        OutputMode::File { path, also_json } => {
+            if also_json {
+                println!(
+                    "{}",
+                    json!({
+                        "id": id,
+                        "invite": raw_invite,
+                        "label": label,
+                        "kind": "member",
+                        "max_uses": max_uses,
+                        "uses": 0,
+                        "token_ttl_secs": token_ttl_secs,
+                        "created_at": clock::iso(now),
+                        "expires_at": clock::iso(expires_at),
+                        "file": path.display().to_string(),
+                    })
+                );
+            } else {
+                println!("wrote:      {}", path.display());
+                println!("id:         {id}");
+                println!("label:      {label}");
+                println!("uses:       0/{max_uses}");
+                println!("expires_at: {}", clock::iso(expires_at));
+                if hubs.is_empty() {
+                    println!("hubs:       (none — recipient enters the hub address when opening)");
+                } else {
+                    println!("hubs:       {}", hubs.join(", "));
+                }
+            }
+        }
     }
     Ok(())
 }

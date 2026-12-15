@@ -15,6 +15,8 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Config {
     pub hub_name: String,
+    /// True when `HUB_NAME` was explicitly configured (false when falling back to hostname).
+    pub hub_name_explicit: bool,
     pub port: u16,
     pub bind: String,
     pub public: bool,
@@ -199,15 +201,11 @@ impl Config {
             Some(v) => anyhow::bail!("HUB_SECURE must be 0, 1, false, or true, got {v:?}"),
         };
         let token_reconcile_ms = token_reconcile_ms(get("HUB_TOKEN_RECONCILE_MS"));
+        let raw_hub_name = py_strip(get("HUB_NAME").unwrap_or("")).to_string();
+        let hub_name_explicit = !raw_hub_name.is_empty();
         Ok(Config {
-            hub_name: {
-                let n = py_strip(get("HUB_NAME").unwrap_or("")).to_string();
-                if n.is_empty() {
-                    hostname()
-                } else {
-                    n
-                }
-            },
+            hub_name: if hub_name_explicit { raw_hub_name } else { hostname() },
+            hub_name_explicit,
             port,
             bind: stripped_or("HUB_BIND", "0.0.0.0"),
             public: !py_strip(get("HUB_PUBLIC").unwrap_or("")).is_empty(),

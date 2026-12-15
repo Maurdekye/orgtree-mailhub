@@ -102,7 +102,7 @@ fn main() -> ExitCode {
                 mailhub::log::init_tracing(cfg.verbose);
                 let db = mailhub::db::Db::new(&cfg)?;
                 db.migrate().await?;
-                mailhub::tokens::cli_invite(&db, &args[1..]).await
+                mailhub::tokens::cli_invite(&db, &cfg, &args[1..]).await
             }
             other => Err(anyhow::anyhow!("unknown command {other:?}\n{USAGE}")),
         }
