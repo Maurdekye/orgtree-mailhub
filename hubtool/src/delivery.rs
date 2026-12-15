@@ -59,14 +59,38 @@ enum Marker {
 }
 
 fn claim_marker(path: &std::path::Path) -> io::Result<Marker> {
-    let mut lock = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
-    let pid = fs::read_to_string(path)?.trim().parse::<u32>().unwrap_or(0);
-    if lock.try_lock().is_err() || pid > 0 && pid != std::process::id() && alive(pid) {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        // Windows byte-range locks also block the legacy Python PID reader.
+        // Allow other readers while keeping writers out for this handle's lifetime.
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let holder =
+        || -> io::Result<u32> { Ok(fs::read_to_string(path)?.trim().parse().unwrap_or(0)) };
+    let mut lock = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(windows)]
+        Err(e)
+            if e.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) =>
+        {
+            return Ok(Marker::Busy(holder()?))
+        }
+        Err(e) => return Err(e),
+    };
+    #[cfg(not(windows))]
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(Marker::Busy(holder()?)),
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    // A legacy listener closes the file immediately after writing its PID.
+    let pid = holder()?;
+    if pid > 0 && pid != std::process::id() && alive(pid) {
         return Ok(Marker::Busy(pid));
     }
     lock.set_len(0)?;
