@@ -55,6 +55,7 @@ concurrency:
 
 jobs:
   resolve:
+    if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'hubtool-v')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
