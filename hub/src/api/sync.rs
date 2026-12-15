@@ -1025,6 +1025,7 @@ pub async fn presence_loop(hub: Arc<Hub>) {
     loop {
         tokio::select! {
             _ = tick.tick() => {}
+            _ = hub.presence.check_presence() => {}
             _ = hub.shutdown.cancelled() => return,
         }
         hub.typing.sweep(Instant::now());
@@ -1577,6 +1578,92 @@ pub async fn presence(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         }
     }
     ok(out)
+}
+
+/// `POST /api/offline` (feature `offline`): graceful shutdown presence signal,
+/// symmetric across all client kinds. Accepts one or many `<slug>:<secret>`
+/// pairs in `X-Org-Auth` (with optional `{"slug": "..."}` or `{"slugs": [...]}`
+/// body filter; empty body or `{}` applies to every authenticated address).
+/// Clears the presence window and hang-up grace so contacts learn the address
+/// is offline immediately once no parked poll/sync remains, while stamping
+/// `identities.last_seen` for non-Invisible addresses.
+#[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
+pub async fn offline(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
+    let raw = super::read_limited(std::mem::take(&mut req.body), 64 * 1024).await?;
+    let body: serde_json::Map<String, Value> = if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_slice::<Value>(&raw) {
+            Ok(Value::Object(o)) => o,
+            _ => return refuse(StatusCode::BAD_REQUEST, "the request body must be a JSON object"),
+        }
+    };
+    let callers = authed_callers(hub, req).await?;
+    if callers.is_empty() {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
+    let mut owner_fps: std::collections::HashMap<String, String> = std::collections::HashMap::with_capacity(callers.len());
+    let mut authed_slugs: Vec<String> = Vec::with_capacity(callers.len());
+    for caller in callers {
+        if owner_fps.insert(caller.slug.clone(), caller.fingerprint).is_none() {
+            authed_slugs.push(caller.slug);
+        }
+    }
+    let has_slug = body.get("slug").is_some_and(|v| !v.is_null());
+    let has_slugs = body.get("slugs").is_some_and(|v| !v.is_null());
+    if has_slug && has_slugs {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "pass either slug or slugs, not both");
+    }
+    let mut target: Vec<String> = if has_slug {
+        match body.get("slug") {
+            Some(Value::String(s)) => {
+                if !owner_fps.contains_key(s) {
+                    return refuse(StatusCode::UNAUTHORIZED, "no valid credentials for that address");
+                }
+                vec![s.clone()]
+            }
+            _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "slug must be a string"),
+        }
+    } else if has_slugs {
+        match body.get("slugs") {
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let Some(s) = v.as_str() else {
+                        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "slugs must be an array of strings");
+                    };
+                    if !owner_fps.contains_key(s) {
+                        return refuse(StatusCode::UNAUTHORIZED, "no valid credentials for that address");
+                    }
+                    out.push(s.to_string());
+                }
+                out
+            }
+            _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "slugs must be an array of strings"),
+        }
+    } else {
+        authed_slugs
+    };
+    target.sort();
+    target.dedup();
+    if target.is_empty() {
+        return ok(json!({ "offline": [] }));
+    }
+    let c = hub.db.get().await?;
+    let live = super::mail::still_owned(&c, &target, &owner_fps).await?;
+    target.retain(|s| live.contains(s.as_str()));
+    if target.is_empty() {
+        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
+    }
+    let now = clock::now();
+    db::execute(
+        &c,
+        "UPDATE identities SET last_seen = $1 WHERE slug = ANY($2) AND status <> 'invisible'",
+        &[&now, &target],
+    )
+    .await?;
+    hub.presence.mark_offline(&target);
+    ok(json!({ "offline": target }))
 }
 
 /// How far apart an org's clock (`POST /api/presence {now}`) and the hub's

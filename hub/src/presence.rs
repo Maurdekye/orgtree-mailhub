@@ -76,6 +76,11 @@ pub const PRESENCE_WINDOW: Duration = Duration::from_secs(90);
 /// or retry, short enough that a stopped client shows as gone (v2.0.2)
 pub const HANG_UP_GRACE: Duration = Duration::from_secs(10);
 
+/// how long after `POST /api/offline` a closing parked poll or sync's drop
+/// skips `HANG_UP_GRACE` (handles the arrival-order race between the offline
+/// call and the dropped socket's TCP FIN; cleared immediately on reconnect).
+pub const OFFLINE_GRACE_SUPPRESS: Duration = Duration::from_secs(2);
+
 /// how long an address that uses `/api/devices/active` may go without one of
 /// its devices in use before it shows busy instead of online (user 2026-10-30
 /// 23:06Z, "say an hour"; v2.8.0 `client_kinds`: behavior-based for any kind
@@ -164,6 +169,10 @@ pub struct Slot {
     /// the same clock: when its last parked call ended with the client gone
     /// (and none was left parked); 0 = never
     hung_up: AtomicU64,
+    /// the same clock: until when a graceful `POST /api/offline` suppresses
+    /// `HANG_UP_GRACE` on an in-flight parked drop; 0 = inactive (cleared on
+    /// any subsequent `mark_seen` or `park`)
+    offline_until: AtomicU64,
     /// the address's parked polls and syncs
     notify: Notify,
     /// its parked syncs only: what only its own devices care about (a
@@ -208,6 +217,7 @@ impl Slot {
             parked: AtomicI64::new(0),
             seen: AtomicU64::new(0),
             hung_up: AtomicU64::new(0),
+            offline_until: AtomicU64::new(0),
             notify: Notify::new(),
             sync: Notify::new(),
             typing: Notify::new(),
@@ -234,6 +244,9 @@ pub struct Presence {
     roster: Notify,
     /// every parked sync: the set of addresses online changed (v2.0.2)
     online: Notify,
+    /// wakes `presence_loop` immediately after a graceful offline signal
+    /// instead of waiting for its 1 s timer tick
+    check_presence: Arc<Notify>,
     /// every waiting link take: a payload was left
     link: Notify,
     /// addresses seen offline while they said they were active (v2.6.0):
@@ -265,6 +278,7 @@ impl Default for Presence {
             clock: Clock { epoch: Instant::now(), skew: Arc::new(AtomicU64::new(0)) },
             roster: Notify::new(),
             online: Notify::new(),
+            check_presence: Arc::new(Notify::new()),
             link: Notify::new(),
             gone_active: Mutex::new(Vec::new()),
             gone_thread_active: Mutex::new(Vec::new()),
@@ -282,6 +296,7 @@ impl Default for Presence {
 pub struct Parked {
     slots: Vec<Arc<Slot>>,
     clock: Clock,
+    check_presence: Arc<Notify>,
     finished: bool,
 }
 
@@ -295,12 +310,22 @@ impl Parked {
 impl Drop for Parked {
     fn drop(&mut self) {
         let now = self.clock.now_ms();
+        let mut wake_presence = false;
         for s in &self.slots {
             // never below zero, as v1's max(0, n - 1)
             let before = s.parked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some((n - 1).max(0))).unwrap_or(0);
             if !self.finished && before <= 1 {
-                s.hung_up.store(now, Ordering::Release);
+                let until = s.offline_until.load(Ordering::Acquire);
+                if until != 0 && now <= until {
+                    s.hung_up.store(0, Ordering::Release);
+                    wake_presence = true;
+                } else {
+                    s.hung_up.store(now, Ordering::Release);
+                }
             }
+        }
+        if wake_presence {
+            self.check_presence.notify_one();
         }
     }
 }
@@ -328,8 +353,37 @@ impl Presence {
     pub fn mark_seen(&self, slugs: &[String]) {
         let now = self.now_ms();
         for s in slugs {
-            self.slot(s).seen.store(now, Ordering::Release);
+            let slot = self.slot(s);
+            slot.offline_until.store(0, Ordering::Release);
+            slot.seen.store(now, Ordering::Release);
         }
+    }
+
+    /// Graceful offline signal (`POST /api/offline`): clears the presence
+    /// window and hang-up grace on existing slots and suppresses `HANG_UP_GRACE`
+    /// briefly for an already-closing parked socket whose FIN arrives after
+    /// this call. Addresses with another parked call (`parked > 0`) stay online.
+    pub fn mark_offline(&self, slugs: &[String]) {
+        let now = self.now_ms();
+        let until = now.saturating_add(OFFLINE_GRACE_SUPPRESS.as_millis() as u64);
+        let map = self.slots.pin();
+        let mut touched = false;
+        for s in slugs {
+            if let Some(slot) = map.get(s) {
+                slot.offline_until.store(until, Ordering::Release);
+                slot.hung_up.store(0, Ordering::Release);
+                slot.seen.store(0, Ordering::Release);
+                touched = true;
+            }
+        }
+        if touched {
+            self.check_presence.notify_one();
+        }
+    }
+
+    /// Immediate wake-up handle for `presence_loop` after a graceful offline.
+    pub fn check_presence(&self) -> tokio::sync::futures::Notified<'_> {
+        self.check_presence.notified()
     }
 
     /// Online as everyone else is told (`Slot::shown_at`: an Invisible
@@ -671,9 +725,10 @@ impl Presence {
     pub fn park(&self, slugs: &[String]) -> Parked {
         let slots: Vec<Arc<Slot>> = slugs.iter().map(|s| self.slot(s)).collect();
         for s in &slots {
+            s.offline_until.store(0, Ordering::Release);
             s.parked.fetch_add(1, Ordering::AcqRel);
         }
-        Parked { slots, clock: self.clock.clone(), finished: false }
+        Parked { slots, clock: self.clock.clone(), check_presence: self.check_presence.clone(), finished: false }
     }
 
     /// The wake-up handles for these addresses: call `listen` on each BEFORE

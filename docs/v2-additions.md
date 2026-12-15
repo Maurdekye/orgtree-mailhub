@@ -601,6 +601,25 @@ that stops shows as gone within seconds instead of minutes:
   the answer that reports it gone, and every device's next answer, carry
   the entry with `last_seen` its last call, not the time it registered.
 
+- **Graceful offline (`POST /api/offline`, feature `offline`, v2.10.1).** A
+  client shutting down cleanly can tell the hub before closing so contacts see
+  it go offline immediately instead of waiting out the 10-second hang-up grace
+  or 90-second window. Symmetric across all client kinds: `X-Org-Auth` accepts
+  one or many `<slug>:<secret>` pairs (same header as `POST /api/poll`), with
+  an optional JSON body `{"slug": "..."}` or `{"slugs": [...]}` to narrow the
+  set (an empty body or `{}` applies to every authenticated address). The hub
+  re-verifies live ownership, updates `identities.last_seen` for non-Invisible
+  addresses, clears the in-memory presence window and hang-up grace on existing
+  slots (suppressing `HANG_UP_GRACE` for 2 seconds so a racing TCP FIN from the
+  client's closing poll or stream still transitions offline immediately, and
+  clearing the suppression on any subsequent call or park), and wakes
+  `presence_loop` at once so in-use devices hear the offline transition,
+  cleared `busy`/`dnd`/`active`, `active_at`, and updated `last_seen` right
+  away. Addresses that still hold another parked poll or sync (for example a
+  second signed-in device) stay online. Invisible addresses never move
+  `last_seen` or wake watchers. Crashes and power loss keep the existing
+  10-second grace and 90-second window.
+
 So a client that stops shows as offline on a device in use within about
 11 seconds (the grace, plus a second), and coming back shows within about a
 second. A client that vanishes without closing its connection (network loss,
@@ -1543,7 +1562,7 @@ thread, shared by both participants:
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), and `cancel_send`, `thread_pictures` and `client_kind_system` (2.9.0). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), `cancel_send`, `thread_pictures`, `reactions` and `client_kind_system` (2.9.0), `secure_hubs` (2.10.0), and `offline` (2.10.1). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 

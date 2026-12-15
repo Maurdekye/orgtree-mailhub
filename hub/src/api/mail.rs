@@ -742,7 +742,7 @@ pub(crate) async fn owner_matches(c: &impl GenericClient, slug: &str, expected_f
 /// The subset of `slugs` still registered under their authenticated owner
 /// fingerprints (`owner_fps`). Any address that unregistered or changed owner
 /// since authentication drops out.
-async fn still_owned(
+pub(super) async fn still_owned(
     c: &impl GenericClient,
     slugs: &[String],
     owner_fps: &std::collections::HashMap<String, String>,

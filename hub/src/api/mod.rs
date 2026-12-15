@@ -319,6 +319,7 @@ enum Route {
     Devices,
     Active,
     Busy,
+    Offline,
     Status,
     PushSet,
     PushDelete,
@@ -434,6 +435,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/sync" => (Sync, Method::POST),
         "/api/typing" => (Typing, Method::POST),
         "/api/presence" => (Busy, Method::POST),
+        "/api/offline" => (Offline, Method::POST),
         "/api/status" => (Status, Method::POST),
         "/api/conversations" => (Conversations, Method::GET),
         "/api/directory" => (Directory, Method::GET),
@@ -650,6 +652,7 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         Route::Devices => sync::devices(hub, req).await,
         Route::Active => sync::active(hub, req).await,
         Route::Busy => sync::presence(hub, req).await,
+        Route::Offline => sync::offline(hub, req).await,
         Route::Status => sync::status(hub, req).await,
         Route::Enrol => keys::enrol(hub, req).await,
         Route::SignOut => {
@@ -719,6 +722,8 @@ mod tests {
         assert_eq!(route(&Method::POST, "/api/poll"), Some(Ok(Route::Poll)));
         assert_eq!(route(&Method::POST, "/api/presence"), Some(Ok(Route::Busy)));
         assert_eq!(route(&Method::GET, "/api/presence"), Some(Err("POST")));
+        assert_eq!(route(&Method::POST, "/api/offline"), Some(Ok(Route::Offline)));
+        assert_eq!(route(&Method::GET, "/api/offline"), Some(Err("POST")));
         assert_eq!(route(&Method::POST, "/api/status"), Some(Ok(Route::Status)));
         assert_eq!(route(&Method::GET, "/api/status"), Some(Err("POST")));
         assert_eq!(route(&Method::GET, "/api/poll"), Some(Err("POST")));
