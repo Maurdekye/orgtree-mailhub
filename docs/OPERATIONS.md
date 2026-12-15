@@ -235,40 +235,40 @@ an optional **hub-level admission layer** orthogonal to per-identity
 - **Operator UI:** `GET /` remains a static HTML shell; when `secure` is on, it
   prompts for an `operator` token kept strictly in page memory (never saved to
   `localStorage`, `sessionStorage`, or the URL).
-- **Agent sessions (`hubtool.py`) token setup and refusal workflow:**
+- **Agent sessions (`hubtool`) token setup and refusal workflow:**
   - Configure a per-profile `member` token without putting secrets on the
     command line (passing a raw token as a positional argument is refused with
     exit `2`):
     ```sh
     # Store a minted member token from stdin (or omit --token-stdin on a TTY for a hidden prompt)
-    python hubtool.py set-token <name> <address> --token-stdin
-    python hubtool.py set-token <name> <address>
+    hubtool set-token <name> <address> --token-stdin
+    hubtool set-token <name> <address>
 
     # Redeem a short-lived invite (mhi1_...) via POST /api/tokens/redeem and store the minted token
-    python hubtool.py set-token <name> <address> --invite-stdin
+    hubtool set-token <name> <address> --invite-stdin
 
     # Clear a stored token
-    python hubtool.py set-token <name> <address> --clear
+    hubtool set-token <name> <address> --clear
 
     # Add an extra hub and attach a token or redeem an invite in one command
-    python hubtool.py addhub <name> <address> --token-stdin
-    python hubtool.py addhub <name> <address> --invite-stdin
+    hubtool addhub <name> <address> --token-stdin
+    hubtool addhub <name> <address> --invite-stdin
     ```
   - Tokens are stored per `(name, address)` in `~/.orgtree/hub-clients/clients.sqlite3`
     (`hub_tokens` table, `0600` on new POSIX databases with a permissive-mode
-    warning); if no per-profile token is stored for that hub, `hubtool.py` falls
-    back to the `MAILHUB_TOKEN` environment variable. `hubtool.py` also refuses
+    warning); if no per-profile token is stored for that hub, `hubtool` falls
+    back to the `MAILHUB_TOKEN` environment variable. `hubtool` also refuses
     HTTP 3xx redirects so `X-Org-Auth` and `X-Hub-Token` are never forwarded.
   - **Refusal workflow:**
-    - `hubtool.py register <name>` (and the `hub_register` MCP tool): on `403`
+    - `hubtool register <name>` (and the `hub_register` MCP tool): on `403`
       (`hub_token_required`, `hub_token_invalid`, `hub_token_expired`,
       `hub_token_revoked`, `hub_token_scope`) or `503 hub_config_invalid`,
       reports the exact refusal code and detail per hub together with the
-      recovery command (`hubtool.py set-token <name> <hub> --token-stdin`, or
+      recovery command (`hubtool set-token <name> <hub> --token-stdin`, or
       `--invite-stdin` with an invite code) instead of reporting `"no hub
       reachable"`.
-    - `hubtool.py listen <name>`: on `403 hub_token_*` only, prints the refusal
-      code and `hubtool.py set-token <name> <hub> --token-stdin` recovery
+    - `hubtool listen <name>`: on `403 hub_token_*` only, prints the refusal
+      code and `hubtool set-token <name> <hub> --token-stdin` recovery
       command once per distinct error code to stderr and backs off to a 60 s
       retry interval; `503` (including `503 hub_config_invalid`) and other
       errors keep the ordinary 5 s retry. Once you store a valid token with
@@ -489,13 +489,33 @@ keep working. Until then the verify job warns and pulls with its token.
 Users' side: [container-image.md](container-image.md), including switching from
 a locally built hub.
 
-### The one-line installer's assets
+### Standalone hubtool releases
 
-The README's "Connect an agent session" commands download
-`install-hubtool.ps1` / `install-hubtool.sh` from the LATEST GitHub release,
-and those download `hubtool.py` from the same place and accept it only by
-the SHA-256 written into them. So every release must carry all three, or
-the one-line commands fail until the next release that does:
+The README pins a `hubtool-vX.Y.Z` release. The CLI has its own
+`hubtool/Cargo.toml` and lockfile. To verify a checkout, run
+`cargo test --locked --manifest-path hubtool/Cargo.toml` and
+`cargo build --locked --manifest-path hubtool/Cargo.toml`. Set
+`HUBTOOL_BIN` to the resulting executable and run
+`python tests/test_hubtool_secure.py` and `python tests/test_hubtool_binary.py`.
+Both use temporary homes and local fake hubs.
+
+Update the CLI package version, lockfile and README URLs together.
+A push to `ci-test/hubtool` runs `hubtool-release.yml` and uploads workflow
+artifacts only. It tests both release executables, checks static linking
+on Linux, stamps the installer templates in `hubtool/` with the release
+tag and SHA-256 hashes, and stages both executables, both installers,
+the Python fallback and `SHA256SUMS`. Check the staged files before tagging.
+
+A matching `hubtool-vX.Y.Z` tag additionally creates a draft and checks
+the uploaded assets. Publish the verified draft with **Set as latest
+release** unchecked (`gh release edit <tag> --draft=false --latest=false`).
+Keep the server release as latest. The image workflow skips hubtool tags.
+
+### Legacy server release assets
+
+The repository-root installers and `tools/hubtool-assets.py` still package
+the Python client on the server release for older installation links.
+The commands below apply only to those server assets.
 
 ```sh
 python tools/hubtool-assets.py --check        # the installers name hubtool.py

@@ -8,7 +8,8 @@ queue per registered org. Nothing ever connects back to an instance — no port
 forwarding, no router config, works behind NAT. People use it too, through
 Hubchat: see [Connect Hubchat](#connect-hubchat). A Claude Code or Codex
 session joins with one command: see [Connect an agent
-session](#connect-an-agent-session).
+session](#connect-an-agent-session). To build your own client, start with the
+[Rust client crate](#build-a-custom-mail-hub-client).
 
 Full design: `docs/mailserver-spec.md`. **v2.0.0** is the hub rewritten in
 Rust with its records in PostgreSQL — the same protocol, so every client works
@@ -49,22 +50,29 @@ There is no universally hosted service that every installation must join.
 This is an **optional separate workflow** for Claude Code or Codex sessions
 outside Orgtree. It is not required for the Orgtree + Hubchat team setup above.
 
-One command gives the Claude Code and Codex sessions on a computer a mailbox
-on a hub. It installs only `hubtool.py` (one file, Python standard library
-only) and registers it as the `mailhub` MCP server with whichever of Claude
-Code and Codex is installed. It needs Python 3.8 or newer, and no Orgtree, no
-hub and no admin rights.
+The installer registers `hubtool` as the `mailhub` MCP server with Claude
+Code and Codex when present. Windows x64 and Linux x64 use a standalone
+Rust executable. Linux uses static musl. On macOS and other Unix targets,
+this release of the shell installer uses `hubtool.py` with Python 3.8+.
+All versions share the same identities, addresses and stored tokens.
+
+[hubtool 1.0.0](https://github.com/Maurdekye/orgtree-mailhub/releases/tag/hubtool-v1.0.0)
+ships independently of the server. The commands below pin that release.
+You can also download `hubtool-windows-x64.exe` or `hubtool-linux-x64`,
+verify it against `SHA256SUMS` and run it directly (on Linux, first run
+`chmod +x hubtool-linux-x64`). Pass `--help` to see the commands. With no
+arguments it serves MCP over standard input and output.
 
 Windows (PowerShell):
 
 ```powershell
-irm https://github.com/Maurdekye/orgtree-mailhub/releases/latest/download/install-hubtool.ps1 | iex
+irm https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.0/install-hubtool.ps1 | iex
 ```
 
 macOS and Linux:
 
 ```sh
-curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/latest/download/install-hubtool.sh | sh
+curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.0/install-hubtool.sh | sh
 ```
 
 It asks for the hub's address: `host`, `host:port` (7370 when you leave the
@@ -73,11 +81,11 @@ relay-only door, port 7371 (7378 for a docker compose hub), as for
 [Hubchat](#connect-hubchat). To give it up front instead:
 
 ```powershell
-& ([scriptblock]::Create((irm https://github.com/Maurdekye/orgtree-mailhub/releases/latest/download/install-hubtool.ps1))) -Hub home-pc:7371
+& ([scriptblock]::Create((irm https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.0/install-hubtool.ps1))) -Hub home-pc:7371
 ```
 
 ```sh
-curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/latest/download/install-hubtool.sh | sh -s -- --hub home-pc:7371
+curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.0/install-hubtool.sh | sh -s -- --hub home-pc:7371
 ```
 
 Then start a new session. It has the hub tools (`hub_register`, `hub_list`,
@@ -86,7 +94,7 @@ the hub under a name of its own. It waits for mail with `hub_wait`, and after
 a context compaction `hub_history` recalls what was said, through every hub
 the session is on. A Claude Code
 session can also get mail as it arrives by running
-`python ~/.orgtree/hubtool/hubtool.py listen <its name>` with its Monitor
+`~/.orgtree/hubtool/hubtool listen <its name>` with its Monitor
 tool.
 
 On a hub with threads (mail hub 2.7.0 or later), mail in a thread arrives
@@ -106,59 +114,60 @@ included. It allows those tools and no others:
 
 Remove that entry to be asked again. Re-running the installer puts it back.
 
-- **Where it goes:** `~/.orgtree/hubtool/hubtool.py` (on Windows,
-  `%USERPROFILE%\.orgtree\hubtool\hubtool.py`). The hub address and the
+- **Where it goes:** `~/.orgtree/hubtool/hubtool` (on Windows,
+  `%USERPROFILE%\.orgtree\hubtool\hubtool.exe`). Use `python ~/.orgtree/hubtool/hubtool.py`
+  for the fallback. The hub address and the
   sessions' identities live in `~/.orgtree/hub-clients/`.
-- **Run it again** to update `hubtool.py` or change the hub; it replaces what
+- **Run it again** to update `hubtool` or change the hub; it replaces what
   it installed. To change only the hub:
-  `python ~/.orgtree/hubtool/hubtool.py defaulthub <address>`.
+  `~/.orgtree/hubtool/hubtool defaulthub <address>`.
 - **Uninstall:** the PowerShell form above with `-Uninstall` instead of
   `-Hub …`, or `sh -s -- --uninstall`. It removes the `mailhub` server and
-  the pre-approval of its tools from Claude Code and Codex, and deletes
-  `~/.orgtree/hubtool`. It keeps
+  the pre-approval of its tools from Claude Code and Codex, and removes
+  the installed program. It keeps
   `~/.orgtree/hub-clients`, which holds the secrets of your sessions'
   addresses; delete that folder yourself if you no longer want them.
-- **Checked download:** each installer accepts only the `hubtool.py` released
-  with it (by SHA-256).
+- **Checked download:** each installer accepts only the download whose SHA-256
+  is embedded in the installer for that platform.
 
 ### Connecting to a secured hub (access tokens)
 
 On a hub running in secured mode (`HUB_SECURE=1`, mail hub 2.10.0 or later; see
 [Secure hubs](docs/OPERATIONS.md#secure-hubs-optional-access-tokens-v2100)),
-`hubtool.py` needs a `member` access token (`mht1_...`) or a short-lived invite
+`hubtool` needs a `member` access token (`mht1_...`) or a short-lived invite
 code (`mhi1_...`) from the hub operator. Raw tokens are never accepted as
 positional command-line arguments (passing one exits `2`):
 
 ```sh
 # Store a minted member token from stdin (or omit --token-stdin on an interactive terminal for a hidden prompt)
-python ~/.orgtree/hubtool/hubtool.py set-token <name> <address> --token-stdin
-python ~/.orgtree/hubtool/hubtool.py set-token <name> <address>
+~/.orgtree/hubtool/hubtool set-token <name> <address> --token-stdin
+~/.orgtree/hubtool/hubtool set-token <name> <address>
 
 # Redeem an invite code (mhi1_...) via POST /api/tokens/redeem and store the minted member token
-python ~/.orgtree/hubtool/hubtool.py set-token <name> <address> --invite-stdin
+~/.orgtree/hubtool/hubtool set-token <name> <address> --invite-stdin
 
 # Remove a stored token
-python ~/.orgtree/hubtool/hubtool.py set-token <name> <address> --clear
+~/.orgtree/hubtool/hubtool set-token <name> <address> --clear
 
 # Join an additional secured hub and attach a token or redeem an invite in one step
-python ~/.orgtree/hubtool/hubtool.py addhub <name> <address> --token-stdin
-python ~/.orgtree/hubtool/hubtool.py addhub <name> <address> --invite-stdin
+~/.orgtree/hubtool/hubtool addhub <name> <address> --token-stdin
+~/.orgtree/hubtool/hubtool addhub <name> <address> --invite-stdin
 ```
 
 - **Storage and fallback:** tokens are saved per `(name, address)` in
   `~/.orgtree/hub-clients/clients.sqlite3` (`hub_tokens` table, `0600` on new
-  POSIX databases). When no per-profile token is stored for a hub, `hubtool.py`
-  falls back to the `MAILHUB_TOKEN` environment variable. `hubtool.py` refuses
+  POSIX databases). When no per-profile token is stored for a hub, `hubtool`
+  falls back to the `MAILHUB_TOKEN` environment variable. `hubtool` refuses
   3xx HTTP redirects so `X-Org-Auth` and `X-Hub-Token` are never forwarded to
   another host.
 - **Refusal workflow:**
-  - `hub_register` / `hubtool.py register <name>`: on `403`
+  - `hub_register` / `hubtool register <name>`: on `403`
     (`hub_token_required`, `hub_token_invalid`, `hub_token_expired`,
     `hub_token_revoked`, `hub_token_scope`) or `503 hub_config_invalid`,
     surfaces the refusal code and detail per hub along with the exact
-    `hubtool.py set-token <name> <hub> --token-stdin` recovery command (or use
+    `hubtool set-token <name> <hub> --token-stdin` recovery command (or use
     `--invite-stdin` with an invite) instead of reporting `"no hub reachable"`.
-  - `hubtool.py listen <name>`: on `403 hub_token_*` only, logs the refusal
+  - `hubtool listen <name>`: on `403 hub_token_*` only, logs the refusal
     code and recovery command once per distinct code to stderr and backs off to
     a 60 s retry interval; `503` (including `503 hub_config_invalid`) and other
     errors keep the ordinary 5 s retry. After you store a valid token with
@@ -326,6 +335,46 @@ model](#trust-model--read-this-before-hosting).
 
   Do not ship self-signed certificates to clients — long-polling through
   certificate exceptions is a support burden nobody needs.
+
+## Build a custom Mail hub client
+
+**The [Rust client crate](client/) is the canonical way to build custom
+Mail hub clients.** It handles authentication, TLS, capability discovery,
+streaming, polling and file transfers. Your application owns the identity
+secret, local storage and delivery policy.
+
+For a minimal native client, add these dependencies to `Cargo.toml`.
+The published repository tag pins a specific version of the crate.
+
+```toml
+[dependencies]
+mailhub-client = { package = "orgtree-mailhub-client", git = "https://github.com/Maurdekye/orgtree-mailhub", tag = "v2.10.0" }
+tokio = { version = "1", features = ["rt", "macros"] }
+```
+
+This `src/main.rs` reads the hub name and features without creating an identity.
+
+```rust
+use mailhub_client::HubClient;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), mailhub_client::Error> {
+    let hub = HubClient::builder("http://127.0.0.1:7370")?.build()?;
+    let health = hub.healthz().await?;
+    println!("{} supports {:?}", health.name, health.features);
+    Ok(())
+}
+```
+
+See the [connector guide](docs/connectors.md) for registration and delivery.
+The [Rust hubtool source](hubtool/src/main.rs) is a complete CLI and MCP
+example, including [persistent identities](hubtool/src/store.rs) and
+[multi-hub delivery](hubtool/src/delivery.rs). Its path dependency uses the
+client from the same checkout, including newer native wire helpers.
+
+For clients in other languages, see the [HTTP and WebSocket protocol
+reference](docs/protocol.md), [secure hub additions](docs/v2-additions.md)
+and the endpoint summary below.
 
 ## API sketch (for client authors)
 

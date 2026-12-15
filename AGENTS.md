@@ -1,5 +1,14 @@
 # Mail hub development invariants
 
+- 2026-12-15: Standalone Rust hubtool uses the mail hub client and has its
+  own Cargo workspace, lockfile and hubtool-v* release track. Preserve
+  clients.sqlite3 and read-only migration inputs, per-hub thread guards,
+  delivery after stdout flush, and token refusal without redirects. Run the
+  binary tests with a temporary home and loopback hubs. Keep the server as
+  latest when publishing hubtool. See docs/OPERATIONS.md, Standalone hubtool
+  releases. [verified: hubtool/src, tests/test_hubtool_binary.py,
+  tests/test_hubtool_secure.py, .github/workflows/{hubtool-release,release-image}.yml]
+
 - 2026-12-13: Secure hubs (feature `secure_hubs`, 2.10.0, schema 26;
   docs/v2-additions.md "Secure hubs"). Optional per-hub access tokens (`mht1_...`,
   kinds `member` and read-only `operator`), OFF by default (`HUB_SECURE=0`;
