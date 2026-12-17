@@ -254,6 +254,16 @@ pub async fn set(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let wake_peers = apply(&tx, &me, &fp, &ch).await?;
     tx.commit().await?;
     after(hub, &c, &me, &wake_peers).await?;
+    // v2.11.0: what it sees in its subscribed feeds changed: a `refresh`
+    // hint, in its own transaction (apply may already hold peers' head
+    // rows, and heads are taken in one sorted batch per transaction)
+    let refreshed = {
+        let tx = c.transaction().await?;
+        let r = crate::feeds::news::refresh(&tx, &[me.as_str()]).await?;
+        tx.commit().await?;
+        r
+    };
+    crate::feeds::news::wake(hub, refreshed.iter().map(String::as_str));
     ok(answer(&c, &me).await?)
 }
 

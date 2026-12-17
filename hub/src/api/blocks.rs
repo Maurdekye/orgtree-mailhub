@@ -38,7 +38,7 @@ pub async fn set(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
     let fp: String = row.get(0);
-    if *on {
+    let changed = if *on {
         let had = db::query_opt(&tx, "SELECT 1 FROM blocks WHERE blocker = $1 AND blocked = $2", &[&me, &address]).await?.is_some();
         if !had {
             let n: i64 = db::query_one(&tx, "SELECT count(*) FROM blocks WHERE blocker = $1", &[&me]).await?.get(0);
@@ -52,10 +52,14 @@ pub async fn set(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             )
             .await?;
         }
+        !had
     } else {
-        db::execute(&tx, "DELETE FROM blocks WHERE blocker = $1 AND blocked = $2", &[&me, &address]).await?;
-    }
+        db::execute(&tx, "DELETE FROM blocks WHERE blocker = $1 AND blocked = $2", &[&me, &address]).await? > 0
+    };
+    // v2.11.0: both sides' views of their subscribed feeds changed (LAST)
+    let refreshed = if changed { crate::feeds::news::refresh(&tx, &[me.as_str(), address.as_str()]).await? } else { Vec::new() };
     tx.commit().await?;
+    crate::feeds::news::wake(hub, refreshed.iter().map(String::as_str));
     let list = hub.blocks.reload(&c, &me).await?;
     // both sides' prints moved: their devices in use hear it now
     hub.presence.wake_sync([me.as_str(), address.as_str()]);

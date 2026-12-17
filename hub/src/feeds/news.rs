@@ -231,6 +231,19 @@ pub async fn retire(tx: &impl GenericClient, feed_n: i64) -> Result<Vec<String>,
     Ok(slugs)
 }
 
+/// What these addresses see changed (a block either way, a lockdown):
+/// `refresh` for each feed they subscribe to, LAST in the transaction that
+/// changed it. Returns the addresses to wake after commit.
+pub async fn refresh(tx: &impl GenericClient, slugs: &[&str]) -> Result<Vec<String>, tokio_postgres::Error> {
+    let rows = db::query(tx, "SELECT slug, owner_fp, feed_n FROM feed_accounts WHERE slug = ANY($1) AND subscribed", &[&slugs]).await?;
+    let mut woken: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    let entries = rows.iter().map(|r| Entry { slug: r.get(0), fp: r.get(1), feed_n: r.get(2), kind: Kind::Refresh }).collect();
+    log(tx, entries).await?;
+    woken.sort();
+    woken.dedup();
+    Ok(woken)
+}
+
 /// Registering `slug` under the owner `fp` (inside the registering
 /// transaction, from `feeds::owner_changed`): a previous owner's feed news
 /// goes with its feed state.
