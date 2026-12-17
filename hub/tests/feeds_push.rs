@@ -344,3 +344,92 @@ async fn webpush_feed_notification_is_its_own_push_and_honours_preview() {
     dispatch(&hub, &sql).await;
     assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "nothing announced twice");
 }
+
+/// A6 recheck at dispatch for Web Push: a new subscription starts its alerts
+/// at its own boundary (K17), even over a mark of the old one; Do not
+/// disturb at dispatch sends nothing and keeps the mark, as with mail; a post
+/// withdrawn before dispatch is not announced. The withdrawal is written by
+/// SQL as the remove route writes it (A3's route is not on this branch).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webpush_feed_alerts_are_rechecked_at_dispatch() {
+    let pg = TestPg::start();
+    let database = pg.fresh_db("fpwebre").await;
+    let data = std::env::temp_dir().join(format!("fpwebre-{}", token_hex16()));
+    let hub = hub(&database, &data, &[]).await;
+    let sql = sql_client(&database).await;
+    let hid = Call::new("GET", "/healthz").send(&hub).await.json()["hub_id"].as_str().unwrap().to_string();
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(receive).with_state(Receiver { received: tx });
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let private = SecretKey::from_slice(&SUBSCRIPTION).unwrap();
+    let p256dh = URL_SAFE_NO_PAD.encode(private.public_key().to_encoded_point(false).as_bytes());
+    assert_eq!(post(&hub, &bob, "/api/sync", json!({ "device_id": "web", "wait": 0 })).await.code(), 200);
+    let reg = json!({ "kind": "webpush", "device_id": "web", "endpoint": format!("{base}/{}", bob.0), "p256dh": p256dh,
+        "auth": URL_SAFE_NO_PAD.encode(AUTH), "vapid": URL_SAFE_NO_PAD.encode([11u8; 32]), "navigate": "http://localhost:8080",
+        "preview": true, "feeds": true });
+    assert_eq!(post(&hub, &bob, "/api/push", reg).await.json(), json!({ "registered": true }));
+    feed_post(&hub, &hid, &alice, "build", "m0", "backlog").await;
+    subscribe(&hub, &hid, &bob, "build", 0).await;
+    fanned(&sql).await;
+    let bobs_pushes = |rx: &mut mpsc::UnboundedReceiver<(String, Bytes)>| {
+        let mut out = Vec::new();
+        while let Ok((path, body)) = rx.try_recv() {
+            assert_eq!(path, format!("/{}", bob.0));
+            out.push(opened(&body));
+        }
+        out
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(700));
+
+    // 1. K17: a post queued in the first subscription (a mark of its epoch),
+    // then unsubscribe, two posts, subscribe again with limit 0, one post:
+    // the push names that one post only
+    feed_post(&hub, &hid, &alice, "build", "m1", "first epoch").await;
+    fanned(&sql).await;
+    let st = Call::new("GET", &format!("/api/feeds/resolve?hub_id={hid}&feed_id=build")).auth(pair(&bob.0, &bob.1)).send(&hub).await.json();
+    let r = post(&hub, &bob, "/api/feeds/state", json!({ "hub_id": hid, "feed_id": "build", "op": "off1", "if_rev": st["feed"]["state"]["rev"], "mode": "off" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    feed_post(&hub, &hid, &alice, "build", "m2", "while off").await;
+    feed_post(&hub, &hid, &alice, "build", "m3", "still off").await;
+    subscribe(&hub, &hid, &bob, "build", 0).await;
+    feed_post(&hub, &hid, &alice, "build", "m4", "after subscribing again").await;
+    fanned(&sql).await;
+    dispatch(&hub, &sql).await;
+    settle().await;
+    let got = bobs_pushes(&mut rx);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["notification"]["title"], json!("#build · alice"), "{}", got[0]);
+    assert_eq!(got[0]["notification"]["body"], json!("after subscribing again"), "{}", got[0]);
+
+    // 2. Do not disturb at dispatch: nothing, and the mark stays
+    assert_eq!(post(&hub, &bob, "/api/status", json!({ "status": "dnd" })).await.code(), 200);
+    feed_post(&hub, &hid, &alice, "build", "m5", "during dnd").await;
+    fanned(&sql).await;
+    dispatch(&hub, &sql).await;
+    settle().await;
+    assert_eq!(bobs_pushes(&mut rx).len(), 0, "no alert in Do not disturb");
+    assert_eq!(post(&hub, &bob, "/api/status", json!({ "status": "auto" })).await.code(), 200);
+    feed_post(&hub, &hid, &alice, "build", "m6", "after dnd").await;
+    fanned(&sql).await;
+    dispatch(&hub, &sql).await;
+    settle().await;
+    let got = bobs_pushes(&mut rx);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["notification"]["title"], json!("#build"), "several posts of one feed: the feed alone: {}", got[0]);
+    assert_eq!(got[0]["notification"]["body"], json!("2 new posts"), "{}", got[0]);
+
+    // 3. fanned out, then withdrawn before dispatch: not announced
+    let w = feed_post(&hub, &hid, &alice, "build", "m7", "withdrawn soon").await;
+    fanned(&sql).await;
+    sql.execute("UPDATE feed_posts SET removed_at = now() WHERE id = $1", &[&w]).await.unwrap();
+    dispatch(&hub, &sql).await;
+    settle().await;
+    assert_eq!(bobs_pushes(&mut rx).len(), 0, "a withdrawn post is not announced");
+}
