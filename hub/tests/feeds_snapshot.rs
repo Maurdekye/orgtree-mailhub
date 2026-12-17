@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use serde_json::json;
 use support::feeds::*;
-use support::*;
 use tokio::sync::Notify;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

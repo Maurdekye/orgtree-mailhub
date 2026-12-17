@@ -26,9 +26,10 @@ pub struct Account {
     pub fp: String,
 }
 
-/// The callers the header proves, or 401 `identity_required`.
-async fn callers(hub: &Arc<Hub>, req: &Req) -> Result<Vec<auth::Caller>, ApiError> {
-    let pairs = auth::pairs(req.auth_header());
+/// The callers the header's pairs prove, or 401 `identity_required`. It
+/// takes the pairs, not the request: `Req` is not `Sync`, so no `&Req` may be
+/// held across an await of a handler.
+async fn callers(hub: &Arc<Hub>, pairs: Vec<auth::Pair>) -> Result<Vec<auth::Caller>, ApiError> {
     if pairs.is_empty() {
         return Err(FeedError::new(StatusCode::UNAUTHORIZED, "a registered identity is required (X-Org-Auth)").into());
     }
@@ -79,7 +80,7 @@ fn check_hub(hub: &Hub, given: Option<&Value>) -> Result<(), FeedError> {
 /// selector keys `slug` and `hub_id` are removed from the returned object so
 /// the operation sees only its own fields.
 pub async fn admit_post(hub: &Arc<Hub>, req: &mut Req) -> Result<(Account, Map<String, Value>), ApiError> {
-    let found = callers(hub, req).await?;
+    let found = callers(hub, auth::pairs(req.auth_header())).await?;
     let mut body = req.json_object_strict().await.map_err(super::error::reshape)?;
     let me = select(found, body.get("slug"))?;
     check_hub(hub, body.get("hub_id"))?;
@@ -88,14 +89,18 @@ pub async fn admit_post(hub: &Arc<Hub>, req: &mut Req) -> Result<(Account, Map<S
     Ok((me, body))
 }
 
-/// A GET (or binary upload): the caller and the hub from the query.
-pub async fn admit_query(hub: &Arc<Hub>, req: &Req) -> Result<Account, ApiError> {
-    let found = callers(hub, req).await?;
+/// A GET (or binary upload): the caller and the hub from the query. The
+/// request is read before the returned future starts, so it holds no `&Req`.
+pub fn admit_query<'h>(hub: &'h Arc<Hub>, req: &Req) -> impl std::future::Future<Output = Result<Account, ApiError>> + Send + 'h {
     let asked = req.query("slug").map(|s| Value::String(s.to_string()));
-    let me = select(found, asked.as_ref())?;
     let given = req.query("hub_id").map(|s| Value::String(s.to_string()));
-    check_hub(hub, given.as_ref())?;
-    Ok(me)
+    let pairs = auth::pairs(req.auth_header());
+    async move {
+        let found = callers(hub, pairs).await?;
+        let me = select(found, asked.as_ref())?;
+        check_hub(hub, given.as_ref())?;
+        Ok(me)
+    }
 }
 
 /// After a feed call: the caller was active (presence and the roster's
