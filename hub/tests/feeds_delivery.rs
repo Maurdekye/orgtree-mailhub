@@ -547,6 +547,22 @@ async fn sync_feeds(hub: &Arc<Hub>, who: &Id, device: &str, cursor: &str, wait: 
     out["feeds"].clone()
 }
 
+/// Feed news after `cursor`, within `secs`: a parked sync may answer for
+/// something else first (a roster change, say) with no feed news, so it
+/// syncs again from the cursor it got until news comes or time is up.
+async fn sync_news(hub: &Arc<Hub>, who: &Id, device: &str, cursor: &str, secs: f64) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
+    let mut cursor = cursor.to_string();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
+        let r = sync_feeds(hub, who, device, &cursor, left).await;
+        if !r["changes"].as_array().unwrap().is_empty() || left <= 0.0 {
+            return r;
+        }
+        cursor = s(&r["cursor"]);
+    }
+}
+
 fn news_of(news: &Value, feed: &str) -> Vec<String> {
     news["changes"].as_array().unwrap().iter().filter(|c| c["feed_id"] == json!(feed)).map(|c| s(&c["type"])).collect()
 }
@@ -577,7 +593,7 @@ async fn feed_news_on_sync_reaches_subscribers_only() {
     let waiter = {
         let hub = hub.clone();
         let bob = bob.clone();
-        tokio::spawn(async move { sync_feeds(&hub, &bob, "desk", &bcur, 10.0).await })
+        tokio::spawn(async move { sync_news(&hub, &bob, "desk", &bcur, 10.0).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     feed_post(&hub, &hid, &alice, "build", "m1", "news").await;
@@ -589,13 +605,13 @@ async fn feed_news_on_sync_reaches_subscribers_only() {
     // K6: an own post gives the author's own subscribed account `dirty`
     let b1c = s(&b1["cursor"]);
     feed_post(&hub, &hid, &bob, "build", "b-own", "mine").await;
-    let own = sync_feeds(&hub, &bob, "phone", &b1c, 5.0).await;
+    let own = sync_news(&hub, &bob, "phone", &b1c, 5.0).await;
     assert_eq!(news_of(&own, "build"), vec!["dirty"], "{own}");
     let b1 = own;
 
     // carol's own read is personal state: `state`, never `dirty`
     read(&hub, &hid, &carol, "build", json!({})).await;
-    let c2 = sync_feeds(&hub, &carol, "phone", &s(&c1["cursor"]), 2.0).await;
+    let c2 = sync_news(&hub, &carol, "phone", &s(&c1["cursor"]), 2.0).await;
     assert_eq!(news_of(&c2, "build"), vec!["state"], "{c2}");
 
     // unsubscribe drops queued content hints of the old subscription; the
@@ -758,9 +774,9 @@ async fn feed_news_refresh_on_blocks_and_lockdown() {
 
     assert_eq!(post(&hub, &bob, "/api/blocks", json!({ "address": alice.0, "blocked": true })).await.code(), 200);
     assert_eq!(post(&hub, &carol, "/api/blocks", json!({ "address": alice.0, "blocked": true })).await.code(), 200);
-    let b1 = sync_feeds(&hub, &bob, "desk", &b0, 2.0).await;
+    let b1 = sync_news(&hub, &bob, "desk", &b0, 2.0).await;
     assert_eq!(news_of(&b1, "build"), vec!["refresh"], "{b1}");
-    let a1 = sync_feeds(&hub, &alice, "desk", &a0, 2.0).await;
+    let a1 = sync_news(&hub, &alice, "desk", &a0, 2.0).await;
     assert_eq!(news_of(&a1, "build"), vec!["refresh"], "the blocked side's view changed too: {a1}");
     let c1 = sync_feeds(&hub, &carol, "desk", &c0, 0.5).await;
     assert_eq!(news_of(&c1, "build"), Vec::<String>::new(), "an inspector gets no refresh: {c1}");
@@ -772,7 +788,7 @@ async fn feed_news_refresh_on_blocks_and_lockdown() {
 
     // bob's own lockdown
     assert_eq!(post(&hub, &bob, "/api/lockdown", json!({ "on": true })).await.code(), 200);
-    let b2 = sync_feeds(&hub, &bob, "desk", &b1c, 2.0).await;
+    let b2 = sync_news(&hub, &bob, "desk", &b1c, 2.0).await;
     assert_eq!(news_of(&b2, "build"), vec!["refresh"], "{b2}");
 }
 
