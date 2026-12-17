@@ -1,11 +1,24 @@
 //! Feeds in the mock hub (Mail hub 2.11.0 `feeds`, feeds-client-contract.md A3 to A6).
 //!
 //! A small in-memory model with the contract's shapes and counting rules, for downstream
-//! tests without a hub. Simplifications, all documented here: no blocks, lockdown,
-//! byte cutoff, retention or access generations; a retried `read`/`subscribe` replays the
-//! stored answer without refreshing its counts; opaque values have readable forms
-//! (`p<seq>` post ids, `B<seq>`/`U<seq>` read cursors, `M<n>` change cursors, `N<n>`
-//! news cursors, `L<slug>` list cursors, `f<n>` file ids).
+//! tests without a hub. Simplifications, all documented here:
+//! - no blocks, lockdown, byte cutoff, retention or access generations;
+//! - a retried `read`/`subscribe` replays the stored answer without refreshing its counts;
+//! - `state` news and the account's `rev` also move when nothing changed (on subscribe,
+//!   state, mark_read and a non-empty read), and `return_unread` marks posts without a
+//!   `state` hint; a consumer must tolerate extra hints anyway;
+//! - read marks are kept per post and never fold across withdrawn posts (K13);
+//! - input checks the hub makes and the mock doesn't: the `Idempotency-Key` format, a
+//!   string `limit` or a non-string `cursor`, query booleans other than `true`/`false`
+//!   (K8), `"body": ""` without a file, NUL in a body, bidi characters in a name, an
+//!   arbitrary string as an emoji, a wrong-typed `feeds` on sync and poll;
+//! - opaque values have readable forms (`p<seq>` post ids, `B<seq>`/`U<seq>` read
+//!   cursors, `M<n>` change cursors, `N<n>` news cursors, `L<slug>` list cursors, `f<n>`
+//!   file ids).
+//!
+//! As the hub: retry keys are scoped by owner and key (another route is 409
+//! `operation`); the change log keeps one entry per slot; news drops the dirty hints of
+//! an ended subscription; a wrong method is 405 `method_not_allowed` with `Allow`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
