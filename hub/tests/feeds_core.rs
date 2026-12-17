@@ -309,7 +309,7 @@ async fn one_op_kept_for_two_feeds_is_409_operation_not_a_server_error() {
     let tx = conn.transaction().await.unwrap();
     let e = mailhub::feeds::ops::keep(&tx, &me, "same-op", "send", "two", &args, &json!({}), now).await.unwrap_err();
     let e = format!("{e:?}");
-    assert!(e.contains("Operation"), "409 operation, not a database error: {e}");
+    assert!(e.contains("status: 409") && e.contains(r#""reason": String("operation")"#), "409 operation, not a database error: {e}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
