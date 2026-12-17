@@ -69,14 +69,21 @@ pub async fn prior(c: &impl GenericClient, me: &Account, op: &str, route: &str, 
     Ok(Some(row.get(2)))
 }
 
-/// Keep `receipt` for this key, inside the mutation's transaction.
-pub async fn keep(tx: &impl GenericClient, me: &Account, op: &str, route: &str, feed: &str, args: &[u8], receipt: &Value, at: DateTime<Utc>) -> Result<(), tokio_postgres::Error> {
-    db::execute(
+/// Keep `receipt` for this key, inside the mutation's transaction. The
+/// same key used at the same moment for another feed passed `prior` under
+/// that feed's head lock: whichever keeps second answers 409 `operation`.
+pub async fn keep(tx: &impl GenericClient, me: &Account, op: &str, route: &str, feed: &str, args: &[u8], receipt: &Value, at: DateTime<Utc>) -> Result<(), FeedError> {
+    let n = db::execute(
         tx,
-        "INSERT INTO feed_ops (slug, owner_fp, op, route, feed, args, receipt, at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO feed_ops (slug, owner_fp, op, route, feed, args, receipt, at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (slug, owner_fp, op) DO NOTHING",
         &[&me.slug, &me.fp, &op, &route, &feed, &args, receipt, &at],
     )
-    .await?;
+    .await
+    .map_err(super::store::internal)?;
+    if n == 0 {
+        return Err(FeedError::conflict(Conflict::Operation, "this op was already used for a different request"));
+    }
     Ok(())
 }
 

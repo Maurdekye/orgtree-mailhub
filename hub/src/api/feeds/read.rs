@@ -60,12 +60,16 @@ pub async fn read(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         None => None,
         Some(c) => Some(cursor::read_boundary(c, &hub.hub_id, &me, &slug, &view)?.1),
     };
-    let c = hub.db.get().await?;
-    let (feed, state) = store::live_with_state(&c, &slug, &me).await?;
+    let mut c = hub.db.get().await?;
+    // contract A2: one answer is one snapshot, so the head, the page, its
+    // flags and every count agree (a post committing meanwhile is in none)
+    let tx = c.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await?;
+    let (feed, state) = store::live_with_state(&tx, &slug, &me).await?;
     #[cfg(feature = "test-clock")]
     page::test_hook::pause(&feed.slug).await;
-    let p = page::select(&c, &feed, &me, &view, &state, Ask { boundary, limit, unread_only }).await?;
+    let p = page::select(&tx, &feed, &me, &view, &state, Ask { boundary, limit, unread_only }).await?;
     let answer = p.json(&hub.hub_id, &me, &feed.slug, &view);
+    tx.commit().await?;
     drop(c);
     admission::seen(hub, &me).await?;
     ok(answer)

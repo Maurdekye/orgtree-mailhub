@@ -2,6 +2,9 @@
 //! counts and continuations of contract A2/A3 "Read". `read` (A1) and
 //! `subscribe` (A2) both build their answers here, on the caller's
 //! transaction, so the selection, the marks and the receipt commit together.
+//! That transaction is one snapshot (contract A2): `read` runs it at
+//! REPEATABLE READ, `subscribe` under the feed head lock, which every post
+//! and withdrawal takes.
 //!
 //! Pages walk backwards: the newest eligible posts below the exclusive
 //! boundary (the head when there is no cursor), oldest first inside. A page
@@ -91,7 +94,7 @@ pub async fn select(c: &impl GenericClient, feed: &FeedRow, me: &Account, view: 
     )
     .await?;
     let rows: Vec<PostRow> = rows.iter().map(PostRow::read).collect();
-    let keyed: Vec<(i64, &str)> = rows.iter().map(|p| (p.seq, p.from.as_str())).collect();
+    let keyed: Vec<(i64, &str, &str)> = rows.iter().map(|p| (p.seq, p.from.as_str(), p.from_fp.as_str())).collect();
     let flags = marks::flags(c, feed.n, me, state.read_through, &keyed).await?;
     let rendered = posts::render(c, feed.n, &feed.slug, &rows, view, &flags).await?;
     // newest first: keep whole posts while they fit

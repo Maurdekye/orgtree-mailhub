@@ -2371,6 +2371,12 @@ POST /api/feeds/send {"hub_id", "slug"?, "feed_id", "op", "body"? | "body_part"?
   (or `operation`), 410 removed feed or expired upload, 413 size, 422 a bad
   combination.
 
+> [!NOTE]
+> Build status (feeds piece A1, hand-in 1; this note goes with hand-in 2):
+> `read` pages but marks nothing yet and does not replay by its key;
+> `unread_only`, `unread_cursor` and `read_state` answer 501; `send` returns
+> no `unread` and ignores `return_unread`; `mark_read` answers 501.
+
 #### Read
 
 ```
