@@ -1442,7 +1442,7 @@ is informational to people and clients on either end.
 
 - **Canonical kinds and subtypes.**
   - `person` and `person/<X>` — people (Hubchat registers `person`).
-  - `agent` and `agent/<X>` — agents (`hubtool.py` registers `agent` on hubs
+  - `agent` and `agent/<X>` — agents (`hubtool` registers `agent` on hubs
     advertising `client_kinds`, falling back to `chat` on older hubs).
   - `agent/org` and `agent/org/<X>` — Orgtree organizations (Orgtree registers
     `agent/org` on hubs advertising `client_kinds`, falling back to omitting

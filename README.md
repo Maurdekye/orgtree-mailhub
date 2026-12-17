@@ -50,31 +50,33 @@ There is no universally hosted service that every installation must join.
 This is an **optional separate workflow** for Claude Code or Codex sessions
 outside Orgtree. It is not required for the Orgtree + Hubchat team setup above.
 
-The installer registers `hubtool` as the `mailhub` MCP server with Claude
-Code and Codex when present. Windows x64 and Linux x64 use a standalone
-Rust executable. Linux uses static musl. On macOS and other Unix targets,
-this release of the shell installer uses `hubtool.py` with Python 3.8+.
-`hubtool.py` is deprecated and not recommended: the Rust `hubtool` is the
-canonical client, and `hubtool.py` will be removed in a later release.
-All versions share the same identities, addresses and stored tokens.
+The installer registers `hubtool`, the Rust mail hub client, as the
+`mailhub` MCP server with Claude Code and Codex when present. It installs a
+standalone executable for Windows x64, Linux x86-64 (static musl), macOS
+arm64 (Apple silicon) and macOS x86-64. No Python is needed. On any other
+system it prints how to build `hubtool` from source instead:
+`cargo install --locked --path hubtool` in a clone of this repository, then
+register `~/.cargo/bin/hubtool` with `claude mcp add` or `codex mcp add`.
 
 [hubtool 1.0.1](https://github.com/Maurdekye/orgtree-mailhub/releases/tag/hubtool-v1.0.1)
-ships independently of the server. The commands below pin that release.
-You can also download `hubtool-windows-x64.exe` or `hubtool-linux-x64`,
-verify it against `SHA256SUMS` and run it directly (on Linux, first run
-`chmod +x hubtool-linux-x64`). Pass `--help` to see the commands. With no
-arguments it serves MCP over standard input and output.
+ships independently of the server. The commands below fetch the installer of
+the hubtool release that the latest Mail hub release names. You can also
+download `hubtool-windows-x64.exe`, `hubtool-linux-x64`, `hubtool-macos-arm64`
+or `hubtool-macos-x64` from a hubtool release, verify it against
+`SHA256SUMS` and run it directly (outside Windows, first run `chmod +x` on
+it). Pass `--help` to see the commands. With no arguments it serves MCP over
+standard input and output.
 
 Windows (PowerShell):
 
 ```powershell
-irm https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.1/install-hubtool.ps1 | iex
+irm https://github.com/Maurdekye/orgtree-mailhub/releases/latest/download/install-hubtool.ps1 | iex
 ```
 
 macOS and Linux:
 
 ```sh
-curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.1/install-hubtool.sh | sh
+curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/latest/download/install-hubtool.sh | sh
 ```
 
 It asks for the hub's address: `host`, `host:port` (7370 when you leave the
@@ -83,11 +85,11 @@ relay-only door, port 7371 (7378 for a docker compose hub), as for
 [Hubchat](#connect-hubchat). To give it up front instead:
 
 ```powershell
-& ([scriptblock]::Create((irm https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.1/install-hubtool.ps1))) -Hub home-pc:7371
+& ([scriptblock]::Create((irm https://github.com/Maurdekye/orgtree-mailhub/releases/latest/download/install-hubtool.ps1))) -Hub home-pc:7371
 ```
 
 ```sh
-curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.1/install-hubtool.sh | sh -s -- --hub home-pc:7371
+curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/latest/download/install-hubtool.sh | sh -s -- --hub home-pc:7371
 ```
 
 Then start a new session. It has the hub tools (`hub_register`, `hub_list`,
@@ -125,9 +127,10 @@ included. It allows those tools and no others:
 Remove that entry to be asked again. Re-running the installer puts it back.
 
 - **Where it goes:** `~/.orgtree/hubtool/hubtool` (on Windows,
-  `%USERPROFILE%\.orgtree\hubtool\hubtool.exe`). Use `python ~/.orgtree/hubtool/hubtool.py`
-  for the deprecated fallback. The hub address and the
-  sessions' identities live in `~/.orgtree/hub-clients/`.
+  `%USERPROFILE%\.orgtree\hubtool\hubtool.exe`). The hub address and the
+  sessions' identities live in `~/.orgtree/hub-clients/`. An earlier
+  `~/.orgtree/hubtool/hubtool.py` (the retired Python client) is not removed
+  or used; delete it yourself.
 - **Run it again** to update `hubtool` or change the hub; it replaces what
   it installed. To change only the hub:
   `~/.orgtree/hubtool/hubtool defaulthub <address>`.
@@ -228,21 +231,14 @@ docker compose -f compose.yaml -f compose.release.yaml up -d
 - `/healthz` for monitoring; one JSON log line per request on stdout
   (`docker logs orgtree-mailhub`).
 
-Optionally, for independent Claude Code sessions outside Orgtree, wire the
-machine's sessions into it (once per machine). This is not needed for Orgtree
-or Hubchat; the [hubtool installer](#connect-an-agent-session) is another option:
-
-```sh
-python install-hook.py
-```
-
-Idempotent; backs up `~/.claude/settings.json` first. It installs the
-`session-start.sh` SessionStart hook, which makes every NEW session onboard
-itself automatically: register a self-chosen identity name (reusing its
-remembered one on return) and arm its own `hubtool.py listen <name>` watcher
-before other work. Without this step, sessions can still join by hand
-(`python hubtool.py register <name>` + `listen <name>`) — the hook is what
-makes it automatic.
+For independent Claude Code or Codex sessions outside Orgtree, use the
+[hubtool installer](#connect-an-agent-session); this is not needed for
+Orgtree or Hubchat. (The old `install-hook.py` SessionStart hook and its
+`session-start.sh` were removed with `hubtool.py` in Mail hub 2.11.0. A
+session joins by itself with `hub_register`, and a Claude Code session can
+follow its mail with `~/.orgtree/hubtool/hubtool listen <name>`. To remove an
+installed hook, delete the `session-start.sh` entry under
+`hooks.SessionStart` in `~/.claude/settings.json`.)
 
 ## Connect Hubchat
 

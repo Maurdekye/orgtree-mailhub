@@ -430,30 +430,28 @@ v2 (see `docs/v2.md` for what each proves; all on throwaway databases):
 - `cargo test --test concurrency` / `--test v2_behaviour` — races and v2's
   deliberate differences.
 - `cargo test --test differential -- --ignored` — v1 and v2 side by side,
-  a v1 store imported, and `hubtool.py` against both.
+  a v1 store imported, and hubtool (`HUBTOOL_BIN`) against both.
 - `python tools/verify-docker.py [--upgrade]` — the image, its PostgreSQL
   container and the in-place upgrade from a v1 volume, end to end.
 
 v1's Python server left the tree in v2.0.0: its protocol suite lives on
 as `hub/tests/hub_suite.rs`, and the tests that still run v1 (the
-side-by-side comparisons, hubtool's suite) take it from git history
+side-by-side comparisons) take it from git history
 (`tests/v1_reference.py`, commit 79a7c51; `pip install -r
 tests/requirements.txt`).
 
-- `python tests/test_hubtool.py` / `tests/test_hubtool_migration.py` — the
-  session-client tool and its identity-store migration.
-- `python tests/test_hubtool_threads.py` — hubtool's threads (2.7.0)
-  against an in-memory hub written from the contract: the thread list,
-  create, close and reopen, sends through `/api/threads/send` only, history
-  by thread and by main conversation, thread news in polls, older hubs.
-- `python tests/test_install_hubtool.py` — the one-line installers without
-  running them (the checksum they name, both scripts parse, the README's
-  URLs). `python tests/install_hubtool_e2e.py --hub <scratch hub>
-  [--real-sessions]` runs them for real in a throwaway home, and with
-  `--real-sessions` drives a real Claude Code and Codex session through the
-  hub tools, allowed only by the pre-approval the installer wrote, beside a
-  control session without it that the CLI refuses (it spends model usage);
-  `--stub-clients` where neither CLI is installed.
+- `HUBTOOL_BIN=<hubtool> python tests/test_hubtool_binary.py` and
+  `tests/test_hubtool_secure.py`: the Rust hubtool across its process
+  boundary (CLI, MCP, threads, history, reactions, the identity-store
+  migration, secure hubs and invite files) against the in-memory fake hubs
+  of `tests/hubtool_fakehub.py`.
+- `python tests/test_install_hubtool.py`: the installers, run in a
+  throwaway home with stand-in tools: the release installer picks the
+  binary for Linux x86-64, macOS arm64 and macOS x86-64 and refuses a
+  download it was not released with; other systems get build-from-source
+  instructions; the Mail hub wrappers hand over to the pinned hubtool
+  release; staging, both scripts parse, the README's URLs and the workflows'
+  asset lists.
 
 ## Releases
 
@@ -467,12 +465,12 @@ DRAFT before anything is public (USER 2026-11-27 m83564ad801f0, mabde2ca29ca3):
    to publish comes before this; Orgtree's and Hubchat's tags can be pushed at the same
    time, since no app waits for another's CI.
 3. `.github/workflows/release.yml` runs: it checks the tag against `hub/Cargo.toml` and
-   the notes file; writes the hubtool assets as committed at the tag
+   the notes file; writes the two installer wrappers as committed at the tag
    (`tools/hubtool-assets.py`); builds and smokes the image for linux/amd64 and
    linux/arm64, each on its own native runner (`build-image.yml`,
    `.github/ci/image/smoke.sh`: a fresh PostgreSQL 18 and volume, healthy, `/healthz`
    ok with the version, `docker stop` exits 0); writes `build-info-docker.json` and one
-   `SHA256SUMS` over all seven files; creates the draft with every one of them; and
+   `SHA256SUMS` over all six files; creates the draft with every one of them; and
    re-reads the draft from GitHub to check each file against `SHA256SUMS`. Green means
    **draft ready**. If any step fails, the summary says **NOT published, draft left**:
    delete the draft (`gh release delete v<version> -R Maurdekye/orgtree-mailhub --yes`
@@ -526,7 +524,7 @@ a locally built hub.
 
 ### Standalone hubtool releases
 
-The README pins a `hubtool-vX.Y.Z` release. The CLI has its own
+The root installer wrappers pin a `hubtool-vX.Y.Z` release. The CLI has its own
 `hubtool/Cargo.toml` and lockfile. To verify a checkout, run
 `cargo test --locked --manifest-path hubtool/Cargo.toml` and
 `cargo build --locked --manifest-path hubtool/Cargo.toml`. Set
@@ -534,41 +532,48 @@ The README pins a `hubtool-vX.Y.Z` release. The CLI has its own
 `python tests/test_hubtool_secure.py` and `python tests/test_hubtool_binary.py`.
 Both use temporary homes and local fake hubs.
 
-Update the CLI package version, lockfile and README URLs together.
+Update the CLI package version, its lockfile and the tag line of the two
+root wrappers together.
 Write `docs/hubtool-release-notes-X.Y.Z.md` for the new version. Staging
 checks that the file exists and the draft uses it as the release body.
 A push to `ci-test/hubtool` runs `hubtool-release.yml` and uploads workflow
-artifacts only. It tests both release executables, checks static linking
-on Linux, stamps the installer templates in `hubtool/` with the release
-tag and SHA-256 hashes, and stages both executables, both installers,
-the Python fallback and `SHA256SUMS`. Check the staged files before tagging.
+artifacts only. It builds and tests the four release executables (Windows
+x64, Linux x86-64, macOS arm64 on `macos-15`, macOS x86-64 on
+`macos-15-intel`), checks static linking on Linux and the architecture on
+macOS, stamps the installer templates in `hubtool/` with the release tag and
+SHA-256 hashes, and stages the four executables, both installers and
+`SHA256SUMS` (seven files). Check the staged files before tagging.
 
 A matching `hubtool-vX.Y.Z` tag additionally creates a draft and checks
 the uploaded assets. Publish the verified draft with **Set as latest
 release** unchecked (`gh release edit <tag> --draft=false --latest=false`).
 Keep the server release as latest. The image workflow skips hubtool tags.
 
-### Legacy server release assets
+### The server release's installer wrappers
 
-The repository-root installers and `tools/hubtool-assets.py` still package
-the Python client on the server release for older installation links.
-The commands below apply only to those server assets.
+The README's one-line commands download `install-hubtool.ps1` and
+`install-hubtool.sh` from the latest Mail hub release. Both are thin
+wrappers in the repository root: each downloads the installer of the hubtool
+release it pins (`HUBTOOL_TAG` / `$HubtoolTag`, `hubtool-v<version>`) and
+runs it with the same arguments. They must pin the version in
+`hubtool/Cargo.toml`, and that hubtool release must be published before the
+Mail hub release that carries them.
 
 ```sh
-python tools/hubtool-assets.py --check        # the installers name hubtool.py
-python tools/hubtool-assets.py dist <tag>     # the assets as committed at <tag>
-gh release upload <tag> dist/*                # hubtool.py, both installers, SHA256SUMS
+python tools/hubtool-assets.py --check        # both wrappers pin hubtool/Cargo.toml's version
+python tools/hubtool-assets.py dist <tag>     # the wrappers as committed at <tag>, and SHA256SUMS
+gh release upload <tag> dist/*                # both wrappers and SHA256SUMS
 ```
 
 `release.yml` puts them in every draft. For a hand-made release, upload them before
 publishing:
 `release-image.yml` appends its lines to the `SHA256SUMS` it finds, and a later
-upload of the hubtool `SHA256SUMS` would drop them (`gh release upload` refuses to
+upload of the wrappers' `SHA256SUMS` would drop them (`gh release upload` refuses to
 overwrite unless `--clobber`; if you had to, re-run `release-image.yml`).
 
-After changing `hubtool.py`, run `python tools/hubtool-assets.py --stamp`
-and commit the two installers with it (`tests/test_install_hubtool.py`
-fails until you do).
+When the hubtool version changes, change the tag line of both wrappers with it
+(`tools/hubtool-assets.py --check` and `tests/test_install_hubtool.py` fail
+until you do).
 - `python tools/verify-docker.py` — builds an isolated image/container/volume
   (`mailhub-verify*`, loopback ports 7391/7392), drives the real wire
   protocol end to end including a restart-persistence pass, and removes

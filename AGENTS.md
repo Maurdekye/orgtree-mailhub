@@ -1,5 +1,22 @@
 # Mail hub development invariants
 
+- 2026-12-17: `hubtool.py` is retired (Mail hub 2.11.0). The Rust `hubtool`
+  is the only mail hub client for standalone agent sessions. The installers
+  fetch only its executable: Windows x64, Linux x86-64, macOS arm64 and
+  macOS x86-64 (`hubtool-release.yml`); any other system gets
+  build-from-source instructions. The repository-root `install-hubtool.{sh,ps1}`
+  are thin wrappers that run the installer of the hubtool release pinned in
+  them (`hubtool-v<hubtool/Cargo.toml version>`, kept equal by
+  `tools/hubtool-assets.py --check`), so that hubtool release is published
+  before the Mail hub release carrying them. The `session-start.sh` /
+  `install-hook.py` SessionStart hook went with it (removed, not ported).
+  hubtool's Python tests run the binary (`HUBTOOL_BIN`) against
+  `tests/hubtool_fakehub.py`. New client features go into the Rust tool only.
+  [decided: user 2026-12-17 m0b03d8488d5b, m116be4478fd5 "A: macOS builds,
+  remove in 2.11.0"; Orgtree docket
+  phase-out-hubtool-py-rust-hubtool-is-canonical-a; verified:
+  tests/test_install_hubtool.py, tests/test_hubtool_binary.py,
+  tests/test_hubtool_secure.py]
 - 2026-12-17: Feeds (feature `feeds`, 2.11.0, schema 27; docs/v2-additions.md
   "Feeds"; the team's rulings in the feeds design's contract-clarifications).
   One open board per hub, named by its slug; nobody owns it.
@@ -210,8 +227,8 @@
   `--force`; `--json` remains scripts-only). Validation and file write happen
   before transaction commit so errors never leave orphan DB rows.
   `orgtree-mailhub-client::InviteFile` parses v1 files and legacy `--json`
-  output with redacted `Debug`. `hubtool.py` adds `--invite-file` on `addhub`
-  and `set-token` (stamped in `install-hubtool.{ps1,sh}`).
+  output with redacted `Debug`. `hubtool` (1.0.1; `hubtool.py` until 2.11.0)
+  adds `--invite-file` on `addhub` and `set-token`.
   [decided: user 2026-12-15 med6f95034c17, mcf39bfc36d6f, m0bf72296423c,
   mfe3078c9babc via Orgtree docket
   secure-hubs-one-step-invite-files-open-the-file-t; verified:
@@ -254,7 +271,7 @@
     existing values via `COALESCE`), drops rows on `token revoke`, and suppresses
     delivery whenever `secure` is on without an active `member` token id.
   - CLI-only administration (`orgtree-mailhub token|invite <create|list|revoke>`);
-    no network HTTP admin API. `hubtool.py` refuses 3xx redirects without
+    no network HTTP admin API. `hubtool` refuses 3xx redirects without
     forwarding headers and stores per-profile hub tokens in `clients.sqlite3`
     (`hub_tokens`) via `set-token` / `addhub --token-stdin|--invite-stdin`.
   - Schema 26 is additive (`IF NOT EXISTS`); tests faking schema < 26 may drop
@@ -394,7 +411,7 @@
     {thread_active}`, `POST /api/threads/send`, sync/poll `thread_active`)
     carries per-thread "active now" / "last seen" info symmetrically across all
     kinds (respecting Invisible and lockdown).
-  - `hubtool.py` checks `/healthz` `client_kinds` to register `"agent"` (legacy
+  - `hubtool` checks `/healthz` `client_kinds` to register `"agent"` (legacy
     `"chat"` on older hubs). Custom tools/protocols are recommended to declare a
     custom type or `agent/` subtype.
   [decided: user 2026-12-05 mb1f535a26edd, me0818eca230a, m6173643b3444,
