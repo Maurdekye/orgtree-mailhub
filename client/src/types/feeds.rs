@@ -860,8 +860,10 @@ pub enum FeedDeliveryChange {
     },
     /// `{"type":"name","at":...}`
     Name { at: String },
-    /// `{"type":"picture","revision":...,"at":...}`
-    Picture { revision: String, at: String },
+    /// `{"type":"picture","revision":...,"at":...}`. K29: the hub always sends the real
+    /// revision; it is read as optional so that a hub leaving it out (or `null`) cannot
+    /// fail the whole page. `None` is written without the key.
+    Picture { revision: Option<String>, at: String },
     /// A change type from a newer hub, kept verbatim.
     Other(Value),
 }
@@ -879,7 +881,11 @@ impl<'de> Deserialize<'de> for FeedDeliveryChange {
                 reactions: Option<Vec<FeedReaction>>,
             },
             Name { at: String },
-            Picture { revision: String, at: String },
+            Picture {
+                #[serde(default)]
+                revision: Option<String>,
+                at: String,
+            },
         }
         let value = Value::deserialize(d)?;
         let known = matches!(
@@ -916,9 +922,10 @@ impl Serialize for FeedDeliveryChange {
                 None => serde_json::json!({"type": "reactions", "post_id": post_id}),
             },
             FeedDeliveryChange::Name { at } => serde_json::json!({"type": "name", "at": at}),
-            FeedDeliveryChange::Picture { revision, at } => {
-                serde_json::json!({"type": "picture", "revision": revision, "at": at})
-            }
+            FeedDeliveryChange::Picture { revision, at } => match revision {
+                Some(r) => serde_json::json!({"type": "picture", "revision": r, "at": at}),
+                None => serde_json::json!({"type": "picture", "at": at}),
+            },
             FeedDeliveryChange::Other(v) => v.clone(),
         };
         v.serialize(s)
