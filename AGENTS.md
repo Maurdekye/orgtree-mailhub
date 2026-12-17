@@ -101,8 +101,10 @@
     another one); `rev` never moves while subscribed. Below
     `changes_floor`: `reset`, then a rebuild cursor over retained posts. The
     `name`/`picture` changes are the same for every reader (K29).
-  - Subscribe marks only through `feeds::marks::mark`. Push: `device_push.feeds`
-    opt-in; UnifiedPush queued only at fan-out (K25); Web Push rechecks at
+  - Subscribe selects, marks and replays through A1's read core
+    (`page::select` with `read_extras: false`, `marks::mark`, `Page::receipt`,
+    `page::replay`); only limit 0 keeps its own receipt (`replay_zero`).
+    Push: `device_push.feeds` opt-in; UnifiedPush queued only at fan-out (K25); Web Push rechecks at
     dispatch through `feed_push_marks`.
   [decided: user 2026-12-17 via the feeds docket (contract A2-A6,
   clarifications K4-K6, K16, K25, K26, K28, K29); verified:

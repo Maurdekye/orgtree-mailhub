@@ -15,7 +15,6 @@
 //! replays the original selection (still visible, with its pre-read flags
 //! and fresh counts) and subscribes nothing again.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use deadpool_postgres::GenericClient;
@@ -28,7 +27,6 @@ use crate::feeds::admission::{self, Account};
 use crate::feeds::cursor::{self, ReadKind};
 use crate::feeds::error::FeedError;
 use crate::feeds::page::{self, Ask};
-use crate::feeds::posts::{self, PostRow};
 use crate::feeds::store::{self, FeedRow};
 use crate::feeds::visibility::View;
 use crate::feeds::{counts, limits, marks, news, ops};
@@ -71,7 +69,11 @@ pub async fn subscribe(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let feed = store::live(&tx, &slug, true).await?;
     if let Some(receipt) = ops::prior(&tx, &me, &key, ROUTE, &args).await? {
         let state = store::account_state(&tx, feed.n, &me).await?;
-        let answer = replay(&tx, hub, &me, &feed, &view, &state, &receipt).await?;
+        // a page receipt is A1's (`page::replay`); limit 0 keeps its own
+        let answer = match page::replay(&tx, &feed, &me, &view, &state, &receipt).await? {
+            Some(p) => p.json(&hub.hub_id, &me, &feed.slug, &view),
+            None => replay_zero(&tx, hub, &me, &feed, &view, &state, &receipt).await?,
+        };
         drop(tx);
         admission::seen(hub, &me).await?;
         return ok(answer);
@@ -85,15 +87,13 @@ pub async fn subscribe(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         let answer = older(&tx, hub, &me, &feed, &view, &state, lo, Vec::new()).await?;
         (answer, json!({ "seqs": [], "read": [], "lo": lo }))
     } else {
-        let p = page::select(&tx, &feed, &me, &view, &state, Ask { boundary: None, limit, unread_only }).await?;
-        let seqs: Vec<i64> = p.rows.iter().map(|r| r.seq).collect();
-        let read: Vec<bool> = p.posts.iter().map(|v| v["read"] == json!(true)).collect();
-        let lo = seqs.first().copied().unwrap_or(state.start_seq.unwrap_or(feed.head) + 1);
+        let p = page::select(&tx, &feed, &me, &view, &state, Ask { boundary: None, limit, unread_only, read_extras: false }).await?;
+        let seqs = p.seqs();
         // marks: exactly the returned posts, through the one writer of read
         // marks (feed_accounts, then feed_read_ranges), before the receipt
         let m = marks::mark(&tx, &feed, &me, &view, marks::Mark { seqs: &seqs, through: None, inspected: true }, clock::now()).await?;
         marked = m.changed;
-        (p.json(&hub.hub_id, &me, &feed.slug, &view), json!({ "seqs": seqs, "read": read, "lo": lo }))
+        (p.json(&hub.hub_id, &me, &feed.slug, &view), p.receipt())
     };
     ops::keep(&tx, &me, &key, ROUTE, &feed.slug, &args, &receipt, clock::now()).await?;
     if changed || marked {
@@ -133,7 +133,7 @@ async fn start(tx: &impl GenericClient, feed: &FeedRow, me: &Account) -> Result<
 #[allow(clippy::too_many_arguments)]
 async fn older(c: &impl GenericClient, hub: &Hub, me: &Account, feed: &FeedRow, view: &View, state: &store::AccountState, lo: i64, posts: Vec<Value>) -> Result<Value, tokio_postgres::Error> {
     let more = counts::more(c, feed.n, feed.bounds(), lo).await?;
-    let (more_unread, _) = marks::unread_outside(c, feed.n, me, view, state.read_through, lo, i64::MAX).await?;
+    let (more_unread, _, _) = marks::unread_outside(c, feed.n, me, view, state.read_through, lo, i64::MAX).await?;
     let mut v = json!({ "posts": posts, "more": more, "more_unread": more_unread });
     if more > 0 {
         v["before_cursor"] = json!(cursor::read_cursor(ReadKind::Before, &hub.hub_id, me, &feed.slug, view, lo));
@@ -141,24 +141,9 @@ async fn older(c: &impl GenericClient, hub: &Hub, me: &Account, feed: &FeedRow, 
     Ok(v)
 }
 
-/// A retry: the original selection, still visible, with its pre-read flags,
-/// and fresh counts.
-async fn replay(c: &impl GenericClient, hub: &Hub, me: &Account, feed: &FeedRow, view: &View, state: &store::AccountState, receipt: &Value) -> Result<Value, tokio_postgres::Error> {
-    let seqs: Vec<i64> = receipt["seqs"].as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
-    let read: Vec<bool> = receipt["read"].as_array().map(|a| a.iter().map(|b| b == &json!(true)).collect()).unwrap_or_default();
+/// A retry of a limit 0 subscribe (its receipt has no page): no posts, and
+/// fresh counts below the boundary it answered with.
+async fn replay_zero(c: &impl GenericClient, hub: &Hub, me: &Account, feed: &FeedRow, view: &View, state: &store::AccountState, receipt: &Value) -> Result<Value, tokio_postgres::Error> {
     let lo = receipt["lo"].as_i64().unwrap_or(feed.head + 1);
-    let flags: HashMap<i64, bool> = seqs.iter().copied().zip(read).collect();
-    let rows = if seqs.is_empty() {
-        Vec::new()
-    } else {
-        db::query(
-            c,
-            &format!("SELECT {} FROM feed_posts p WHERE p.feed_n = $1 AND p.seq = ANY($2) AND p.removed_at IS NULL ORDER BY p.seq", posts::COLS),
-            &[&feed.n, &seqs],
-        )
-        .await?
-    };
-    let rows: Vec<PostRow> = rows.iter().map(PostRow::read).filter(|p| view.sees(&p.from)).collect();
-    let rendered = posts::render(c, feed.n, &feed.slug, &rows, view, &flags).await?;
-    older(c, hub, me, feed, view, state, lo, rendered).await
+    older(c, hub, me, feed, view, state, lo, Vec::new()).await
 }
