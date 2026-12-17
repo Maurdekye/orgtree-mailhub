@@ -239,7 +239,7 @@ fn a4_subscribe_state_delivery_mark_read() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(&page.changes[3], FeedDeliveryChange::Name { at } if at.ends_with("11:12:00Z")));
-    assert!(matches!(&page.changes[4], FeedDeliveryChange::Picture { revision, .. } if revision == "r1"));
+    assert!(matches!(&page.changes[4], FeedDeliveryChange::Picture { revision, .. } if revision.as_deref() == Some("r1")));
 
     let future: FeedDeliveryPage = serde_json::from_value(json!({"changes":[{"type":"poll","x":1}],"cursor":"M22"})).unwrap();
     assert!(matches!(&future.changes[0], FeedDeliveryChange::Other(v) if v["type"] == "poll"));
