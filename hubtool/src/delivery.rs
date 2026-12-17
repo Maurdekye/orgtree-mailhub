@@ -9,6 +9,8 @@ use mailhub_client::FeedNewsChange;
 pub struct FeedNewsBatch {
     cursor: Option<String>,
     changes: Vec<FeedNewsChange>,
+    /// The round asked with an empty news cursor: a snapshot (A6).
+    snapshot: bool,
 }
 
 #[derive(Default)]
@@ -194,8 +196,10 @@ impl App {
         let mut ask = true;
         // P8: feed news only for an identity with feed rows on this hub; otherwise the
         // body stays exactly as before feeds.
+        let cursor = self.feed_news_cursor(p, h)?;
         let mut news = FeedNewsBatch {
-            cursor: self.feed_news_cursor(p, h)?,
+            snapshot: cursor.as_deref() == Some(""),
+            cursor,
             changes: vec![],
         };
         loop {
@@ -281,6 +285,9 @@ impl App {
         // Feed news first: fetch what it points at and store it, then the news cursor.
         let mut gone = vec![];
         if let Some(cursor) = &news.cursor {
+            if news.snapshot {
+                self.feed_reconcile_all(p, h)?;
+            }
             gone = self.feed_news(p, h, &news.changes).await;
             self.set_feed_news_cursor(p, h, cursor)?;
         }

@@ -264,7 +264,8 @@ fn sub(db: &Connection, n: &str, h: &str, feed: &str) -> Result<Option<Sub>> {
 }
 
 /// Create or move a subscription row. `cursor: None` keeps a row's cursor when its rev is
-/// unchanged (a repeated subscribe); `high_seq` only ever grows.
+/// unchanged (a repeated subscribe); `high_seq` only ever grows. The row is left `dirty`:
+/// the next round pulls its delivery once (a post made before that round may have no hint).
 #[allow(clippy::too_many_arguments)]
 pub fn put_sub(db: &Connection, n: &str, h: &str, feed: &str, rev: u64, cursor: &str, high_seq: u64, display: Option<&str>, keep_same_rev: bool) -> Result<()> {
     let old = sub(db, n, h, feed)?;
@@ -274,8 +275,8 @@ pub fn put_sub(db: &Connection, n: &str, h: &str, feed: &str, rev: u64, cursor: 
         None => (cursor.to_string(), high_seq),
     };
     db.execute(
-        "INSERT INTO feed_subs(name,hub,feed_id,rev,cursor,high_seq,overflow,dirty,display_name,updated_at) VALUES(?1,?2,?3,?4,?5,?6,0,0,?7,?8)
-         ON CONFLICT(name,hub,feed_id) DO UPDATE SET rev=?4, cursor=?5, high_seq=?6, display_name=?7, updated_at=?8, rebuilding=0",
+        "INSERT INTO feed_subs(name,hub,feed_id,rev,cursor,high_seq,overflow,dirty,display_name,updated_at) VALUES(?1,?2,?3,?4,?5,?6,0,1,?7,?8)
+         ON CONFLICT(name,hub,feed_id) DO UPDATE SET rev=?4, cursor=?5, high_seq=?6, dirty=1, display_name=?7, updated_at=?8, rebuilding=0",
         params![n, h, feed, rev.to_string(), cursor, high.to_string(), display, now()],
     )?;
     keep_digest(db, n, h, feed)?;
@@ -444,12 +445,7 @@ impl App {
         let head = self.client(p, h)?.resolve_feed(FeedResolveRequest::new(feed)).await?;
         ensure!(head.feed.state.mode == FeedMode::Subscribe, "the hub does not show the subscription yet");
         let start = head.feed.state.start.unwrap_or(head.head);
-        let db = &self.store.db;
-        put_sub(db, &p.name, h, feed, head.feed.state.rev, "", start, head.feed.name.as_deref(), true)?;
-        // The next poll pulls delivery once: posts made after the subscription but before
-        // that poll get no `dirty` hint (an empty news cursor only snapshots state).
-        db.execute("UPDATE feed_subs SET dirty=1 WHERE name=? AND hub=? AND feed_id=?", params![p.name, h, feed])?;
-        Ok(())
+        put_sub(&self.store.db, &p.name, h, feed, head.feed.state.rev, "", start, head.feed.name.as_deref(), true)
     }
 
     /// After a successful `state mode=off` through hubtool.
@@ -540,6 +536,15 @@ impl App {
             }
         }
         Ok(false)
+    }
+
+    /// A6: a round whose news cursor was empty (the first round, after a `reset` or after
+    /// a refused cursor) carries only a snapshot of personal state, so the hints of the
+    /// stretch before it are lost. Every subscription of this identity on `h` pulls its
+    /// delivery once; `high_seq` keeps shown posts from coming back.
+    pub fn feed_reconcile_all(&self, p: &Profile, h: &str) -> Result<()> {
+        self.store.db.execute("UPDATE feed_subs SET dirty=1 WHERE name=? AND hub=?", params![p.name, h])?;
+        Ok(())
     }
 
     /// Act on one poll's feed news. A feed whose fetch fails stays `dirty` and is tried
