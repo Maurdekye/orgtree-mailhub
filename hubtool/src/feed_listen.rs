@@ -735,6 +735,32 @@ mod tests {
         assert_eq!(pending(&db), ["p12", "p13", "p14", "p15"]);
     }
 
+    /// A `refresh` (a block either way or a lockdown changed what this reader may see)
+    /// works as a reset (lead 2026-12-17): the cursor starts again, nothing waiting is
+    /// handed over while the rebuild runs, and a waiting post the rebuild doesn't show
+    /// again is dropped at its end.
+    #[test]
+    fn a_refresh_drops_a_waiting_post_the_rebuild_no_longer_shows() {
+        let db = db();
+        put_sub(&db, "bot", "h", "build", 5, "", 10, None, true).unwrap();
+        let two = [change(post("p11", 11, "peer.1", "from a sender now blocked")), change(post("p12", 12, "peer.2", "b"))];
+        apply(&db, "bot", "h", "build", "me.1", &two, false, "M2").unwrap();
+        assert_eq!(pending(&db), ["p11", "p12"]);
+        mark_refresh(&db, "bot", "h", "build").unwrap();
+        assert_eq!(sub(&db, "bot", "h", "build").unwrap().unwrap().cursor, "", "delivery starts again");
+        let dirty: i64 = db
+            .query_row("SELECT dirty FROM feed_subs WHERE name='bot' AND hub='h' AND feed_id='build'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dirty, 1, "the next round pulls the rebuild");
+        assert!(take(&db, "bot", "h").unwrap().is_empty(), "nothing is handed over while the rebuild runs");
+        // The rebuild, as the hub now answers this reader: p11 is hidden.
+        apply(&db, "bot", "h", "build", "me.1", &[change(post("p12", 12, "peer.2", "b"))], false, "M1").unwrap();
+        assert_eq!(pending(&db), ["p12"]);
+        let d = take(&db, "bot", "h").unwrap();
+        let shown: Vec<&str> = d[0].shown.iter().map(|s| s.post.id.as_str()).collect();
+        assert_eq!(shown, ["p12"], "the hidden sender's post is never handed over");
+    }
+
     #[test]
     fn subscribing_again_with_the_same_rev_keeps_the_cursor() {
         let db = db();
