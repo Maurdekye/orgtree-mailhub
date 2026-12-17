@@ -1,7 +1,8 @@
 # Phase 1 CI for orgtree-mailhub-client (mailhub_client):
 #   native  — feature-matrix checks, example command_bot, rustdoc (-D warnings),
 #             hermetic unit/mock-hub tests (incl. wasm32 Fetch redirect spec),
-#             and real PostgreSQL 18 fixture_hub contract tests.
+#             and real PostgreSQL 18 contract tests (fixture_hub, the feeds
+#             against the real hub, hubtool's feed command against it).
 #   wasm32  — cross-compile check for Hubchat Web (wasm32-unknown-unknown, default + no-default).
 #   android — cross-compile check for Android arm64 (aarch64-linux-android, default + no-default).
 #
@@ -20,6 +21,7 @@ on:
       - 'Cargo.lock'
       - 'client/**'
       - 'hub/**'
+      - 'hubtool/**'
       - '.github/workflows/ci-client.yml'
   workflow_dispatch:
 
@@ -81,12 +83,22 @@ jobs:
         run: cargo doc --locked --no-deps -p orgtree-mailhub-client --all-features
 
       - name: Hermetic unit and mock-hub tests (no PostgreSQL)
-        run: cargo test --locked -p orgtree-mailhub-client --features mock-hub,pictures --lib --test unit_core --test unit_protocol
+        run: cargo test --locked -p orgtree-mailhub-client --features mock-hub,pictures --lib --test unit_core --test unit_protocol --test unit_feeds --test feeds_wire --test feeds_stall
+
+      - name: Doc tests
+        run: cargo test --locked -p orgtree-mailhub-client --features mock-hub,pictures --doc
 
       - name: Fixture hub contract tests against PostgreSQL 18
         env:
           HUB_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
-        run: cargo test --locked -p orgtree-mailhub-client --features mock-hub,pictures --test fixture_hub
+        run: cargo test --locked -p orgtree-mailhub-client --features mock-hub,pictures --test fixture_hub --test feeds_real_hub
+
+      - name: hubtool's feed command against the real hub (PostgreSQL 18)
+        env:
+          HUB_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+        run: |
+          cargo build --locked --manifest-path hubtool/Cargo.toml
+          HUBTOOL_BIN="$PWD/hubtool/target/debug/hubtool" cargo test --locked -p orgtree-mailhub-client --features mock-hub,pictures --test hubtool_real_hub
 
   wasm32:
     name: Cross-compile wasm32-unknown-unknown
