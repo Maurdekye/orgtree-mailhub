@@ -859,3 +859,99 @@ async fn post_limits_are_the_ordinary_ones() {
     let r = fx.send_with(&ann, json!({ "feed_id": feed, "body": "ok", "files": [a, b] })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
 }
+
+// ------------------------------------------------------------------ long bodies (clarification P1)
+
+impl Fx {
+    async fn body(&self, who: &Id, feed: &str, post_id: &str, range: Option<&str>) -> Resp {
+        let path = format!("/api/feeds/body?hub_id={}&feed_id={feed}&post_id={post_id}", self.hub_id);
+        let mut c = Call::new("GET", &path).auth(pair(&who.0, &who.1));
+        if let Some(r) = range {
+            c = c.header("range", r);
+        }
+        c.send(&self.hub).await
+    }
+}
+
+/// 70,000 characters, mostly two-byte, so a cut by characters and one by bytes differ.
+fn long_text() -> String {
+    let mut s = String::new();
+    while s.chars().count() < 70_000 {
+        s.push_str("é-ü-");
+    }
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_bodies_preview_in_the_post_whole_text_from_the_body_route() {
+    let fx = fresh("fxbody", &[]).await;
+    let ann = register(&fx.hub, "ann").await;
+    let bob = register(&fx.hub, "bob").await;
+    let cat = register(&fx.hub, "cat").await;
+    let feed = feed_slug("build");
+    fx.send(&ann, &feed, "start", true).await;
+    let text = long_text();
+    let preview: String = text.chars().take(20_000).collect();
+
+    // a long text staged as body_part, and the same length sent inline
+    let part = fx.upload_ok(&ann, &feed, "body.txt", text.as_bytes()).await;
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "body_part": part })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let p_part = r.json()["post_id"].as_str().unwrap().to_string();
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "body": text })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let p_inline = r.json()["post_id"].as_str().unwrap().to_string();
+    let p_short = fx.send(&ann, &feed, "short text", false).await;
+
+    for p in [&p_part, &p_inline] {
+        // bob has not read them yet; the body route marks nothing
+        let r = fx.body(&bob, &feed, p, None).await;
+        assert_eq!(r.code(), 200, "{}", r.text());
+        assert_eq!(r.text(), text, "the whole text");
+        let ct = r.headers.get("content-type").unwrap().to_str().unwrap().to_string();
+        assert_eq!(ct, "text/plain; charset=utf-8");
+        assert_eq!(r.headers.get("x-content-type-options").map(|v| v.to_str().unwrap()), Some("nosniff"));
+        let cc = r.headers.get("cache-control").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        assert!(cc.contains("private") && cc.contains("no-store"), "cache-control {cc}");
+        let r = fx.body(&bob, &feed, p, Some("bytes=10-19")).await;
+        assert_eq!(r.code(), 206, "{}", r.text());
+        assert_eq!(r.body.as_ref(), &text.as_bytes()[10..20]);
+    }
+    let r = fx.post_keyed(&bob, "/api/feeds/read", json!({ "feed_id": feed, "unread_only": true, "limit": 256 })).await;
+    assert_eq!(r.code(), 200, "unread read (A1): {}", r.text());
+    let unread: Vec<Value> = r.json()["posts"].as_array().cloned().unwrap_or_default().iter().map(|p| p["id"].clone()).collect();
+    assert!(unread.contains(&json!(p_part)) && unread.contains(&json!(p_inline)), "the body route marked nothing: {unread:?}");
+
+    // the post carries the preview and the size; the body file is not one of its files
+    for p in [&p_part, &p_inline] {
+        let post = fx.post_of(&ann, &feed, p).await.unwrap();
+        assert_eq!(post["body"], json!(preview), "first 20,000 characters");
+        assert_eq!(post["body_bytes"], json!(text.len().to_string()));
+        assert_eq!(post["files"], json!([]), "the body file is not listed");
+    }
+    // a short post has its whole text inline and no body_bytes; the route still answers it (inferred, as direct mail)
+    let post = fx.post_of(&ann, &feed, &p_short).await.unwrap();
+    assert_eq!(post["body"], json!("short text"));
+    assert!(post.get("body_bytes").is_none());
+    let r = fx.body(&bob, &feed, &p_short, None).await;
+    assert_eq!((r.code(), r.text()), (200, "short text".to_string()));
+
+    // a body part is consumed once and is not also an attachment
+    let part2 = fx.upload_ok(&ann, &feed, "b2.txt", text.as_bytes()).await;
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "body_part": part2, "files": [part2] })).await;
+    assert_err(&r, 422, "feed_invalid");
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "body_part": part })).await;
+    assert_eq!(r.code(), 409, "a consumed body part: {}", r.text());
+    // not UTF-8
+    let bin = fx.upload_ok(&ann, &feed, "b.bin", &[0xff, 0xfe, 0x00]).await;
+    assert_err(&fx.send_with(&ann, json!({ "feed_id": feed, "body_part": bin })).await, 422, "feed_invalid");
+
+    // visibility and removal
+    fx.block(&cat, &ann.0, true).await;
+    assert_err(&fx.body(&cat, &feed, &p_part, None).await, 404, "feed_not_found");
+    assert_err(&fx.body(&bob, &feed, "p-none", None).await, 404, "feed_not_found");
+    assert_eq!(fx.remove(&ann, &feed, &p_part, &op()).await.code(), 200);
+    assert_err(&fx.body(&bob, &feed, &p_part, None).await, 404, "feed_not_found");
+    let r = Call::new("GET", &format!("/api/feeds/body?hub_id={}&feed_id={feed}&post_id={p_inline}", fx.hub_id)).send(&fx.hub).await;
+    assert_eq!(r.code(), 401, "no credentials: {}", r.text());
+}
