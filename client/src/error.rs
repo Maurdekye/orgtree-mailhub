@@ -198,6 +198,9 @@ impl Error {
 }
 
 /// Structured, non-2xx Mail hub refusal parsed from HTTP or `/api/stream` answer bodies.
+///
+/// [`Refusal::Feed`] carries its [`FeedRefusal`] boxed, so that every `Result` of the crate
+/// stays small; fields read through the box as usual.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Refusal {
@@ -249,7 +252,7 @@ pub enum Refusal {
     ServerError { status: u16, detail: String },
     /// A feed route's structured refusal (Mail hub 2.11.0 `feeds`).
     #[error("feed refusal: {0}")]
-    Feed(FeedRefusal),
+    Feed(Box<FeedRefusal>),
     #[error("hub error ({status}): {detail}")]
     Other {
         status: u16,
@@ -301,7 +304,7 @@ pub fn classify_error(status: u16, retry_after_header: Option<&str>, body: Value
                     _ => None,
                 };
                 let max_bytes = body.get("max_message_bytes").and_then(Value::as_u64);
-                return Error::Refused(Refusal::Feed(FeedRefusal {
+                return Error::Refused(Refusal::Feed(Box::new(FeedRefusal {
                     status,
                     code: code.to_string(),
                     kind: FeedErrorKind::from_code(code),
@@ -310,7 +313,7 @@ pub fn classify_error(status: u16, retry_after_header: Option<&str>, body: Value
                     rev,
                     max_bytes,
                     raw: body,
-                }));
+                })));
             }
         }
     }
