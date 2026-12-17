@@ -90,8 +90,9 @@ pub async fn subscribe(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         let p = page::select(&tx, &feed, &me, &view, &state, Ask { boundary: None, limit, unread_only, read_extras: false }).await?;
         let seqs = p.seqs();
         // marks: exactly the returned posts, through the one writer of read
-        // marks (feed_accounts, then feed_read_ranges), before the receipt
-        let m = marks::mark(&tx, &feed, &me, &view, marks::Mark { seqs: &seqs, through: None, inspected: true }, clock::now()).await?;
+        // marks (feed_accounts, then feed_read_ranges), before the receipt;
+        // never a visit: only mark_read records one (K35)
+        let m = marks::mark(&tx, &feed, &me, &view, marks::Mark { seqs: &seqs, through: None, inspected: false }, clock::now()).await?;
         marked = m.changed;
         (p.json(&hub.hub_id, &me, &feed.slug, &view), p.receipt())
     };
