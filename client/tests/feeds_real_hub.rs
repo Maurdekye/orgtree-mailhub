@@ -295,6 +295,7 @@ async fn subscribe_delivery_state_subscribers_and_news_on_sync() {
     let unlist = bob.set_feed_state(FeedStateRequest::new("build", rev).listed(false)).await.unwrap_err();
     assert_eq!(feed_refusal(&unlist).status, 422, "K28: listed false while subscribed is the hub's refusal");
     let listed = bob.set_feed_state(FeedStateRequest::new("build", rev).listed(true)).await.unwrap();
+    assert_eq!(listed.rev, rev, "K49: listed true while listed changes nothing and keeps rev");
     bob.feed_delivery(FeedDeliveryRequest::new("build", listed.rev, page.cursor.clone()))
         .await
         .expect("a listing change alone never makes the consumer stale (K4)");
@@ -302,8 +303,6 @@ async fn subscribe_delivery_state_subscribers_and_news_on_sync() {
     let subs = alice.feed_subscribers(FeedSubscribersRequest::new("build")).await.unwrap();
     assert_eq!(subs.count, 1);
 
-    // Whether a `state` call that changes nothing (listed true while listed) moves `rev`
-    // is not in the contract (asked of the lead); this sequence holds either way.
     let off = bob.set_feed_state(FeedStateRequest::unsubscribe("build", listed.rev)).await.unwrap();
     assert_eq!(off.mode, FeedMode::Off);
     assert!(off.rev > rev);
@@ -451,6 +450,10 @@ async fn name_and_picture_set_get_clear() {
     let (alice, _) = client(&hub, "alice").await;
     alice.send_feed(FeedSendRequest::new("build", "x").create_if_missing(Some("Build updates".into()))).await.unwrap();
 
+    let set = alice.set_feed_name(FeedNameRequest::set("build", "Nightly builds")).await.unwrap();
+    assert_eq!(set.name.as_deref(), Some("Nightly builds"));
+    let head = alice.resolve_feed(FeedResolveRequest::new("build")).await.unwrap();
+    assert_eq!(head.feed.name.as_deref(), Some("Nightly builds"));
     let named = alice.set_feed_name(FeedNameRequest::clear("build")).await.unwrap();
     assert_eq!(named.name, None);
     let head = alice.resolve_feed(FeedResolveRequest::new("build")).await.unwrap();
