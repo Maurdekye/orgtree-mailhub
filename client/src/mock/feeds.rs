@@ -104,7 +104,8 @@ pub(crate) struct FeedsState {
     files: HashMap<String, StoredFile>,
     next_file: u64,
     next_pic: u64,
-    receipts: HashMap<(String, String, String), (Value, Value)>,
+    /// (owner, op) -> (route, arguments, answer)
+    receipts: HashMap<(String, String), (String, Value, Value)>,
     news: BTreeMap<String, Vec<Value>>,
     pub(crate) requests: Vec<FeedRequestRecord>,
     pub(crate) pushes: Vec<Value>,
@@ -412,10 +413,10 @@ impl FeedsState {
     }
 
     fn replay(&self, slug: &str, endpoint: &str, op: &str, args: &Value) -> Option<Result<Value, Refusal>> {
-        let (stored_args, answer) = self
-            .receipts
-            .get(&(slug.to_string(), endpoint.to_string(), op.to_string()))?;
-        if stored_args != args {
+        // Scoped by owner and key, as the hub's `feed_ops`: the same key on another
+        // route is a different operation, refused like different arguments.
+        let (stored_route, stored_args, answer) = self.receipts.get(&(slug.to_string(), op.to_string()))?;
+        if stored_route != endpoint || stored_args != args {
             return Some(Err(conflict("operation", "this operation id was used with different arguments")));
         }
         let mut a = answer.clone();
@@ -427,8 +428,8 @@ impl FeedsState {
 
     fn keep(&mut self, slug: &str, endpoint: &str, op: &str, args: Value, answer: &Value) {
         self.receipts.insert(
-            (slug.to_string(), endpoint.to_string(), op.to_string()),
-            (args, answer.clone()),
+            (slug.to_string(), op.to_string()),
+            (endpoint.to_string(), args, answer.clone()),
         );
     }
 }
