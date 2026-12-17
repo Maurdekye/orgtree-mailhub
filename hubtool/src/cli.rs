@@ -11,7 +11,7 @@ fn invalid(msg: &str) -> u8 {
     println!("{}", error(msg));
     2
 }
-pub const HELP:&str="[listen|register|unregister|send|react|list|fetch|history|message|threads|thread|hubs|addhub|drophub|set-token|defaulthub|preapprove] …  (no verb = MCP server on stdio)";
+pub const HELP:&str="[listen|register|unregister|send|react|feed|list|fetch|history|message|threads|thread|hubs|addhub|drophub|set-token|defaulthub|preapprove] …  (no verb = MCP server on stdio)";
 fn arg(a: &[String], i: usize) -> &str {
     a.get(i).map_or("", String::as_str)
 }
@@ -369,6 +369,30 @@ impl App {
         match verb.as_str() {
             "defaulthub" => return Ok(output(self.default_hub(arg(a, 1)).await?)),
             "addhub" | "drophub" | "set-token" => return self.token(a).await,
+            "feed" => {
+                if a.len() < 3 {
+                    return Ok(usage(feeds::USAGE));
+                }
+                let args = match feeds::parse_cli(a) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        println!("{}", error(e));
+                        return Ok(usage(feeds::USAGE));
+                    }
+                };
+                let Some(p) = self.store.identity(&n, false)? else {
+                    let names = self.store.known()?;
+                    bail!("no identity named '{}' — known: {}; register first", a[1], if names.is_empty() { "none" } else { &names })
+                };
+                self.current = n.clone();
+                let mut out = self.feed(&p, &args, true).await?;
+                if let Some(h) = out.as_object_mut().and_then(|o| o.remove("hint")) {
+                    if let Some(h) = h.as_str() {
+                        eprintln!("{h}");
+                    }
+                }
+                return Ok(output(out));
+            }
             // Private installer helpers avoid requiring Python or jq to parse JSON.
             "--installer-default" => {
                 let stored = self.store.defaults()?.2;

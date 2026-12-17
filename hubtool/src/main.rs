@@ -1,5 +1,7 @@
 mod cli;
 mod delivery;
+mod feed_listen;
+mod feeds;
 mod history;
 mod network;
 mod settings;
@@ -83,6 +85,7 @@ impl App {
             "hub_history" => self.history(&p, a).await?,
             "hub_message" => self.message(&p, s(a, "id").trim()).await?,
             "hub_react" => self.react(&p, a).await?,
+            "hub_feed" => self.feed(&p, a, false).await?,
             "hub_hubs" => self.edit(&p, s(a, "add"), s(a, "remove")).await?,
             "hub_read" | "hub_wait" => {
                 let wait = if tool == "hub_wait" {

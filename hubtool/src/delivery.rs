@@ -1,5 +1,15 @@
 use super::*;
+use crate::feed_listen::{gone_line, Digest};
 use futures_util::{stream::FuturesUnordered, StreamExt};
+use mailhub_client::FeedNewsChange;
+
+/// What one poll brought besides the batch: the feed news cursor to store once the news
+/// was acted on (`None`: no feed news was asked for) and the news itself.
+#[derive(Default)]
+pub struct FeedNewsBatch {
+    cursor: Option<String>,
+    changes: Vec<FeedNewsChange>,
+}
 
 #[derive(Default)]
 pub struct Stream {
@@ -178,16 +188,27 @@ impl App {
         h: &str,
         wait: f64,
         stream: &mut Stream,
-    ) -> Result<V, Failure> {
+    ) -> Result<(V, FeedNewsBatch), Failure> {
         let start = Instant::now();
         let mut left = wait;
         let mut ask = true;
+        // P8: feed news only for an identity with feed rows on this hub; otherwise the
+        // body stays exactly as before feeds.
+        let mut news = FeedNewsBatch {
+            cursor: self.feed_news_cursor(p, h)?,
+            changes: vec![],
+        };
         loop {
-            let body = if ask {
+            let mut body = if ask {
                 json!({"threads":{(p.id.slug()):stream.cursor}})
             } else {
                 json!({})
             };
+            if ask {
+                if let Some(c) = &news.cursor {
+                    body["feeds"] = json!({(p.id.slug()): c});
+                }
+            }
             let path = format!("/api/poll?wait={left}");
             let out = match self
                 .request(
@@ -202,14 +223,34 @@ impl App {
                 Ok(v) => v,
                 Err(e) => {
                     if ask && e.status == 422 {
-                        stream.cursor.clear()
+                        stream.cursor.clear();
+                        if news.cursor.is_some() {
+                            let _ = self.set_feed_news_cursor(p, h, "");
+                        }
                     }
                     return Err(e);
                 }
             };
+            let mut feeds_again = false;
+            if ask && news.cursor.is_some() {
+                if let Some(n) = self.feed_news_of(p, &out) {
+                    feeds_again = n.more || n.reset;
+                    news.cursor = Some(if n.reset { String::new() } else { n.cursor });
+                    news.changes.extend(n.changes);
+                }
+            }
             let mine = &out["threads"][p.id.slug()];
+            if !news.changes.is_empty() || feeds_again {
+                // Feed news is acted on now; the next poll continues both cursors.
+                if ask && mine.is_object() {
+                    if let Some(next) = mine["cursor"].as_str() {
+                        stream.cursor = next.into()
+                    }
+                }
+                return Ok((out, news));
+            }
             if !ask || !mine.is_object() {
-                return Ok(out);
+                return Ok((out, news));
             }
             let next = mine["cursor"].as_str();
             ask = next.is_some_and(|v| v != stream.cursor);
@@ -223,7 +264,7 @@ impl App {
                     && mine["more"] != true
                     && mine["reset"] != true)
             {
-                return Ok(out);
+                return Ok((out, news));
             }
         }
     }
@@ -235,8 +276,15 @@ impl App {
         listen: bool,
         many: bool,
         stream: &mut Stream,
-    ) -> Result<Vec<V>, Failure> {
-        let batch = self.poll(p, h, wait, stream).await?;
+    ) -> Result<(Vec<V>, Vec<Digest>, Vec<String>), Failure> {
+        let (batch, news) = self.poll(p, h, wait, stream).await?;
+        // Feed news first: fetch what it points at and store it, then the news cursor.
+        let mut gone = vec![];
+        if let Some(cursor) = &news.cursor {
+            gone = self.feed_news(p, h, &news.changes).await;
+            self.set_feed_news_cursor(p, h, cursor)?;
+        }
+        let digests = self.feed_take(p, h).await;
         let msgs = list(&batch, "messages");
         let seen = self.store.strings(
             "SELECT id FROM seen_ids WHERE name=? AND hub=?",
@@ -253,8 +301,16 @@ impl App {
             for m in &fresh {
                 writeln!(out, "{}", line(m, many.then_some(h))).map_err(anyhow::Error::from)?
             }
+            for d in &digests {
+                writeln!(out, "{}", d.render(&p.name, many)).map_err(anyhow::Error::from)?
+            }
+            for f in &gone {
+                writeln!(out, "{}", gone_line(h, f)).map_err(anyhow::Error::from)?
+            }
             out.flush().map_err(anyhow::Error::from)?;
         }
+        // Taken: drop the digests from the pending table and mark exactly the shown posts.
+        self.feed_finish(p, h, &digests).await;
         self.store.seen(&p.name, h, &fresh)?;
         let ids: Vec<_> = msgs.iter().map(|m| s(m, "id")).collect();
         if !ids.is_empty() {
@@ -278,7 +334,7 @@ impl App {
                 stream.retry.drain(..stream.retry.len().saturating_sub(200));
             }
         }
-        Ok(fresh)
+        Ok((fresh, digests, gone))
     }
     pub async fn read(&self, p: &Profile, wait: f64) -> V {
         let per = if wait == 0. {
@@ -287,12 +343,20 @@ impl App {
             (wait / p.hubs.len() as f64).max(1.)
         };
         let mut rows = vec![];
+        let mut feeds = vec![];
+        let mut feeds_gone = vec![];
         for h in &p.hubs {
             let key = (p.id.slug().to_owned(), h.clone());
             let mut stream = self.streams.borrow_mut().remove(&key).unwrap_or_default();
             let result = self.deliver(p, h, per, false, p.many(), &mut stream).await;
             self.streams.borrow_mut().insert(key, stream);
-            if let Ok(fresh) = result {
+            if let Ok((fresh, digests, gone)) = result {
+                for d in &digests {
+                    feeds.push(d.json());
+                }
+                for f in gone {
+                    feeds_gone.push(json!({"hub": h, "feed": f}));
+                }
                 for m in fresh {
                     let mut row =
                         json!({"from":m["from"],"body":m["body"],"received_at":m["received_at"]});
@@ -302,11 +366,18 @@ impl App {
                     rows.push(p.tag(row, "hub", h));
                 }
             }
-            if wait > 0. && !rows.is_empty() {
+            if wait > 0. && !(rows.is_empty() && feeds.is_empty()) {
                 break;
             }
         }
-        json!({"messages":rows})
+        let mut out = json!({"messages":rows});
+        if !feeds.is_empty() {
+            out["feeds"] = json!(feeds);
+        }
+        if !feeds_gone.is_empty() {
+            out["feeds_gone"] = json!(feeds_gone);
+        }
+        out
     }
     async fn pump(&self, p: &Profile, h: String) -> String {
         let mut stream = Stream::default();
