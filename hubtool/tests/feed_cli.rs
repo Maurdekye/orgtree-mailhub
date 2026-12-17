@@ -8,6 +8,7 @@ mod scenarios;
 use mailhub_client::mock::MockHub;
 use scenarios::{hubtool, ok};
 use std::path::Path;
+use std::time::Duration;
 
 fn bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_hubtool"))
@@ -35,6 +36,35 @@ async fn a_subscribed_feeds_posts_reach_the_listener_as_a_digest() {
 async fn an_ordinary_png_becomes_the_feeds_picture() {
     let hub = MockHub::start().await;
     scenarios::an_ordinary_png_becomes_the_feeds_picture(bin(), hub.url()).await;
+}
+
+/// Mock only (the real hub can't be made to answer `reset` on demand). A6: after a news
+/// `reset` the listener reconciles history for its subscriptions, so a post whose hint the
+/// reset lost still reaches the digest without waiting for the feed's next post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_whose_hint_a_news_reset_lost_still_reaches_the_digest() {
+    let hub = MockHub::start().await;
+    let home = scenarios::home();
+    let (h, u) = (home.path(), hub.url());
+    ok(&hubtool(bin(), h, u, &["register", "alice"]).await, "register alice");
+    ok(&hubtool(bin(), h, u, &["register", "bob"]).await, "register bob");
+    ok(&hubtool(bin(), h, u, &["feed", "alice", "send", "--feed-id", "build", "--body", "before bob came", "--create-if-missing"]).await, "first post");
+    ok(&hubtool(bin(), h, u, &["feed", "bob", "subscribe", "--feed-id", "build"]).await, "subscribe");
+
+    // A first listener shows one post, so bob's news cursor is stored past the snapshot.
+    let first = scenarios::Listener::start(bin(), h, u, "bob");
+    ok(&hubtool(bin(), h, u, &["feed", "alice", "send", "--feed-id", "build", "--body", "shown before the reset"]).await, "shown post");
+    first.until(Duration::from_secs(30), |t| t.contains("shown before the reset"));
+    drop(first);
+
+    // The next news answer is a reset: the hint of this post is lost with it.
+    hub.inject_feed_news_reset_once();
+    ok(&hubtool(bin(), h, u, &["feed", "alice", "send", "--feed-id", "build", "--body", "posted in the lost stretch"]).await, "lost-stretch post");
+
+    let second = scenarios::Listener::start(bin(), h, u, "bob");
+    let text = second.until(Duration::from_secs(30), |t| t.contains("posted in the lost stretch"));
+    assert!(!text.contains("shown before the reset"), "a shown post never comes back: {text}");
+    assert!(!text.contains("before bob came"), "no backlog from before the subscription: {text}");
 }
 
 /// Mock only: the real hub always has `feeds`.

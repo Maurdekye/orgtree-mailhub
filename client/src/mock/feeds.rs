@@ -126,6 +126,8 @@ pub(crate) struct FeedsState {
     news: BTreeMap<String, Vec<Value>>,
     pub(crate) requests: Vec<FeedRequestRecord>,
     pub(crate) pushes: Vec<Value>,
+    /// The next news answer for a non-empty cursor is `reset` (A6).
+    pub(crate) news_reset_once: bool,
 }
 
 impl Default for FeedsState {
@@ -142,6 +144,7 @@ impl Default for FeedsState {
             news: BTreeMap::new(),
             requests: Vec::new(),
             pushes: Vec::new(),
+            news_reset_once: false,
         }
     }
 }
@@ -1506,6 +1509,10 @@ pub(crate) fn news(st: &mut FeedsState, slug: &str, cursor: &str) -> Result<Valu
             .collect();
         changes.sort_by(|a, b| a["feed_id"].as_str().cmp(&b["feed_id"].as_str()));
         return Ok(json!({"cursor": format!("N{log_len}"), "changes": changes, "more": false, "reset": false}));
+    }
+    if std::mem::take(&mut st.news_reset_once) {
+        // A6: a stale cursor; the hints of the lost stretch are not repeated.
+        return Ok(json!({"cursor": format!("N{log_len}"), "changes": [], "more": false, "reset": true}));
     }
     let from: usize = cursor
         .strip_prefix('N')

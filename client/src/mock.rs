@@ -408,6 +408,12 @@ impl MockHub {
     pub fn set_max_feed_history(&self, max: Option<u32>) {
         self.state.lock().unwrap().feeds.max_feed_history = max;
     }
+
+    /// The next feed news answer (sync or poll) for a non-empty news cursor is `reset`
+    /// with an empty change list: the hints of the stretch before it are lost (A6).
+    pub fn inject_feed_news_reset_once(&self) {
+        self.state.lock().unwrap().feeds.news_reset_once = true;
+    }
 }
 
 fn fp(secret: &str) -> String {
