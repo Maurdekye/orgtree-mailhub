@@ -2446,8 +2446,12 @@ GET /api/feeds/subscribers?hub_id&slug&feed_id&limit?&cursor?
   samples H under the head lock and answers a read page (no cursor in, never
   `newer` or `unread_cursor` out). `unread_only` defaults to true and `limit`
   to 32 (A8); `limit: 0` subscribes with no history. Subscribing again reads
-  again without resetting live delivery. Continue with `read`. It marks
-  exactly the posts it returns, through the one writer of read marks. A
+  again without resetting live delivery; on an account already subscribed,
+  `limit: 0` changes and marks nothing and answers the older edge of the
+  window delivery built: `more`, `more_unread` and `before_cursor` through
+  the original H, not the head (K48). Continue with `read`. It marks
+  exactly the posts it returns, through the one writer of read marks, and
+  records no visit (only `mark_read` does, K35). A
   retry with the same key replays the original selection (the posts still
   visible, with their flags from before the read, and fresh counts) and
   subscribes nothing again (K16).
@@ -2537,7 +2541,9 @@ for new visible incoming posts above H of subscribed feeds.
   carries the same `feeds` fields on its `sync` and `poll` frames, and a
   parked sync, poll or stream poll answers when news arrives.
 - `refresh`: a block either way (both sides) or the account's own lockdown
-  changed what it sees in its subscribed feeds. `gone`: a subscribed feed was
+  changed what it sees in its subscribed feeds. A client that keeps posts
+  starts `delivery` again with the empty cursor and drops the cached posts
+  the rebuild does not return (K40, K45). `gone`: a subscribed feed was
   retired, also by the operator's command. `dirty` and `refresh` reach only a
   current subscription.
 - Push is queued after commit by the fan-out worker, never for backlog, the
