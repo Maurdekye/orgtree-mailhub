@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 use crate::address::HubAddress;
 use crate::rt;
 
+mod feeds;
+pub use feeds::{FeedRequestRecord, MOCK_HUB_ID};
+
 const DEFAULT_FEATURES: &[&str] = &[
     "person",
     "profile",
@@ -55,6 +58,7 @@ const DEFAULT_FEATURES: &[&str] = &[
     "cancel_send",
     "thread_pictures",
     "stream",
+    "feeds",
 ];
 
 #[derive(Clone)]
@@ -154,6 +158,11 @@ struct MockState {
     receipts_recorded: u64,
     range_headers: Vec<String>,
     last_register_bodies: Vec<Value>,
+
+    // Mail hub 2.11.0 feeds (mock/feeds.rs)
+    feeds: feeds::FeedsState,
+    sync_bodies: Vec<Value>,
+    poll_bodies: Vec<Value>,
 }
 
 impl Default for MockState {
@@ -185,6 +194,9 @@ impl Default for MockState {
             receipts_recorded: 0,
             range_headers: Vec::new(),
             last_register_bodies: Vec::new(),
+            feeds: feeds::FeedsState::default(),
+            sync_bodies: Vec::new(),
+            poll_bodies: Vec::new(),
         }
     }
 }
@@ -366,6 +378,36 @@ impl MockHub {
     pub fn register_bodies(&self) -> Vec<Value> {
         self.state.lock().unwrap().last_register_bodies.clone()
     }
+
+    /// Every `/api/sync` request body received (HTTP and stream), in order.
+    pub fn sync_bodies(&self) -> Vec<Value> {
+        self.state.lock().unwrap().sync_bodies.clone()
+    }
+
+    /// Every `/api/poll` request body received (HTTP and stream), in order.
+    pub fn poll_bodies(&self) -> Vec<Value> {
+        self.state.lock().unwrap().poll_bodies.clone()
+    }
+
+    /// Every `/api/feeds*` and `/api/push` request received, in order.
+    pub fn feed_requests(&self) -> Vec<FeedRequestRecord> {
+        self.state.lock().unwrap().feeds.requests.clone()
+    }
+
+    /// Bodies of accepted `POST /api/push` registrations.
+    pub fn push_bodies(&self) -> Vec<Value> {
+        self.state.lock().unwrap().feeds.pushes.clone()
+    }
+
+    /// The hub id `/healthz` advertises (default [`MOCK_HUB_ID`]).
+    pub fn set_hub_id(&self, hub_id: &str) {
+        self.state.lock().unwrap().feeds.hub_id = hub_id.to_string();
+    }
+
+    /// `/healthz` `max_feed_history` while `feeds` is advertised (default `Some(256)`; `None` omits it).
+    pub fn set_max_feed_history(&self, max: Option<u32>) {
+        self.state.lock().unwrap().feeds.max_feed_history = max;
+    }
 }
 
 fn fp(secret: &str) -> String {
@@ -447,6 +489,7 @@ fn roster_json(state: &MockState) -> Vec<Value> {
 }
 
 fn run_sync(state: &mut MockState, slugs: &[String], body: &Value) -> (StatusCode, Value) {
+    state.sync_bodies.push(body.clone());
     if slugs.is_empty() {
         return (
             StatusCode::UNAUTHORIZED,
@@ -487,10 +530,19 @@ fn run_sync(state: &mut MockState, slugs: &[String], body: &Value) -> (StatusCod
     if body.get("threads").is_some() {
         out["threads"] = json!({"cursor": "0", "changes": [], "more": false});
     }
+    if state.features.iter().any(|f| f == "feeds") {
+        if let Some(fc) = body.get("feeds").and_then(Value::as_str) {
+            match feeds::news(&mut state.feeds, &slug, fc) {
+                Ok(n) => out["feeds"] = n,
+                Err(e) => return e,
+            }
+        }
+    }
     (StatusCode::OK, out)
 }
 
-fn run_poll(state: &mut MockState, slugs: &[String]) -> (StatusCode, Value) {
+fn run_poll(state: &mut MockState, slugs: &[String], body: &Value) -> (StatusCode, Value) {
+    state.poll_bodies.push(body.clone());
     if slugs.is_empty() {
         return (
             StatusCode::UNAUTHORIZED,
@@ -503,17 +555,41 @@ fn run_poll(state: &mut MockState, slugs: &[String]) -> (StatusCode, Value) {
         .filter(|m| !m.acked && slugs.contains(&m.to))
         .map(envelope_json)
         .collect();
-    (
-        StatusCode::OK,
-        json!({
-            "name": state.hub_name,
-            "version": state.version,
-            "now": rt::unix_ms() as i64 + state.now_offset_ms,
-            "messages": msgs,
-            "receipts": [],
-            "roster": roster_json(state),
-        }),
-    )
+    let mut out = json!({
+        "name": state.hub_name,
+        "version": state.version,
+        "now": rt::unix_ms() as i64 + state.now_offset_ms,
+        "messages": msgs,
+        "receipts": [],
+        "roster": roster_json(state),
+    });
+    if state.features.iter().any(|f| f == "feeds") {
+        if let Some(map) = body.get("feeds").and_then(Value::as_object) {
+            let mut news = serde_json::Map::new();
+            for (slug, cur) in map {
+                if !slugs.contains(slug) {
+                    continue;
+                }
+                let Some(cur) = cur.as_str() else {
+                    return (StatusCode::UNPROCESSABLE_ENTITY, json!({"detail": "invalid feeds map"}));
+                };
+                match feeds::news(&mut state.feeds, slug, cur) {
+                    Ok(n) => {
+                        news.insert(slug.clone(), n);
+                    }
+                    Err(e) => return e,
+                }
+            }
+            if news.is_empty() {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"detail": "no requested feeds identity is authenticated"}),
+                );
+            }
+            out["feeds"] = Value::Object(news);
+        }
+    }
+    (StatusCode::OK, out)
 }
 
 async fn handle_ws(
@@ -684,7 +760,7 @@ async fn drive_ws(state: Arc<Mutex<MockState>>, mut ws: WebSocket, hdr_auth: Opt
                         }
                         "poll" => {
                             s.ws_poll_calls += 1;
-                            run_poll(&mut s, &cur_slugs)
+                            run_poll(&mut s, &cur_slugs, &body)
                         }
                         _ => (StatusCode::BAD_REQUEST, json!({"detail": "unknown op"})),
                     }
@@ -757,6 +833,13 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
         .into_owned()
         .collect();
 
+    if path == "/api/push" || path == "/api/feeds" || path.starts_with("/api/feeds/") {
+        let mut s = state.lock().unwrap();
+        let slugs = authed_slugs(&s, &pairs);
+        let feeds_on = s.features.iter().any(|f| f == "feeds");
+        return feeds::handle(&mut s.feeds, feeds_on, &slugs, &method, &path, &query, &headers, &body_bytes);
+    }
+
     match (method, path.as_str()) {
         (Method::GET, "/healthz") => {
             let mut s = state.lock().unwrap();
@@ -776,6 +859,12 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
             if let Some(limit) = s.max_attachment_bytes {
                 out["max_attachment_bytes"] = json!(limit);
                 out["max_message_bytes"] = json!(limit);
+            }
+            if s.features.iter().any(|f| f == "feeds") {
+                out["hub_id"] = json!(s.feeds.hub_id);
+                if let Some(max) = s.feeds.max_feed_history {
+                    out["max_feed_history"] = json!(max);
+                }
             }
             json_resp(StatusCode::OK, out)
         }
@@ -914,10 +1003,11 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
             json_resp(code, val)
         }
         (Method::POST, "/api/poll") => {
+            let body: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
             let mut s = state.lock().unwrap();
             s.http_poll_calls += 1;
             let slugs = authed_slugs(&s, &pairs);
-            let (code, val) = run_poll(&mut s, &slugs);
+            let (code, val) = run_poll(&mut s, &slugs, &body);
             json_resp(code, val)
         }
         (Method::POST, "/api/ack") => {
