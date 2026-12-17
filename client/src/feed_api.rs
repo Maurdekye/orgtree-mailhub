@@ -20,18 +20,25 @@ use crate::transfers::encode_seg;
 use crate::transfers::UploadSource;
 use crate::types::*;
 
+/// A feed file goes in ONE request (unlike a parted mail upload). Natively it has no
+/// total limit but an idle bound: this long (or the request timeout, if longer) without
+/// a chunk handed to the connection and without an answer fails it as `Io(TimedOut)`.
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-/// The slowest link a whole-file upload is planned for: 256 KiB/s (about 2 Mbit/s).
-const UPLOAD_MIN_RATE: u64 = 256 * 1024;
+/// Chunks of an in-memory upload body, so that its progress is noticed as for a file.
+#[cfg(not(target_arch = "wasm32"))]
+const UPLOAD_BODY_CHUNK: usize = 256 * 1024;
 
-/// Time limit of one whole-file feed upload: the fixed floor (or the request timeout,
-/// if longer) plus the time `total` bytes take at [`UPLOAD_MIN_RATE`]. A feed file goes
-/// in ONE request (unlike a parted mail upload), so the limit must grow with the size:
-/// 1 GiB gets about 70 minutes.
-fn upload_timeout(total: u64, request_timeout: std::time::Duration) -> std::time::Duration {
+/// wasm32 cannot stream a request body, so there the whole upload keeps a size-based
+/// limit, at the mail path's floor: one [`UPLOAD_TIMEOUT`] per
+/// [`crate::DEFAULT_UPLOAD_CHUNK_BYTES`] begun (at least one, and at least the request
+/// timeout), which is about 70 KiB/s.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn wasm_upload_timeout(total: u64, request_timeout: std::time::Duration) -> std::time::Duration {
+    let chunk = crate::DEFAULT_UPLOAD_CHUNK_BYTES as u64;
+    let parts = total.div_ceil(chunk).max(1);
     UPLOAD_TIMEOUT
+        .saturating_mul(u32::try_from(parts).unwrap_or(u32::MAX))
         .max(request_timeout)
-        .saturating_add(std::time::Duration::from_secs(total / UPLOAD_MIN_RATE))
 }
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -420,7 +427,7 @@ impl HubClient {
         &self,
         mut req: FeedUploadRequest,
         source: UploadSource,
-        _idle: std::time::Duration,
+        idle: std::time::Duration,
     ) -> Result<FeedUploaded> {
         self.cancel_token()
             .run(async {
@@ -463,20 +470,75 @@ impl HubClient {
                     .client()
                     .post(self.address().join(&with_query("/api/feeds/files", &q)))
                     .header("X-Org-Auth", header)
-                    .header("Content-Type", "application/octet-stream")
-                    .timeout(upload_timeout(total, self.request_timeout));
-                let http = match source {
-                    UploadSource::Bytes(b) => http.body(b),
-                    #[cfg(not(target_arch = "wasm32"))]
-                    UploadSource::File(path) => {
-                        let file = tokio::fs::File::open(&path).await?;
-                        http.header("Content-Length", total.to_string())
-                            .body(reqwest::Body::wrap_stream(file_stream(file)))
-                    }
-                };
-                self.transport.execute_json(http).await
+                    .header("Content-Type", "application/octet-stream");
+                self.send_feed_upload(http, source, total, idle).await
             })
             .await
+    }
+
+    /// wasm32: the whole body at once, under the size-based limit.
+    #[cfg(target_arch = "wasm32")]
+    async fn send_feed_upload(
+        &self,
+        http: reqwest::RequestBuilder,
+        source: UploadSource,
+        total: u64,
+        _idle: std::time::Duration,
+    ) -> Result<FeedUploaded> {
+        let http = http.timeout(wasm_upload_timeout(total, self.request_timeout));
+        let UploadSource::Bytes(b) = source;
+        self.transport.execute_json(http.body(b)).await
+    }
+
+    /// Native: a streamed body with no total limit, failing as `Io(TimedOut)` once no
+    /// chunk was handed to the connection and no answer came for `idle`.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn send_feed_upload(
+        &self,
+        http: reqwest::RequestBuilder,
+        source: UploadSource,
+        total: u64,
+        idle: std::time::Duration,
+    ) -> Result<FeedUploaded> {
+        use futures_util::StreamExt;
+        let body: futures_util::stream::BoxStream<'static, std::io::Result<Bytes>> = match source {
+            UploadSource::Bytes(b) => {
+                let len = b.len();
+                futures_util::stream::iter((0..len).step_by(UPLOAD_BODY_CHUNK).map(move |i| {
+                    Ok(b.slice(i..(i + UPLOAD_BODY_CHUNK).min(len)))
+                }))
+                .boxed()
+            }
+            UploadSource::File(path) => file_stream(tokio::fs::File::open(&path).await?).boxed(),
+        };
+        let last = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+        let noted = last.clone();
+        let body = body.inspect(move |_| {
+            if let Ok(mut t) = noted.lock() {
+                *t = std::time::Instant::now();
+            }
+        });
+        let http = http
+            .header("Content-Length", total.to_string())
+            .body(reqwest::Body::wrap_stream(body));
+        let send = self.transport.execute_json::<FeedUploaded>(http);
+        futures_util::pin_mut!(send);
+        let tick = (idle / 4).max(std::time::Duration::from_millis(50));
+        loop {
+            if let Ok(out) = crate::rt::timeout(tick, &mut send).await {
+                return out;
+            }
+            let quiet = last.lock().map(|t| t.elapsed()).unwrap_or_default();
+            if quiet >= idle {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "feed upload: the hub took no data and gave no answer for {} s; nothing is kept, send the whole file again",
+                        idle.as_secs()
+                    ),
+                )));
+            }
+        }
     }
 
     /// Stream one feed file into `sink` (`GET /api/feeds/files/{id}`, optional
@@ -766,19 +828,19 @@ mod upload_time_tests {
     use super::*;
     use std::time::Duration;
 
-    /// The whole-file upload's time limit grows with the size (review m3eb4d185228c):
-    /// at least 120 s or the request timeout, plus one second per UPLOAD_MIN_RATE bytes.
+    /// wasm32's size-based upload limit (review meb3c5216ecb7): one UPLOAD_TIMEOUT per
+    /// mail upload part begun, at least one, at least the request timeout.
     #[test]
-    fn upload_limit_grows_with_the_file() {
+    fn wasm_upload_limit_uses_the_mail_floor() {
         let base = Duration::from_secs(60);
-        assert_eq!(upload_timeout(0, base), Duration::from_secs(120));
-        assert_eq!(upload_timeout(0, Duration::from_secs(300)), Duration::from_secs(300));
-        let gib = 1u64 << 30;
-        let one_gib = upload_timeout(gib, base);
-        assert_eq!(one_gib, Duration::from_secs(120 + gib / UPLOAD_MIN_RATE));
-        assert!(one_gib >= Duration::from_secs(3600), "1 GiB must be possible near 2 Mbit/s: {one_gib:?}");
-        assert!(upload_timeout(gib / 2, base) < one_gib);
-        assert_eq!(upload_timeout(u64::MAX, base), upload_timeout(u64::MAX, base), "no overflow panic");
+        let part = crate::DEFAULT_UPLOAD_CHUNK_BYTES as u64;
+        assert_eq!(wasm_upload_timeout(0, base), Duration::from_secs(120));
+        assert_eq!(wasm_upload_timeout(1, base), Duration::from_secs(120));
+        assert_eq!(wasm_upload_timeout(part, base), Duration::from_secs(120));
+        assert_eq!(wasm_upload_timeout(part + 1, base), Duration::from_secs(240));
+        assert_eq!(wasm_upload_timeout(0, Duration::from_secs(300)), Duration::from_secs(300));
+        assert_eq!(wasm_upload_timeout(1 << 30, base), Duration::from_secs(120 * 128));
+        let _ = wasm_upload_timeout(u64::MAX, base);
     }
 }
 
