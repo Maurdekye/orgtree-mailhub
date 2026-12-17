@@ -173,7 +173,19 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     .map_err(store::internal)?;
     let file = FeedFile { id: id.clone(), name, bytes: size as i64, mime, sha256: declared_sha };
     let receipt = json!({ "file": file.json(), "expires_at": clock::iso(expires) });
-    ops::keep(&tx, &me, &op, ROUTE, &feed_id, &args, &receipt, now).await?;
+    if let Err(taken) = ops::keep(&tx, &me, &op, ROUTE, &feed_id, &args, &receipt, now).await {
+        // No feed lock is held here, so an identical try of the same op can
+        // pass both lookups above and keep first. Ours rolls back (and the
+        // guard removes our bytes); the same request answers that receipt.
+        drop(tx);
+        let c = hub.db.get().await?;
+        if let Some(receipt) = ops::prior(&c, &me, &op, ROUTE, &args).await? {
+            drop(c);
+            admission::seen(hub, &me).await?;
+            return ok(duplicate(receipt, true));
+        }
+        return Err(taken.into());
+    }
     tx.commit().await?;
     guard.committed = true;
     admission::seen(hub, &me).await?;
