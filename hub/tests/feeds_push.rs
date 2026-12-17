@@ -224,14 +224,30 @@ async fn unifiedpush_wakes_only_for_new_visible_incoming_posts_of_subscribed_fee
     assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "nothing during DND");
     assert_eq!(post(&hub, &bob, "/api/status", json!({ "status": "auto" })).await.code(), 200);
 
-    // unsubscribed: nothing, also for a post queued before the unsubscribe
+    // K25: a wake queued before an unsubscribe still goes, as the bare
+    // `wake`, and the app then finds no feed news for that feed
+    let r = post(&hub, &bob, "/api/sync", json!({ "device_id": "phone", "wait": 0, "feeds": "" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let news_cursor = r.json()["feeds"]["cursor"].as_str().unwrap().to_string();
     feed_post(&hub, &hid, &alice, "build", "m5", "queued").await;
+    fanned(&sql).await;
+    assert!(pending(&sql, &bob.0).await > 0, "queued while subscribed");
     let st = Call::new("GET", &format!("/api/feeds/resolve?hub_id={hid}&feed_id=build")).auth(pair(&bob.0, &bob.1)).send(&hub).await.json();
     let r = post(&hub, &bob, "/api/feeds/state", json!({ "hub_id": hid, "feed_id": "build", "op": "off", "if_rev": st["feed"]["state"]["rev"], "mode": "off" })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
+    dispatch(&hub, &sql).await;
+    let (path, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(path, format!("/{}", bob.0));
+    assert_eq!(&body[..], b"wake");
+    let r = post(&hub, &bob, "/api/sync", json!({ "device_id": "phone", "wait": 0, "feeds": news_cursor })).await;
+    let kinds: Vec<Value> = r.json()["feeds"]["changes"].as_array().unwrap().iter().filter(|c| c["feed_id"] == json!("build")).map(|c| c["type"].clone()).collect();
+    assert_eq!(kinds, vec![json!("state")], "no feed content news after the unsubscribe: {}", r.text());
+
+    // unsubscribed: a new post queues nothing
+    feed_post(&hub, &hid, &alice, "build", "m6", "after").await;
     fanned(&sql).await;
     dispatch(&hub, &sql).await;
-    assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "unsubscribing stops pending alerts");
+    assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "nothing after the unsubscribe");
 }
 
 const SUBSCRIPTION: [u8; 32] = [7u8; 32];
