@@ -2476,7 +2476,8 @@ Subscribers only. Live changes in commit order from the feed's change log;
 an empty cursor starts at the subscription boundary. It marks nothing. A
 cursor or `rev` from an older subscription is 409 (K4); `reset` means history
 was compacted below the cursor of this same subscription (K5): the answer has
-no changes and the cursor `""`, and the client rebuilds from the retained
+no changes, the cursor `""` and `more: true` (K40), and the client starts again
+at once and rebuilds from the retained
 posts above its boundary, page by page, then continues live with no post
 twice. `truncated` means the page ended at the 256 KiB bound. 50 changes by
 default, 100 at most. Withdrawn posts come as `removed`; a `reactions` change
@@ -2550,7 +2551,8 @@ for new visible incoming posts above H of subscribed feeds.
   opening the feed; several feeds:
   "N new posts" and "In A and B" / "In A, B and 1 other" / "In A, B and k
   others" (K26). Previews off: "Hubchat" and "New post" or "N new posts",
-  nothing of the feed.
+  nothing of the feed. One wake announces at most 50 feeds; the marks of
+  further feeds stay, and they are announced with their next post.
 
 #### Older apps and hubs
 
