@@ -17,6 +17,9 @@
 
 #![allow(dead_code)]
 
+/// The feed suites' shared helpers (tests/feeds_*.rs).
+pub mod feeds;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
