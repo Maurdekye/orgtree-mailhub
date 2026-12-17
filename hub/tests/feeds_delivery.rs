@@ -664,6 +664,9 @@ async fn delivery_reset_rebuilds_from_retained_posts() {
     assert_eq!(d.code(), 200, "{}", d.text());
     assert_eq!(d.json()["reset"], json!(true), "{}", d.text());
     assert_eq!(d.json()["changes"], json!([]));
+    // K40: the reset page says more, so a loop that follows `more` goes on
+    assert_eq!(d.json()["more"], json!(true), "{}", d.text());
+    assert_eq!(d.json()["cursor"], json!(""), "{}", d.text());
 
     // rebuild page by page; a post committed in the middle comes once
     let mut seen: Vec<String> = Vec::new();
