@@ -109,7 +109,7 @@ Carries `/api/sync` and `/api/poll` long-poll requests over a single WebSocket w
 | | `POST /api/unregister` | — | Removes authenticated slug(s) from roster; forgets presence/blocks/lockdown mirror. |
 | | `GET /api/roster?client_kinds=1` | — | All registered addresses with presence, picture metadata, `picture_owner`, and lockdown masking. |
 | | `GET /api/directory?client_kinds=1&q=&after=&limit=` | `directory` | Paginated directory search (max 500/page). |
-| **Sync & Poll** | `POST /api/sync` | `sync` | Single-identity cursor sync (`device_id`, `cursor`, `start:"now"`, `threads`, `typing`, `client_kinds`, `wait`). |
+| **Sync & Poll** | `POST /api/sync` | `sync` | Single-identity cursor sync (`device_id`, `cursor`, `start:"now"`, `threads`, `typing`, `client_kinds`, `wait`; `feeds`: the news cursor, `""` for a snapshot, answered as `feeds` news, 2.11.0). |
 | | `POST /api/poll?wait=&client_kinds=1` | — | Single- or multi-identity queued mail + pushed receipts + roster + optional per-slug `threads` news and `feeds` news (2.11.0). |
 | | `POST /api/ack` | — | Custody transfer for polled messages (`{"ids": [...]}`). |
 | **Messaging** | `POST /api/send` | — (`reply_to`, `meta`, `long_messages`) | Idempotent on client `id`; returns `{id, received_at, duplicate}`. Main conversation only. `kind: "request"` is retired in 2.10.0 (`400`; use `"message"` or `"question"`). |
@@ -157,7 +157,7 @@ Carries `/api/sync` and `/api/poll` long-poll requests over a single WebSocket w
 | **Safety** | `GET` / `POST /api/blocks` | `blocking` | Two-way contact block list (`{address, blocked}`). |
 | | `GET` / `POST /api/lockdown` | `lockdown` | Allow-list lockdown with monotonic `rev` (`409 {rev}` on stale update). |
 | **Reactions** | `POST /api/reactions` | `reactions` | Plain mutable Unicode emoji reactions (`{message_id, emoji, op: "add"|"remove", slug?}`); opt-in cursors on `/api/sync`, `/api/poll`, `/api/stream`, and `GET /api/history?reactions=1`. Phase 1 crate reserves capability/cursor/envelope hooks; typed write helper planned for Phase 2. |
-| **Phase 2** | `/api/devices`, `/api/identity`, `/api/push`, `/api/link/*` | `devices`, `device_keys`, `unifiedpush`, `webpush`, `link` | Device management, Ed25519 keys, push subscriptions, and sealed device-link relay. |
+| **Phase 2** | `/api/devices`, `/api/identity`, `/api/push`, `/api/link/*` | `devices`, `device_keys`, `unifiedpush`, `webpush`, `link` | Device management, Ed25519 keys, push subscriptions (`/api/push` takes `feeds: true` for a push on new posts in subscribed feeds, 2.11.0; default and when left out of a resent registration: false), and sealed device-link relay. |
 
 ---
 
