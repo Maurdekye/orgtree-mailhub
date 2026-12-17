@@ -162,6 +162,8 @@ async fn subscribe_defaults_to_unread_posts_and_keeps_its_boundary() {
     assert_eq!(st["feed"]["state"]["mode"], json!("subscribe"));
     assert_eq!(st["feed"]["state"]["listed"], json!(true));
     assert_eq!(st["feed"]["state"]["start"], json!("5"), "H is the head at subscribe: {st}");
+    // K35: only mark_read with inspected records a visit, never subscribe
+    assert_eq!(st["feed"]["state"]["last_inspected_at"], Value::Null, "subscribe records no visit: {st}");
     let rev = s(&st["feed"]["state"]["rev"]);
 
     // a new post, then subscribe again: reads again (only the new unread
@@ -182,6 +184,72 @@ async fn subscribe_defaults_to_unread_posts_and_keeps_its_boundary() {
     let rest = read(&hub, &hid, &bob, "build", json!({ "unread_only": true })).await;
     assert_eq!(rest["posts"], json!([]));
     assert_eq!(rest["more_unread"], json!(0));
+
+    // a subscribe that selects nothing marks nothing: read_rev stays
+    let before = resolve(&hub, &hid, &bob, "build").await["feed"]["state"].clone();
+    let none = subscribe(&hub, &hid, &bob, "build", json!({})).await;
+    assert_eq!(none.code(), 200, "{}", none.text());
+    assert_eq!(ids(&none.json()), Vec::<String>::new());
+    let after = resolve(&hub, &hid, &bob, "build").await["feed"]["state"].clone();
+    assert_eq!(after["read_rev"], before["read_rev"], "nothing selected, nothing marked: {after}");
+    assert_eq!(after["last_inspected_at"], Value::Null, "{after}");
+}
+
+/// K48: on an account that is already subscribed, `subscribe` with limit 0
+/// answers the older edge of the window delivery built: `more`,
+/// `more_unread` and `before_cursor` through the original H (not the head),
+/// and changes nothing, marks nothing and logs no `state` hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribe_limit_zero_when_subscribed_answers_the_older_edge() {
+    let (_pg, url, hub, hid) = fresh_hub("fdedge", &[]).await;
+    let sql = sql_client(&url).await;
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+    let posts = board(&hub, &hid, &alice, "build", 5).await;
+    assert_eq!(subscribe(&hub, &hid, &bob, "build", json!({ "limit": 0 })).await.code(), 200);
+    let st0 = resolve(&hub, &hid, &bob, "build").await["feed"]["state"].clone();
+    assert_eq!(st0["start"], json!("5"), "{st0}");
+    let rev = s(&st0["rev"]);
+
+    // two more posts, delivered live
+    let p6 = feed_post(&hub, &hid, &alice, "build", "m6", "post 6").await;
+    let p7 = feed_post(&hub, &hid, &alice, "build", "m7", "post 7").await;
+    for _ in 0..200 {
+        let left: i64 = sql.query_one("SELECT count(*) FROM feeds WHERE fanned_through < change_seq", &[]).await.unwrap().get(0);
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let news0 = sync_feeds(&hub, &bob, "desk", "", 0.0).await;
+    let ncur = s(&news0["cursor"]);
+    let d0 = delivery(&hub, &hid, &bob, "build", &rev, "", None).await.json();
+
+    // the older edge: no posts, counts through the original H only
+    let edge = subscribe(&hub, &hid, &bob, "build", json!({ "limit": 0 })).await;
+    assert_eq!(edge.code(), 200, "{}", edge.text());
+    let edge = edge.json();
+    assert_eq!(edge["posts"], json!([]), "{edge}");
+    assert_eq!(edge["more"], json!(5), "through the original H, not the head: {edge}");
+    assert_eq!(edge["more_unread"], json!(5), "{edge}");
+    let before = s(&edge["before_cursor"]);
+
+    // nothing changed: the boundary, the rev, the delivery, the read record
+    let st1 = resolve(&hub, &hid, &bob, "build").await["feed"]["state"].clone();
+    for k in ["start", "rev", "read_rev", "last_seen_post", "last_inspected_at"] {
+        assert_eq!(st1[k], st0[k], "{k} unchanged: {st0} -> {st1}");
+    }
+    let d1 = delivery(&hub, &hid, &bob, "build", &rev, "", None).await.json();
+    assert_eq!(d1["changes"], d0["changes"], "the delivery is unchanged");
+    let kinds: Vec<Value> = d1["changes"].as_array().unwrap().iter().map(|c| c["post"]["id"].clone()).collect();
+    assert_eq!(kinds, vec![json!(p6), json!(p7)]);
+    // and no `state` hint
+    let news1 = sync_feeds(&hub, &bob, "desk", &ncur, 0.5).await;
+    assert_eq!(news_of(&news1, "build"), Vec::<String>::new(), "no hint: {news1}");
+
+    // the cursor reads from H down (last: a read marks)
+    let older = read(&hub, &hid, &bob, "build", json!({ "cursor": before })).await;
+    assert_eq!(ids(&older), posts, "{older}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
