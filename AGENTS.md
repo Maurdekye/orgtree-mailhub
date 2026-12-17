@@ -166,9 +166,11 @@
   dropped. The listener (`feed_listen.rs`; tables `feed_news`, `feed_subs`,
   `feed_digest`) turns subscribed posts into one digest per feed: outside
   content, display names escaped so they can't close hubtool's brackets
-  (`[`/`]` as `\u005b`/`\u005d`). On a reset it starts again with the empty
-  cursor and, at the rebuild's end, drops waiting posts the rebuild didn't
-  show again (K40). After a hand-over it marks exactly the shown posts read
+  (`[`/`]` as `\u005b`/`\u005d`). On a reset, and on a `refresh` hint (a
+  block or a lockdown changed what the reader may see), it starts again with
+  the empty cursor, hands over no waiting post the rebuild hasn't shown again
+  (`feed_digest.seen=0`), and at the rebuild's end drops waiting posts the
+  rebuild didn't show again (K40). After a hand-over it marks exactly the shown posts read
   and ignores the answer: a 404 skips nothing under K46, and a failed call
   leaves them unread on the hub, so the digest's closing `read` may show them
   again. Every feed table is keyed by identity and hub; `drophub` leaves the

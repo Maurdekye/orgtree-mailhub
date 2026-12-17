@@ -294,6 +294,15 @@ pub fn mark_reset(db: &Connection, n: &str, h: &str, feed: &str) -> Result<()> {
     Ok(())
 }
 
+/// A `refresh` hint: a block either way or a lockdown changed what this reader may see.
+/// It works as a reset (the lead, 2026-12-17): the rebuild runs on the next pull, and
+/// its end drops the waiting posts it doesn't show again (a sender now hidden).
+pub fn mark_refresh(db: &Connection, n: &str, h: &str, feed: &str) -> Result<()> {
+    mark_reset(db, n, h, feed)?;
+    db.execute("UPDATE feed_subs SET dirty=1 WHERE name=? AND hub=? AND feed_id=?", params![n, h, feed])?;
+    Ok(())
+}
+
 /// End a rebuild without a sweep (the cursor restarted elsewhere): keep every pending post.
 fn keep_digest(db: &Connection, n: &str, h: &str, feed: &str) -> Result<()> {
     db.execute("UPDATE feed_digest SET seen=1 WHERE name=? AND hub=? AND feed_id=?", params![n, h, feed])?;
@@ -378,7 +387,7 @@ pub fn apply(db: &Connection, n: &str, h: &str, feed: &str, me: &str, changes: &
 pub fn take(db: &Connection, n: &str, h: &str) -> Result<Vec<Digest>> {
     let mut feeds = db.prepare(
         "SELECT feed_id, display_name, overflow FROM feed_subs WHERE name=? AND hub=?
-         AND (overflow > 0 OR EXISTS(SELECT 1 FROM feed_digest d WHERE d.name=feed_subs.name AND d.hub=feed_subs.hub AND d.feed_id=feed_subs.feed_id))
+         AND (overflow > 0 OR EXISTS(SELECT 1 FROM feed_digest d WHERE d.name=feed_subs.name AND d.hub=feed_subs.hub AND d.feed_id=feed_subs.feed_id AND d.seen=1))
          ORDER BY feed_id",
     )?;
     let rows: Vec<(String, Option<String>, i64)> = feeds
@@ -386,7 +395,8 @@ pub fn take(db: &Connection, n: &str, h: &str) -> Result<Vec<Digest>> {
         .collect::<rusqlite::Result<_>>()?;
     let mut out = vec![];
     for (feed, name, overflow) in rows {
-        let mut q = db.prepare("SELECT post_id, post_json FROM feed_digest WHERE name=? AND hub=? AND feed_id=? ORDER BY seq")?;
+        // A post a running rebuild hasn't shown again (`seen=0`) waits for its end.
+        let mut q = db.prepare("SELECT post_id, post_json FROM feed_digest WHERE name=? AND hub=? AND feed_id=? AND seen=1 ORDER BY seq")?;
         let pend: Vec<(String, String)> = q
             .query_map(params![n, h, feed], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -545,6 +555,10 @@ impl App {
                         let _ = db.execute("UPDATE feed_subs SET dirty=1 WHERE name=? AND hub=? AND feed_id=?", params![p.name, h, feed]);
                     }
                 },
+                FeedNewsKind::Refresh => {
+                    // A feed without a subscription row changes nothing.
+                    let _ = mark_refresh(db, &p.name, h, feed);
+                }
                 FeedNewsKind::Gone => {
                     if drop_sub(db, &p.name, h, feed).unwrap_or(false) {
                         gone.push(feed.to_string());
