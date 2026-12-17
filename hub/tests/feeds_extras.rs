@@ -30,6 +30,8 @@ struct Fx {
     _pg: TestPg,
     hub: Arc<Hub>,
     hub_id: String,
+    url: String,
+    data: std::path::PathBuf,
 }
 
 async fn fresh(tag: &str, extra: &[(&str, &str)]) -> Fx {
@@ -40,7 +42,7 @@ async fn fresh(tag: &str, extra: &[(&str, &str)]) -> Fx {
     let hub = hub(&url, &data, extra).await;
     let health = Call::new("GET", "/healthz").send(&hub).await.json();
     let hub_id = health["hub_id"].as_str().expect("healthz hub_id").to_string();
-    Fx { _pg: pg, hub, hub_id }
+    Fx { _pg: pg, hub, hub_id, url, data }
 }
 
 async fn register_with(hub: &Arc<Hub>, slug: &str, secret: &str) -> Id {
@@ -954,4 +956,208 @@ async fn long_bodies_preview_in_the_post_whole_text_from_the_body_route() {
     assert_err(&fx.body(&bob, &feed, &p_part, None).await, 404, "feed_not_found");
     let r = Call::new("GET", &format!("/api/feeds/body?hub_id={}&feed_id={feed}&post_id={p_inline}", fx.hub_id)).send(&fx.hub).await;
     assert_eq!(r.code(), 401, "no credentials: {}", r.text());
+}
+
+// ------------------------------------------------------------------ retention, sweep, cleanup
+
+impl Fx {
+    async fn sql(&self) -> tokio_postgres::Client {
+        sql_client(&self.url).await
+    }
+
+    async fn sweep(&self) {
+        mailhub::sweep::run_once(&self.hub).await.expect("the sweep");
+    }
+
+    fn blob_exists(&self, id: &str) -> bool {
+        self.data.join("blobs").join(id).exists()
+    }
+
+    async fn admin(&self, args: &[&str]) -> anyhow::Result<()> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        mailhub::feeds::admin::cli(&self.hub.db, &self.hub.cfg, &args).await
+    }
+}
+
+async fn last_secure(db: &tokio_postgres::Client) -> Option<Value> {
+    db.query_opt("SELECT v FROM hub_meta WHERE k = 'feeds_last_secure'", &[]).await.unwrap().map(|r| r.get::<_, Value>(0))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retention_expires_old_posts_with_their_files_and_reactions() {
+    // the harness runs with HUB_RETENTION_DAYS=30
+    let fx = fresh("fxretain", &[]).await;
+    let ann = register(&fx.hub, "ann").await;
+    let feed = feed_slug("build");
+    let p1 = fx.send(&ann, &feed, "old", true).await;
+    let fid = fx.upload_ok(&ann, &feed, "old.txt", b"old bytes").await;
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "body": "old with file", "files": [fid] })).await;
+    let p2 = r.json()["post_id"].as_str().unwrap().to_string();
+    assert_eq!(fx.react(&ann, &feed, &p2, "add", "👍", &op()).await.code(), 200);
+    let p3 = fx.send(&ann, &feed, "new", false).await;
+    let db = fx.sql().await;
+    db.execute("UPDATE feed_posts SET at = now() - interval '31 days' WHERE id = ANY($1)", &[&vec![p1.clone(), p2.clone()]]).await.unwrap();
+    assert!(fx.blob_exists(&fid));
+
+    fx.sweep().await;
+    let ids: Vec<Value> = fx.posts(&ann, &feed).await.iter().map(|p| p["id"].clone()).collect();
+    assert_eq!(ids, vec![json!(p3)], "the expired prefix is gone");
+    assert_err(&fx.download(&ann, &feed, &p2, &fid, None).await, 404, "feed_not_found");
+    assert!(!fx.blob_exists(&fid), "its bytes are reclaimed");
+    let left: i64 = db.query_one("SELECT count(*) FROM feed_reactions", &[]).await.unwrap().get(0);
+    assert_eq!(left, 0, "reactions went with their post");
+    let floor: i64 = db.query_one("SELECT floor_seq FROM feeds WHERE slug = $1", &[&feed]).await.unwrap().get(0);
+    assert_eq!(floor, 2, "posts 1 and 2 expired");
+    let slots: i64 = db
+        .query_one("SELECT count(*) FROM feed_changes c JOIN feeds f ON f.n = c.feed_n WHERE f.slug = $1 AND c.slot IN ('post', 'reactions') AND c.post_seq <= 2", &[&feed])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(slots, 0, "their change slots went too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unattached_uploads_expire_after_their_week() {
+    let fx = fresh("fxstale", &[]).await;
+    let ann = register(&fx.hub, "ann").await;
+    let feed = feed_slug("build");
+    fx.send(&ann, &feed, "start", true).await;
+    let fid = fx.upload_ok(&ann, &feed, "late.txt", b"late").await;
+    let db = fx.sql().await;
+    db.execute("UPDATE feed_files SET expires_at = now() - interval '1 minute' WHERE id = $1", &[&fid]).await.unwrap();
+    // past its week but not yet swept: 410
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "body": "late", "files": [fid] })).await;
+    assert_err(&r, 410, "feed_gone");
+    fx.sweep().await;
+    assert!(!fx.blob_exists(&fid), "swept bytes");
+    // swept: no such upload any more
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "body": "late", "files": [fid] })).await;
+    assert_eq!(r.code(), 409, "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_unsubscribed_feeds_go_after_30_days_and_their_ids_stay_reserved() {
+    let fx = fresh("fxempty", &[]).await;
+    let ann = register(&fx.hub, "ann").await;
+    let bob = register(&fx.hub, "bob").await;
+    let lonely = feed_slug("lonely");
+    let followed = feed_slug("followed");
+    let full = feed_slug("full");
+    let p1 = fx.send(&ann, &lonely, "only post", true).await;
+    let p2 = fx.send(&ann, &followed, "only post", true).await;
+    fx.send(&ann, &full, "kept", true).await;
+    let r = fx.post_keyed(&bob, "/api/feeds/subscribe", json!({ "feed_id": followed, "limit": 0 })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    assert_eq!(fx.remove(&ann, &lonely, &p1, &op()).await.code(), 200);
+    assert_eq!(fx.remove(&ann, &followed, &p2, &op()).await.code(), 200);
+    let db = fx.sql().await;
+    let empty: Option<chrono::DateTime<chrono::Utc>> = db.query_one("SELECT empty_since FROM feeds WHERE slug = $1", &[&lonely]).await.unwrap().get(0);
+    assert!(empty.is_some(), "the last withdrawal marks the feed empty");
+    let none: Option<chrono::DateTime<chrono::Utc>> = db.query_one("SELECT empty_since FROM feeds WHERE slug = $1", &[&full]).await.unwrap().get(0);
+    assert!(none.is_none(), "a feed with a post is not empty");
+
+    // not yet 30 days: kept
+    fx.sweep().await;
+    assert_eq!(fx.resolve(&ann, &lonely).await.code(), 200);
+    db.execute("UPDATE feeds SET empty_since = now() - interval '31 days' WHERE slug = ANY($1)", &[&vec![lonely.clone(), followed.clone(), full.clone()]])
+        .await
+        .unwrap();
+    fx.sweep().await;
+    assert_err(&fx.resolve(&ann, &lonely).await, 410, "feed_gone");
+    assert_eq!(fx.resolve(&ann, &followed).await.code(), 200, "a subscribed feed stays");
+    assert_eq!(fx.resolve(&ann, &full).await.code(), 200, "a feed with a post stays, even with an old mark");
+
+    // the id is reserved: no first post, no staging, no name, no picture
+    let r = fx.send_with(&bob, json!({ "feed_id": lonely, "create_if_missing": true, "body": "again" })).await;
+    assert_err(&r, 410, "feed_gone");
+    let o = op();
+    let abc = sha_hex(b"abc");
+    let r = fx
+        .upload_raw(&bob, &[("feed_id", lonely.as_str()), ("op", o.as_str()), ("name", "a"), ("bytes", "3"), ("sha256", abc.as_str()), ("create_if_missing", "true")], b"abc".to_vec())
+        .await;
+    assert_err(&r, 410, "feed_gone");
+    assert_err(&fx.set_name(&bob, &lonely, json!("Back"), &op()).await, 410, "feed_gone");
+    assert_err(&fx.picture(&bob, &lonely).await, 410, "feed_gone");
+    // on the record
+    let row = db.query_one("SELECT action, reason FROM feed_admin_log WHERE feed = $1", &[&lonely]).await.unwrap();
+    assert_eq!((row.get::<_, String>(0), row.get::<_, String>(1)), ("cleanup".to_string(), "empty".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_removes_a_feed_for_good_with_a_reason_on_record() {
+    let fx = fresh("fxadmin", &[]).await;
+    let ann = register(&fx.hub, "ann").await;
+    let bob = register(&fx.hub, "bob").await;
+    let feed = feed_slug("spam");
+    fx.send(&ann, &feed, "start", true).await;
+    let fid = fx.upload_ok(&ann, &feed, "junk.bin", &[9u8; 100]).await;
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "body": "junk", "files": [fid] })).await;
+    let p = r.json()["post_id"].as_str().unwrap().to_string();
+    assert_eq!(fx.react(&bob, &feed, &p, "add", "👎", &op()).await.code(), 200);
+    let r = fx.post_keyed(&bob, "/api/feeds/subscribe", json!({ "feed_id": feed, "limit": 0 })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+
+    // the read-only helpers change nothing
+    fx.admin(&["list"]).await.expect("feed list");
+    fx.admin(&["list", "--all", "--json"]).await.expect("feed list --all --json");
+    fx.admin(&["posts", &feed, "--limit", "5", "--json"]).await.expect("feed posts");
+    fx.admin(&["log", "--json"]).await.expect("feed log");
+    assert_eq!(fx.resolve(&ann, &feed).await.code(), 200);
+
+    // a reason is required: one line, 1 to 500 characters
+    assert!(fx.admin(&["remove", &feed]).await.is_err());
+    assert!(fx.admin(&["remove", &feed, "--reason", ""]).await.is_err());
+    assert!(fx.admin(&["remove", &feed, "--reason", "two\nlines"]).await.is_err());
+    assert!(fx.admin(&["remove", &feed, "--reason", &"x".repeat(501)]).await.is_err());
+    assert!(fx.admin(&["remove", "no-such-feed", "--reason", "x"]).await.is_err());
+    assert!(fx.admin(&["hide", &feed, &p, "--reason", "x"]).await.is_err(), "there is no hide");
+    assert!(fx.admin(&["freeze", &feed, "--reason", "x"]).await.is_err(), "there is no freeze");
+    assert_eq!(fx.resolve(&ann, &feed).await.code(), 200, "nothing removed by the refused commands");
+
+    fx.admin(&["remove", &feed, "--reason", "spam, reported by the team", "--json"]).await.expect("feed remove");
+    assert!(fx.admin(&["remove", &feed, "--reason", "again"]).await.is_err(), "already removed");
+
+    // gone for everyone, everywhere, for good
+    assert_err(&fx.resolve(&bob, &feed).await, 410, "feed_gone");
+    let r = fx.post_keyed(&bob, "/api/feeds/read", json!({ "feed_id": feed })).await;
+    assert_err(&r, 410, "feed_gone");
+    assert_err(&fx.download(&bob, &feed, &p, &fid, None).await, 410, "feed_gone");
+    assert!(!fx.blob_exists(&fid), "the bytes are reclaimed");
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "create_if_missing": true, "body": "back" })).await;
+    assert_err(&r, 410, "feed_gone");
+    let db = fx.sql().await;
+    for t in ["feed_posts", "feed_reactions", "feed_accounts"] {
+        let n: i64 = db.query_one(&format!("SELECT count(*) FROM {t} WHERE feed_n = (SELECT n FROM feeds WHERE slug = $1)"), &[&feed]).await.unwrap().get(0);
+        assert_eq!(n, 0, "{t} emptied");
+    }
+    let files: i64 = db.query_one("SELECT count(*) FROM feed_files WHERE feed = $1", &[&feed]).await.unwrap().get(0);
+    assert_eq!(files, 0);
+    let row = db.query_one("SELECT action, reason FROM feed_admin_log WHERE feed = $1", &[&feed]).await.unwrap();
+    assert_eq!((row.get::<_, String>(0), row.get::<_, String>(1)), ("remove".to_string(), "spam, reported by the team".to_string()));
+    // the reason is never on the wire
+    let r = fx.resolve(&bob, &feed).await;
+    assert!(!r.text().contains("spam, reported"), "{}", r.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hub_records_its_admission_and_warns_when_it_goes_open_after_secure() {
+    let runtime = std::env::temp_dir().join(format!("orgtree-hub-fx-runtime-{}.json", token_hex16()));
+    std::fs::write(&runtime, "{\"secure\": false}").unwrap();
+    let fx = fresh("fxopen", &[("HUB_RUNTIME_CONFIG_FILE", runtime.to_str().unwrap())]).await;
+    let ann = register(&fx.hub, "ann").await;
+    fx.send(&ann, &feed_slug("build"), "start", true).await;
+    let db = fx.sql().await;
+    mailhub::feeds::admin::check_admission(&fx.hub).await.unwrap();
+    assert_eq!(last_secure(&db).await, Some(json!(false)));
+    std::fs::write(&runtime, "{\"secure\": true}").unwrap();
+    mailhub::feeds::admin::check_admission(&fx.hub).await.unwrap();
+    assert_eq!(last_secure(&db).await, Some(json!(true)), "secure recorded");
+    std::fs::write(&runtime, "{\"secure\": false}").unwrap();
+    mailhub::feeds::admin::check_admission(&fx.hub).await.unwrap();
+    assert_eq!(last_secure(&db).await, Some(json!(false)), "open again: warned and recorded");
+    // a malformed runtime file changes nothing here (the hub fails closed elsewhere)
+    std::fs::write(&runtime, "not json").unwrap();
+    mailhub::feeds::admin::check_admission(&fx.hub).await.unwrap();
+    assert_eq!(last_secure(&db).await, Some(json!(false)));
+    let _ = std::fs::remove_file(&runtime);
 }
