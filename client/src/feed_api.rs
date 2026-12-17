@@ -410,10 +410,17 @@ impl HubClient {
 
     /// Stage a file for a post in one feed (`POST /api/feeds/files`, raw body).
     /// Size and SHA-256 are computed from `source`; a native file is streamed, not buffered.
-    pub async fn upload_feed_file(
+    pub async fn upload_feed_file(&self, req: FeedUploadRequest, source: UploadSource) -> Result<FeedUploaded> {
+        let idle = UPLOAD_TIMEOUT.max(self.request_timeout);
+        self.upload_feed_file_idle(req, source, idle).await
+    }
+
+    /// [`Self::upload_feed_file`] with its idle bound given (tests use a short one).
+    async fn upload_feed_file_idle(
         &self,
         mut req: FeedUploadRequest,
         source: UploadSource,
+        _idle: std::time::Duration,
     ) -> Result<FeedUploaded> {
         self.cancel_token()
             .run(async {
@@ -772,5 +779,80 @@ mod upload_time_tests {
         assert!(one_gib >= Duration::from_secs(3600), "1 GiB must be possible near 2 Mbit/s: {one_gib:?}");
         assert!(upload_timeout(gib / 2, base) < one_gib);
         assert_eq!(upload_timeout(u64::MAX, base), upload_timeout(u64::MAX, base), "no overflow panic");
+    }
+}
+
+/// A hub that reads the upload's request head and then stops reading (review
+/// meb3c5216ecb7): the native upload has no total limit but an idle bound, so it fails as
+/// a timed-out transport once no chunk went out and no answer came for the idle time.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod upload_stall_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const HEALTH: &str = r#"{"ok":true,"name":"stall","hub_id":"96f6f426-1c2b-4a5d-9e8f-0123456789ab","version":"2.11.0","features":["feeds"],"max_attachment_bytes":1073741824}"#;
+
+    async fn stalling_hub() -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = l.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut one = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if sock.read(&mut one).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(one[0]);
+                    }
+                    if head.starts_with(b"GET /healthz") {
+                        let _ = sock
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{HEALTH}",
+                                    HEALTH.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        return;
+                    }
+                    // The upload: read nothing more, answer nothing.
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    drop(sock);
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_stops_reading_fails_the_upload_as_a_timeout() {
+        let url = stalling_hub().await;
+        let c = HubClient::builder(&url)
+            .unwrap()
+            .auth(crate::Auth::Shared(crate::Identity::generate("stall", None).unwrap()))
+            .request_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        // 64 MiB, far more than the socket buffers. vec![0; n] is zero-allocated, so only
+        // the pages hashed and sent are ever touched.
+        let body = Bytes::from(vec![0u8; 64 << 20]);
+        let start = Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(30),
+            c.upload_feed_file_idle(FeedUploadRequest::new("build", "big.bin"), UploadSource::Bytes(body), Duration::from_secs(2)),
+        )
+        .await
+        .expect("a hub that stops reading must not hold the upload for its whole size-based limit");
+        let e = r.expect_err("the upload cannot finish");
+        assert!(
+            matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected a timed-out transport, got {e:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
     }
 }
