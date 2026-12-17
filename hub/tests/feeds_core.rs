@@ -467,7 +467,7 @@ async fn a_page_ends_early_at_the_size_bound_without_skipping() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removals_leave_the_shared_counts_and_blocks_only_the_reader_view() {
-    let (_pg, url, hub) = feed_hub("fdcounts", &[]).await;
+    let (_pg, _url, hub) = feed_hub("fdcounts", &[]).await;
     let a = register(&hub, "alice").await;
     let b = register(&hub, "bob").await;
     let c = register(&hub, "carol").await;
@@ -478,8 +478,8 @@ async fn removals_leave_the_shared_counts_and_blocks_only_the_reader_view() {
     }
     // withdraw 2 and 11 through the removal helper (piece A3's path)
     {
-        let mut sql = sql_client(&url).await;
-        let tx = sql.transaction().await.unwrap();
+        let mut conn = hub.db.get().await.unwrap();
+        let tx = conn.transaction().await.unwrap();
         let n: i64 = tx.query_one("SELECT n FROM feeds WHERE slug = 'cnt' FOR UPDATE", &[]).await.unwrap().get(0);
         for s in [2i64, 11] {
             tx.execute("UPDATE feed_posts SET removed_at = now(), body = '' WHERE feed_n = $1 AND seq = $2", &[&n, &s]).await.unwrap();
