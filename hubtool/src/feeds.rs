@@ -811,6 +811,101 @@ fn to<T: serde::Serialize>(r: mh::Result<T>) -> V {
 mod tests {
     use super::*;
 
+    fn chunks(png: &[u8]) -> Vec<String> {
+        let mut at = 8;
+        let mut out = Vec::new();
+        while at + 12 <= png.len() {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            out.push(String::from_utf8_lossy(&png[at + 4..at + 8]).into_owned());
+            at += 12 + len;
+        }
+        out
+    }
+
+    fn decode(png: &[u8]) -> (png::ColorType, png::BitDepth, u32, u32, Vec<u8>) {
+        let mut r = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let mut px = vec![0u8; r.output_buffer_size()];
+        let f = r.next_frame(&mut px).unwrap();
+        px.truncate(f.buffer_size());
+        (f.color_type, f.bit_depth, f.width, f.height, px)
+    }
+
+    fn encode(w: u32, h: u32, color: png::ColorType, depth: png::BitDepth, data: &[u8], extra: impl FnOnce(&mut png::Encoder<&mut Vec<u8>>)) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut e = png::Encoder::new(&mut out, w, h);
+            e.set_color(color);
+            e.set_depth(depth);
+            extra(&mut e);
+            let mut wr = e.write_header().unwrap();
+            wr.write_image_data(data).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn k51_set_picture_re_encodes_an_ordinary_png_to_the_hubs_form() {
+        // RGBA 8-bit with a text chunk and a gamma chunk: the same pixels, three chunks only.
+        let px: Vec<u8> = (0..4 * 4 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let src = encode(4, 4, png::ColorType::Rgba, png::BitDepth::Eight, &px, |e| {
+            e.add_text_chunk("Software".into(), "an editor".into()).unwrap();
+            e.set_source_gamma(png::ScaledFloat::new(0.45455));
+        });
+        assert!(chunks(&src).iter().any(|c| c != "IHDR" && c != "IDAT" && c != "IEND"), "the input carries other chunks");
+        let out = normalize_picture(&src).unwrap();
+        assert!(chunks(&out).iter().all(|c| c == "IHDR" || c == "IDAT" || c == "IEND"), "{:?}", chunks(&out));
+        assert_eq!(chunks(&out).last().map(String::as_str), Some("IEND"));
+        assert_eq!(decode(&out), (png::ColorType::Rgba, png::BitDepth::Eight, 4, 4, px));
+
+        // Grey levels become RGB with the same values.
+        let grey = [0u8, 50, 100, 200];
+        let out = normalize_picture(&encode(2, 2, png::ColorType::Grayscale, png::BitDepth::Eight, &grey, |_| {})).unwrap();
+        assert_eq!(decode(&out), (png::ColorType::Rgb, png::BitDepth::Eight, 2, 2, grey.iter().flat_map(|&g| [g, g, g]).collect()));
+
+        // Grey with alpha becomes RGBA.
+        let ga = [10u8, 255, 20, 128, 30, 0, 40, 64];
+        let out = normalize_picture(&encode(2, 2, png::ColorType::GrayscaleAlpha, png::BitDepth::Eight, &ga, |_| {})).unwrap();
+        assert_eq!(decode(&out).0, png::ColorType::Rgba);
+        assert_eq!(decode(&out).4, vec![10, 10, 10, 255, 20, 20, 20, 128, 30, 30, 30, 0, 40, 40, 40, 64]);
+
+        // A palette becomes RGB with the palette's colours.
+        let src = encode(2, 2, png::ColorType::Indexed, png::BitDepth::Eight, &[0, 1, 1, 0], |e| {
+            e.set_palette(vec![255, 0, 0, 0, 0, 255]);
+        });
+        let out = normalize_picture(&src).unwrap();
+        assert_eq!(decode(&out), (png::ColorType::Rgb, png::BitDepth::Eight, 2, 2, vec![255, 0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0]));
+
+        // 16 bits per channel become 8 (the high byte).
+        let deep: Vec<u8> = [0x1234u16, 0xff00, 0x0080, 0xabcd].iter().flat_map(|v| v.to_be_bytes()).collect();
+        let out = normalize_picture(&encode(2, 2, png::ColorType::Grayscale, png::BitDepth::Sixteen, &deep, |_| {})).unwrap();
+        assert_eq!(decode(&out).1, png::BitDepth::Eight);
+        assert_eq!(decode(&out).4, vec![0x12, 0x12, 0x12, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0xab, 0xab, 0xab]);
+    }
+
+    #[test]
+    fn k51_set_picture_refuses_locally_naming_the_rule_and_never_crops_or_scales() {
+        let wide = encode(4, 2, png::ColorType::Rgb, png::BitDepth::Eight, &[9u8; 4 * 2 * 3], |_| {});
+        let e = normalize_picture(&wide).unwrap_err().to_string();
+        assert!(e.contains("4x2") && e.contains("square"), "{e}");
+        let big = encode(513, 513, png::ColorType::Rgb, png::BitDepth::Eight, &vec![9u8; 513 * 513 * 3], |_| {});
+        let e = normalize_picture(&big).unwrap_err().to_string();
+        assert!(e.contains("513x513") && e.contains("512x512"), "{e}");
+        let e = normalize_picture(b"GIF89a not a png").unwrap_err().to_string();
+        assert!(e.contains("not a PNG"), "{e}");
+        // Noise does not compress: 512 by 512 RGBA stays near 1 MiB.
+        let mut x = 0x2545_f491u32;
+        let noise: Vec<u8> = (0..512 * 512 * 4)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 24) as u8
+            })
+            .collect();
+        let e = normalize_picture(&encode(512, 512, png::ColorType::Rgba, png::BitDepth::Eight, &noise, |_| {})).unwrap_err().to_string();
+        assert!(e.contains("262144"), "{e}");
+    }
+
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
     }
