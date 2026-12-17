@@ -588,3 +588,73 @@ async fn structured_errors_reach_the_caller() {
     let e = c.list_feeds(FeedListRequest::new()).await.unwrap_err();
     assert!(matches!(e, Error::HubToken(_)), "{e:?}");
 }
+
+/// Review mc0c85983608d A2: the change log keeps one coalesced change per post, so a
+/// consumer that is behind receives only the tombstone of a withdrawn post.
+#[tokio::test]
+async fn delivery_sends_only_the_tombstone_of_a_withdrawn_post() {
+    let hub = MockHub::start().await;
+    let (alice, bob) = ten_posts(&hub).await;
+    bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(0)).await.unwrap();
+    let rev = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap().feed.state.rev;
+    let p11 = alice.send_feed(FeedSendRequest::new("build", "eleven")).await.unwrap();
+    let p12 = alice.send_feed(FeedSendRequest::new("build", "twelve")).await.unwrap();
+    alice.remove_feed_post(FeedRemoveRequest::new("build", p11.post_id.clone())).await.unwrap();
+    let page = bob.feed_delivery(FeedDeliveryRequest::new("build", rev, "")).await.unwrap();
+    assert_eq!(page.changes.len(), 2, "{:?}", page.changes);
+    assert!(matches!(&page.changes[0], FeedDeliveryChange::Post { post } if post.id == p12.post_id));
+    assert!(matches!(&page.changes[1], FeedDeliveryChange::Removed { post } if post.id == p11.post_id));
+    let again = bob.feed_delivery(FeedDeliveryRequest::new("build", rev, page.cursor.clone())).await.unwrap();
+    assert!(again.changes.is_empty());
+}
+
+/// A6: changes queued from an old subscription are dropped after unsubscribe.
+#[tokio::test]
+async fn news_drops_dirty_hints_of_an_ended_subscription() {
+    let hub = MockHub::start().await;
+    let (alice, bob) = ten_posts(&hub).await;
+    let mut sync = bob.sync_stream(SyncConfig::new("desk").wait_secs(0).feeds_cursor(Some(String::new())));
+    sync.next_batch().await.unwrap();
+    bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(0)).await.unwrap();
+    let rev = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap().feed.state.rev;
+    alice.send_feed(FeedSendRequest::new("build", "eleven")).await.unwrap();
+    bob.set_feed_state(FeedStateRequest::unsubscribe("build", rev)).await.unwrap();
+    let news = sync.next_batch().await.unwrap();
+    let kinds: Vec<FeedNewsKind> = news.feeds.as_ref().unwrap().changes.iter().map(|c| c.kind).collect();
+    assert!(!kinds.contains(&FeedNewsKind::Dirty), "{kinds:?}");
+    assert!(kinds.contains(&FeedNewsKind::State), "{kinds:?}");
+}
+
+/// Retry keys are scoped by owner and key, not by route: the same op elsewhere is 409.
+#[tokio::test]
+async fn an_op_reused_on_another_route_is_an_operation_conflict() {
+    let hub = MockHub::start().await;
+    let (alice, _) = client(&hub, "alice").await;
+    alice
+        .send_feed(FeedSendRequest::new("build", "one").create_if_missing(None).op("op-shared-1"))
+        .await
+        .unwrap();
+    let e = alice
+        .set_feed_name(FeedNameRequest::set("build", "Build").op("op-shared-1"))
+        .await
+        .unwrap_err();
+    let f = feed_refusal(&e);
+    assert_eq!((f.status, f.reason.as_deref()), (409, Some("operation")));
+}
+
+/// A wrong method on a feed route is 405 `method_not_allowed` with `Allow`, as the hub.
+#[tokio::test]
+async fn a_wrong_method_is_405_with_allow() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let hub = MockHub::start().await;
+    let addr = hub.url().trim_start_matches("http://").trim_end_matches('/').to_string();
+    let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let req = format!("GET /api/feeds/send HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 405"), "{text}");
+    assert!(text.contains("\r\nallow: post\r\n"), "{text}");
+    assert!(text.contains("\"code\":\"method_not_allowed\""), "{text}");
+}
