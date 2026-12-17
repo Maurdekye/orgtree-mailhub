@@ -218,7 +218,7 @@ async fn posts_now(c: &impl deadpool_postgres::GenericClient, me: &Account, feed
     )
     .await?;
     let rows: Vec<PostRow> = rows.iter().map(PostRow::read).filter(|p| view.sees(&p.from)).collect();
-    let keyed: Vec<(i64, &str)> = rows.iter().map(|p| (p.seq, p.from.as_str())).collect();
+    let keyed: Vec<(i64, &str, &str)> = rows.iter().map(|p| (p.seq, p.from.as_str(), p.from_fp.as_str())).collect();
     let flags = marks::flags(c, feed.n, me, read_through, &keyed).await?;
     let rendered = posts::render(c, feed.n, &feed.slug, &rows, view, &flags).await?;
     Ok(rows.iter().map(|p| p.seq).zip(rendered).collect())

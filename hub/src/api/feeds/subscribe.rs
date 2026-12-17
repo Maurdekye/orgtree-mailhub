@@ -78,6 +78,7 @@ pub async fn subscribe(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     }
     let changed = start(&tx, &feed, &me).await?;
     let state = store::account_state(&tx, feed.n, &me).await?;
+    let mut marked = false;
     let (answer, receipt) = if limit == 0 {
         // live delivery only: everything through H counts as older
         let lo = state.start_seq.unwrap_or(feed.head) + 1;
@@ -88,16 +89,18 @@ pub async fn subscribe(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         let seqs: Vec<i64> = p.rows.iter().map(|r| r.seq).collect();
         let read: Vec<bool> = p.posts.iter().map(|v| v["read"] == json!(true)).collect();
         let lo = seqs.first().copied().unwrap_or(state.start_seq.unwrap_or(feed.head) + 1);
-        // marks: exactly the returned posts (A1's marks::mark_ids, its
-        // hand-in 2), here in this transaction before the receipt
+        // marks: exactly the returned posts, through the one writer of read
+        // marks (feed_accounts, then feed_read_ranges), before the receipt
+        let m = marks::mark(&tx, &feed, &me, &view, marks::Mark { seqs: &seqs, through: None, inspected: true }, clock::now()).await?;
+        marked = m.changed;
         (p.json(&hub.hub_id, &me, &feed.slug, &view), json!({ "seqs": seqs, "read": read, "lo": lo }))
     };
     ops::keep(&tx, &me, &key, ROUTE, &feed.slug, &args, &receipt, clock::now()).await?;
-    if changed {
+    if changed || marked {
         news::log_state(&tx, &me.slug, &me.fp, feed.n).await?;
     }
     tx.commit().await?;
-    if changed {
+    if changed || marked {
         news::wake(hub, [me.slug.as_str()]);
     }
     admission::seen(hub, &me).await?;
