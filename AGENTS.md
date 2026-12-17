@@ -1,5 +1,45 @@
 # Mail hub development invariants
 
+- 2026-12-17: Feeds (feature `feeds`, 2.11.0, schema 27; docs/v2-additions.md
+  "Feeds"; the team's rulings in the feeds design's contract-clarifications).
+  One open board per hub, named by its slug; nobody owns it.
+  - LOCK ORDER: identities rows (address order, where taken) -> the `feeds`
+    row FOR UPDATE (THE FEED HEAD LOCK: every post, withdrawal, reaction,
+    name, picture, operator removal and subscribe; held to commit; post seqs
+    and change seqs are drawn under it, so per feed commit order is seq
+    order) -> `feed_accounts` (+ `feed_read_ranges`) -> `feed_files` (id
+    order) -> `feed_posts` (+ `feed_reactions`) -> `feed_ops` ->
+    `mailbox_heads` LAST (address order, `feed_seq`). One feed per
+    transaction; `read`/`mark_read` take no head lock and start at
+    `feed_accounts`.
+  - `hub/src/feeds/` holds the shared rules (admission, the A7 envelope,
+    limits, the per-reader `View`, cursors, receipts, the change log, the
+    removals Fenwick tree, the post renderer, the read core); `api/feeds/`
+    one file per operation group. Every feed path is routed in
+    `api/feeds/mod.rs`; never route a feed path elsewhere.
+  - Every feed refusal is `feeds::error::FeedError` (`{"code","detail"}`);
+    `api::feeds::handle` reshapes shared `refuse` 4xx into it.
+  - `feeds.n` is an internal key: never on the wire, in a cursor in clear,
+    an error text or a client-facing log.
+  - Every mutation: retry key (`op`, or `Idempotency-Key` for read and
+    subscribe, required) looked up AFTER the head lock (`feeds::ops`), its
+    change via `feeds::changes::record` in the same transaction, then
+    `hub.feed_fanout.notify_one()` after commit. Helpers take a plain
+    transaction, never `&Hub` (the operator CLI uses them too).
+  - Visibility is per reader (`feeds::visibility::View`, from the memory
+    mirrors): blocks either way and the reader's lockdown filter its own
+    view only. Cursors carry the view's scope token: a changed view is 409
+    `scope`. `more`/`newer` are unfiltered (withdrawals left out via the
+    tree), the unread counts filtered.
+  - A test that fakes an older schema must run
+    `support::feeds::DROP_SCHEMA_27` first (all feed tables,
+    `mailbox_heads.feed_seq`, `device_push.feeds`).
+  [decided: user 2026-12-17 via Orgtree docket
+  implement-mail-hub-feeds-mail-hub-2-11-0-hubchat (design revision 14,
+  client contract, clarifications); verified: hub/migrations/0027_feeds.sql,
+  hub/src/feeds/*, hub/src/api/feeds/*, api/{mod,ops,mail}.rs, config.rs,
+  server.rs, sweep.rs; tests/feeds_core.rs]
+
 - 2026-12-15: Shareable `.mailhub-invite` files (2.10.1, zero wire/schema change;
   docs/v2-additions.md "Secure hubs", docs/OPERATIONS.md). `orgtree-mailhub
   invite create` writes a `.mailhub-invite` JSON file (`format:

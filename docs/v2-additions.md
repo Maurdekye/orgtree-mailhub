@@ -1562,7 +1562,7 @@ thread, shared by both participants:
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), `cancel_send`, `thread_pictures`, `reactions` and `client_kind_system` (2.9.0), `secure_hubs` (2.10.0), and `offline` (2.10.1). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), `cancel_send`, `thread_pictures`, `reactions` and `client_kind_system` (2.9.0), `secure_hubs` (2.10.0), `offline` (2.10.1), and `feeds` (2.11.0). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 
@@ -2165,3 +2165,359 @@ runtime config file is malformed).
   `--force`) controls output destination, and `--json` remains the scripting
   mode without creating a file. `orgtree-mailhub-client::InviteFile` parses
   both v1 `.mailhub-invite` files and legacy 2.10.0 admin JSON output.
+
+## Feeds (feature `feeds`, v2.11.0, schema 27)
+
+One open board per hub that everyone admitted to the hub can read and post in
+(user 2026-12-17, Orgtree docket implement-mail-hub-feeds-mail-hub-2-11-0-hubchat;
+the decided design revision 14, its client contract and the build's
+clarifications K1 to K22 and P1 to P8). Nobody owns a feed and the first poster
+has no special rights. A feed is not a client: it has no address, presence or
+roster entry, and its posts never appear in mail, sync messages, receipts,
+ACKs or rosters. This section is the wire contract Hubchat 1.9, Orgtree 4.14
+and the standalone hubtool build against. Feeds go only into the standalone
+Rust hubtool (`hubtool feed ...`, MCP `hub_feed`); `hubtool.py` gets nothing
+(clarification K1).
+
+### Common rules
+
+- **Discovery.** `/healthz` lists `"feeds"` in `features` and the top-level
+  `"max_feed_history"` (a positive integer) beside the size limits. A client
+  that does not find `feeds` refuses feed calls locally and keeps drafts.
+- **The cap.** `HUB_MAX_FEED_HISTORY` (startup; 256 by default; a positive
+  whole number, anything else stops the start), overridden live by
+  `"max_feed_history"` beside `"max_attachment_bytes"` in
+  `HUB_RUNTIME_CONFIG_FILE` (a missing file or key uses the startup value).
+  An invalid override answers 503 on `/healthz` and on every call that uses
+  the cap (`read`, `subscribe`, `send` with `return_unread`). The cap bounds
+  the posts one answer returns; a `limit` above it is refused 422, never cut
+  down. Read once per request.
+- **Admission.** Every feed route needs a registered identity (`X-Org-Auth`)
+  and, on a secure hub, a member `X-Hub-Token` (checked before routing, on
+  every request, parked answer and file range). An operator token alone can't
+  use feeds. When the header proves several identities, `slug` selects one.
+  Every `/api/feeds` route also needs `hub_id`, this hub's id from
+  `/healthz`, in the same place as `slug`: the query for GET (and the binary
+  upload), the JSON object for POST. A missing `hub_id` is 422; another
+  hub's is 409 `hub`, refused before anything is written.
+- **Names.** A feed's id is its slug, 1 to 64 lowercase letters and digits in
+  groups joined by single hyphens (`^[a-z0-9]+(-[a-z0-9]+)*$`), immutable,
+  scoped to the hub. There is no other public id. Sequence numbers, sizes and
+  revisions travel as decimal strings; counts (`more`, `newer`, ...) as JSON
+  numbers. Times are UTC RFC 3339 with milliseconds. Other ids and every
+  cursor are opaque strings.
+- **Retry keys.** Every mutation carries one: `op` in the JSON object, or the
+  `Idempotency-Key` header for `read` and `subscribe` (REQUIRED there:
+  clarification K16). 1 to 64 ASCII letters, digits, `-` or `_`. Scoped by
+  the authenticated owner (address + key fingerprint) and the key. The same
+  key with the same route and canonical arguments answers the original
+  receipt (`duplicate: true` where the answer has that field, caller-specific
+  fields refreshed); with anything else it is 409 `operation`. Receipts are
+  kept 30 days. Removed content is never replayed.
+- **Visibility.** Blocks (either way) and the reader's own lockdown filter
+  what that reader sees: posts, files, reactions and actors, names, pictures,
+  per-reader counts and hints. They change nobody's access, and they hide
+  nothing from anyone else. The reader always sees its own posts.
+- **Pages.** Post pages default to 32 posts (or the cap when lower), other
+  lists to 50 (at most 100). A page also ends early before the next whole
+  item would pass 256 KiB of encoded items, and when it has looked at a
+  bounded number of rows without filling; it then gives a continuation that
+  resumes exactly there. An item that alone passes the bound comes whole on
+  its own page. Cursors are bound to the account, the hub, the feed (or the
+  list's query) and the reader's current visibility scope: a cursor that does
+  not decode is 422; one from another account, feed, query or view is 409
+  `scope` (start again without it).
+- **Errors.** Every feed refusal is `{"code", "detail", ...}`. Default codes:
+  400 `feed_malformed`, 401 `identity_required`, 403 `feed_forbidden`, 404
+  `feed_not_found`, 405 `method_not_allowed` (with `Allow`), 409
+  `feed_conflict` with `reason` one of `hub`, `scope`, `revision` (with the
+  current `rev`), `upload`, `operation`, 410 `feed_gone`, 413
+  `feed_too_large` (with `max_message_bytes`), 416 `feed_range`, 422
+  `feed_invalid`, 503 `feed_unavailable`. The admission refusals before any
+  route keep their codes (`hub_token_*`, `hub_config_invalid`); the shared
+  limiters' 429s keep theirs.
+- **Limits.** Only the hub's existing ones (user ruling: no feed limits of
+  their own): one message's size (`max_message_bytes`, text and files
+  together), 10 files a post, the reaction limits, the stream and typing caps,
+  the token limiter.
+
+### The objects
+
+```
+Feed        = {"id": "build", "name": "Build updates"|null, "name_at": "<iso>"|null, "name_by": "<address>"|null,
+               "picture_at": "<iso>"|null,
+               "state": {"mode": "off"|"subscribe", "listed": bool, "rev": "4", "read_rev": "9",
+                         "last_inspected_at": "<iso>"|null, "last_seen_post": "<post id>"|null, "start"?: "<H>"}}
+FeedPost    = {"id", "feed_id", "seq": "9", "from": "<address>", "author_ref": "<token>", "at": "<iso>",
+               "body": "<text>", "body_bytes"?: "<bytes>", "reply_to": "<post id>"|null,
+               "files": [FeedFile], "reactions": [{"emoji", "count", "actors": ["<address>"]}], "read": bool}
+FeedFile    = {"id", "name", "bytes": "1040", "mime", "sha256": "<64 lowercase hex>"}
+FeedRemoval = {"id", "feed_id", "seq", "removed": true}
+```
+
+- `state` is the caller's own and nobody else's. A first visit is
+  `{"mode": "off", "listed": false, "rev": "0", "read_rev": "0",
+  "last_inspected_at": null, "last_seen_post": null}`; `start` (the head H
+  sampled at subscribe) only while subscribed.
+- A display name set by someone the reader filters is masked like the picture:
+  `name` and `name_by` null, `name_at` kept (clarification K15).
+- `from` is the sender's hub address; `author_ref` a public owner token that
+  tells two owners of one reused address apart (never the fingerprint).
+- A text up to 64 KiB comes whole in `body`. A longer one comes as its first
+  20,000 characters plus `body_bytes`, the whole text's size; the whole text
+  is `GET /api/feeds/body` (clarification P1).
+- `read` is the caller's state before the answer marked the post (own posts
+  count as read). Every `FeedPost` the hub returns carries its reactions with
+  all visible actors (P5).
+- Post seqs are consecutive when assigned and never renumbered; withdrawn,
+  expired and hidden posts are left out of pages without placeholders, so a
+  missing number alone says nothing.
+
+### Counts on post pages
+
+| Field | Meaning |
+|---|---|
+| `more` | Retained posts strictly older than the oldest returned one, the same for every reader: withdrawn and expired posts are not counted, posts hidden from this reader by a block or lockdown are. |
+| `more_unread` | The reader's visible unread incoming posts older than the page. |
+| `newer` | Retained posts strictly newer than the newest returned one, read or not, counted like `more`. Only on a `read` with a cursor. |
+| `newer_unread` | The reader's visible unread incoming posts among those. Only with `newer`. |
+
+An empty page at the end has both older counts 0; a positioned empty page
+counts the posts at or above its boundary as newer. The shared counts come
+from the post numbers less a Fenwick tree of the withdrawals (at most 40 index
+rows per boundary); the unread counts scan the reader's unread posts above its
+read prefix (worst case its whole unread history).
+
+### Operations
+
+| Operation | Route |
+|---|---|
+| Browse or find mine | `GET /api/feeds` |
+| Resolve a slug | `GET /api/feeds/resolve` |
+| Set display name | `POST /api/feeds/name` |
+| Post or reply | `POST /api/feeds/send` |
+| Read | `POST /api/feeds/read` |
+| The account's read marks | `GET /api/feeds/read_state` |
+| List subscribers | `GET /api/feeds/subscribers` |
+| Subscribe | `POST /api/feeds/subscribe` |
+| Unsubscribe or manage listing | `POST /api/feeds/state` |
+| Receive live changes | `POST /api/feeds/delivery` |
+| Mark read | `POST /api/feeds/mark_read` |
+| Withdraw own post | `POST /api/feeds/remove` |
+| Change reaction | `POST /api/feeds/reactions` |
+| Upload | `POST /api/feeds/files` |
+| Download | `GET /api/feeds/files/{id}` |
+| A long post's whole text | `GET /api/feeds/body` |
+| Fetch picture | `GET /api/feeds/picture` |
+| Set or clear picture | `POST /api/feeds/picture` |
+| Sync hints | `POST /api/sync` (`feeds`) |
+| Poll hints | `POST /api/poll` (`feeds`) |
+| Push registration | `POST /api/push` (`feeds`), `DELETE /api/push` |
+
+#### List
+
+```
+GET /api/feeds?hub_id&slug&q?&mine?&limit?&cursor?
+→ 200 {"items": [Feed], "next": "<cursor>"|null}
+```
+
+All current feeds by slug; `mine=true` keeps those the caller listed or
+subscribed. `q` matches a case-insensitive prefix of the slug or of the
+display name (K12), never a name the reader filters (K15). Query booleans
+are the literals `true` and `false` (K8). 422 for a bad `q` (more than 64
+characters or a control character), `mine`, `limit` or cursor; 409 `scope`
+for a cursor of another caller or query.
+
+#### Resolve
+
+```
+GET /api/feeds/resolve?hub_id&slug&feed_id
+→ 200 {"feed": Feed, "head": "10", "changes": "<delivery cursor>", "now": "<iso>"}
+```
+
+The head H and the change position, sampled with the caller's state in one
+statement. Even an empty feed has a head. It creates, subscribes, marks and
+moves nothing. 404 missing, 410 removed (the slug stays reserved), 422 bad
+`feed_id`.
+
+#### Send
+
+```
+POST /api/feeds/send {"hub_id", "slug"?, "feed_id", "op", "body"? | "body_part"?, "files"?: [id],
+                      "reply_to"?: "<post id>", "create_if_missing"?: bool, "name"?: "<initial name>",
+                      "return_unread"?: bool}
+→ 200 {"feed_id", "post_id", "seq", "at", "created": bool, "duplicate": bool, ...}
+```
+
+- A body (UTF-8 without NUL), a `body_part` (a staged upload for this feed
+  used as the text) or at least one file; not both body forms. At most 10
+  files. The text and the files together are bounded by `max_message_bytes`
+  (413 with `max_message_bytes`).
+- `create_if_missing: true` creates the feed if it does not exist; an app
+  sets it only after the person confirmed "create #name". `name` is then the
+  initial display name, applied only when this send really creates the feed
+  (and refused 422 without `create_if_missing`). Two first posts at once both
+  succeed and join one feed. A removed slug is never created again (410).
+- `reply_to` must be one visible live post of the same feed (404 otherwise).
+- One transaction: the feed found or created and its head locked, the staged
+  files bound once, the post stored with the next seq, its change recorded,
+  the receipt kept. A refused send leaves nothing behind, no empty feed
+  either. Sending never subscribes.
+- For a sender that is not subscribed the answer adds `unread` (its unread
+  posts before this one), or, with `return_unread: true`, `posts`, `more` and
+  `more_unread` (the newest unread posts up to the cap, marked read). A
+  subscribed sender gets neither.
+- 404 missing feed or invisible parent, 409 a staged upload that does not fit
+  (or `operation`), 410 removed feed or expired upload, 413 size, 422 a bad
+  combination.
+
+#### Read
+
+```
+POST /api/feeds/read {"hub_id", "slug"?, "feed_id", "cursor"?, "unread_only"?: bool, "limit"?: n}
+     Idempotency-Key: <key>
+→ 200 {"posts": [FeedPost], "more": n, "more_unread": n, "newer"?: n, "newer_unread"?: n,
+       "before_cursor"?: "<cursor>", "unread_cursor"?: "<cursor>"}
+```
+
+- The newest eligible posts below the cursor (below the head without one),
+  oldest first inside the page. Pass `before_cursor` as `cursor` to read
+  strictly older posts; it is there exactly when `more > 0`, or with
+  `unread_only` when `more_unread > 0`. New posts never shift a boundary.
+- `limit`: 1 to `max_feed_history`, 32 by default (or the cap when lower). Any
+  other field is 422, as are bad types and malformed cursors; 404 missing
+  feed; 409 `scope` for a cursor of another account, feed or view.
+- Every post a read returns is marked read for the caller (there is no way
+  not to mark), and `read` on each says how it stood before.
+- `unread_only: true` returns only the reader's unread posts: the newest
+  ones below the cursor, oldest first inside, paging backwards like every
+  page. With nothing unread the answer is `{"posts": [], "more_unread": 0,
+  "more": 0}` and no cursor.
+- `unread_cursor` comes only on a read without `unread_only`, exactly when
+  `more_unread > 0` and the nearest older visible post behind the page is
+  already read. Given as `cursor` it reads an ordinary page whose newest post
+  is the newest unread post behind the earlier page; the read posts skipped
+  stay reachable through `before_cursor`.
+- A retry with the same key replays the original selection still visible,
+  with its pre-read flags and fresh counts, and never reads a second batch.
+
+#### Read state
+
+```
+GET /api/feeds/read_state?hub_id&slug&feed_id&after?&limit?
+→ 200 {"read_rev": "10", "read_through": "120", "runs": [["125","130"],["140","141"]], "next": "<cursor>"|null}
+```
+
+The caller's exact read record, for its other devices (clarification P7):
+every post at or below `read_through` is read, and above it the inclusive,
+maximal runs, in order. `limit` counts runs, 50 by default, 1 to 100. Every
+page repeats the same `read_rev`; when the marks change between pages the next
+one is 409 `revision` with the current `read_rev`: start again. No record
+answers `"0"`, `"0"`, `[]`, `null`. It returns no posts, marks nothing and
+creates no hints. 404, 410, 422 (limit, cursor), 409 `scope`.
+
+#### Mark read
+
+```
+POST /api/feeds/mark_read {"hub_id", "slug"?, "feed_id", "op", "ids"?: [post id], "through"?: "<seq>", "inspected"?: true}
+→ 200 {"feed_id", "read_rev", "last_inspected_at", "last_seen_post", "duplicate"}
+```
+
+At least one of the three (K9). `ids`: 1 to 100 exact visible posts;
+`through`: every post up to an observed seq at or below H; both together are a
+union. A hole the reader could not be shown is never bridged, by neither form
+(K13). `inspected` records the visit and moves the last seen post to the
+highest post marked in this call, never backwards; an empty feed allows it
+alone. Marks commute and never regress. Works in every mode. 404 an invisible
+id, 422 malformed or a future `through`.
+
+#### Subscribe, state, subscribers
+
+```
+POST /api/feeds/subscribe {"hub_id", "slug"?, "feed_id", "unread_only"?: bool, "limit"?: n}   Idempotency-Key: <key>
+→ 200 {"posts", "more", "more_unread", "before_cursor"?}
+POST /api/feeds/state {"hub_id", "slug"?, "feed_id", "op", "if_rev"?, "mode"?: "off", "listed"?: bool}
+→ 200 {"feed_id", "mode", "listed", "rev", "duplicate"}
+GET /api/feeds/subscribers?hub_id&slug&feed_id&limit?&cursor?
+→ 200 {"items": [{"from", "author_ref"}], "count": n, "next"}
+```
+
+- Subscribe is a read that also subscribes: it sets subscribed and listed,
+  samples H under the head lock and answers a read page (no cursor in, never
+  `newer` or `unread_cursor` out). `unread_only` defaults to true and `limit`
+  to 32 (A8); `limit: 0` subscribes with no history. Subscribing again reads
+  again without resetting live delivery. Continue with `read`.
+- `state` unsubscribes (`mode: "off"`) or changes `listed`; only off allows
+  `listed: false`; subscribing here is 422; a stale `if_rev` is 409
+  `revision`. Read marks stay.
+- Subscribers: each subscribed identity once (the caller too), filtered by the
+  reader's view, `count` the total this reader sees; inspectors are never
+  listed; nothing about read positions.
+
+#### Delivery
+
+```
+POST /api/feeds/delivery {"hub_id", "slug"?, "feed_id", "rev", "cursor", "limit"?}
+→ 200 {"changes": [{"type": "post", "post": FeedPost} | {"type": "removed", "post": FeedRemoval}
+                  | {"type": "reactions", "post_id", "reactions"} | {"type": "name", "at"}
+                  | {"type": "picture", "revision", "at"}],
+       "cursor", "more": bool, "reset": bool, "truncated": bool}
+```
+
+Subscribers only. Live changes in commit order from the feed's change log;
+an empty cursor starts at the subscription boundary. It marks nothing. A
+cursor or `rev` from an older subscription is 409 (K4); `reset` means history
+was compacted below the cursor of this same subscription (K5); `truncated`
+means the page ended at the 256 KiB bound. 50 changes by default, 100 at most.
+
+#### Withdraw, reactions
+
+```
+POST /api/feeds/remove {"hub_id", "slug"?, "feed_id", "post_id", "op"}
+→ 200 {"feed_id", "post_id", "removed": true, "duplicate"}
+POST /api/feeds/reactions {"hub_id", "slug"?, "feed_id", "post_id", "action": "add"|"remove", "emoji", "op"}
+→ 200 {"post_id", "changed", "reactions", "duplicate"}
+```
+
+Only the post's author under its original owner withdraws it; its text,
+files, reactions and quotes go at once, a `removed` change reaches
+subscribers. Reactions use direct mail's emoji rule and limits (10 per actor,
+20 distinct a post, 60 writes a minute; 429 with `retry_after`).
+
+#### Files, long bodies, picture
+
+```
+POST /api/feeds/files?hub_id&slug&feed_id&op&name&bytes&sha256&mime?&create_if_missing?   (raw bytes)
+→ 200 {"file": FeedFile, "expires_at", "duplicate"}
+GET /api/feeds/files/{id}?hub_id&slug&feed_id&post_id     (Range: bytes=N- allowed)
+GET /api/feeds/body?hub_id&slug&feed_id&post_id           (text/plain; charset=utf-8)
+GET /api/feeds/picture?hub_id&slug&feed_id → FeedPicture
+POST /api/feeds/picture {"hub_id", "slug"?, "feed_id", "op", "data": "<base64 PNG>"|null}
+POST /api/feeds/name {"hub_id", "slug"?, "feed_id", "op", "name": "<name>"|null}
+```
+
+A feed file is a separate kind of upload from a direct-mail attachment, staged
+privately for one owner and one feed slug, public to the hub only once the
+post that carries it commits, and never usable in direct mail (nor the
+reverse). Unattached uploads go after 7 days. Downloads check the post,
+binding, visibility and admission on every request and are always
+attachments. The picture follows the thread picture's rules (PNG, at most
+512 by 512 and 256 KiB). Name and picture changes take a hub stamp that
+strictly increases per field; the latest wins, a clear included.
+
+#### Feed news, push
+
+`POST /api/sync` takes `"feeds": "<cursor>"|""` and answers `"feeds": {"cursor",
+"changes": [{"feed_id", "type": "dirty"|"refresh"|"gone"|"state"}], "more",
+"reset"}`; `POST /api/poll` takes `"feeds": {"<address>": "<cursor>"}`. Only
+subscribed accounts get `dirty`, `refresh` and `gone`; `state` tells an
+account its own subscription, listing or read marks changed. A client that
+does not ask gets exactly the earlier answers. `POST /api/push` takes
+`"feeds": true` (false by default, both kinds); only such devices are pushed
+for new visible incoming posts above H of subscribed feeds.
+
+#### Older apps and hubs
+
+A 2.11 hub with an older app: nothing changes, no feed and no stray message
+reaches it. A newer app with an older hub refuses feed calls locally and says
+why. Schema 27 is additive and one-way: a 2.10 hub refuses a database at 27.
