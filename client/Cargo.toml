@@ -19,7 +19,8 @@ tls-native = ["dep:rustls-native-certs"]
 # Client-side canonical PNG validation/construction matching docs/profile-pictures.md.
 pictures = ["dep:png"]
 # In-process loopback mock hub for hermetic downstream connector unit tests (native only).
-mock-hub = ["dep:axum", "dep:http"]
+# It checks a feed picture with the crate's own exact rule, so it needs `pictures` (K51).
+mock-hub = ["dep:axum", "dep:http", "pictures"]
 
 [dependencies]
 base64 = "0.22"

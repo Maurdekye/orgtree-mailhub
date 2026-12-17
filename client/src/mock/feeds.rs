@@ -1458,10 +1458,11 @@ fn set_picture(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<
             if bytes.len() > 262_144 {
                 return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "feed_too_large", "picture too large"));
             }
-            let (w, h) = png_size(&bytes);
-            if w == 0 || h == 0 || w > 512 || h > 512 {
-                return Err(invalid("data must be a PNG of at most 512x512"));
-            }
+            // K51: what the hub's picture validator accepts, by the crate's own exact check
+            // (square, at most 512 on a side, 8-bit RGB or RGBA, IHDR/IDAT/IEND only).
+            let probe = format!("{:020}-{}", 1, "0".repeat(32));
+            crate::types::profile::PictureRecord::from_png(probe, &bytes)
+                .map_err(|_| invalid("invalid picture; use a bounded static normalized PNG"))?;
             Some(bytes)
         }
         _ => return Err(invalid("data must be a string or null")),
