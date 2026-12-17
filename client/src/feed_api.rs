@@ -555,7 +555,19 @@ impl HubClient {
         if offset > 0 {
             http = http.header("Range", format!("bytes={offset}-"));
         }
-        let resp = self.transport.execute(http).await?;
+        // No total limit (a file may be large), but an idle bound: the answer and each
+        // chunk must come within the request timeout, or the call fails as a timed-out
+        // transport and the caller resumes with `offset` (review m3eb4d185228c).
+        let idle = self.request_timeout;
+        let silent = |what: &str| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("feed download: no {what} from the hub for {} s; resume with offset", idle.as_secs()),
+            ))
+        };
+        let resp = crate::rt::timeout(idle, self.transport.execute(http))
+            .await
+            .map_err(|()| silent("answer"))??;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let _: Value = crate::transport::parse_json_response(
@@ -586,7 +598,7 @@ impl HubClient {
         }
         let mut streamed = 0u64;
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        while let Some(chunk) = crate::rt::timeout(idle, stream.next()).await.map_err(|()| silent("data"))? {
             let chunk = chunk.map_err(Error::Transport)?;
             streamed = streamed.saturating_add(chunk.len() as u64);
             if streamed > expected {
