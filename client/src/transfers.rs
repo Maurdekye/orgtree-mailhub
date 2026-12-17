@@ -45,7 +45,7 @@ pub enum UploadSource {
 }
 
 impl UploadSource {
-    async fn inspect(&self) -> Result<(u64, String)> {
+    pub(crate) async fn inspect(&self) -> Result<(u64, String)> {
         match self {
             UploadSource::Bytes(b) => {
                 let sha = hex::encode(Sha256::digest(b));
