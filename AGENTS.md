@@ -47,6 +47,46 @@
   client contract, clarifications); verified: hub/migrations/0027_feeds.sql,
   hub/src/feeds/*, hub/src/api/feeds/*, api/{mod,ops,mail}.rs, config.rs,
   server.rs, sweep.rs; tests/feeds_core.rs]
+- 2026-12-17: Feeds extras (feature `feeds`, 2.11.0, schema 27; piece A3:
+  `hub/src/feeds/{files,reactions,cleanup,admin}.rs`,
+  `hub/src/api/feeds/{remove,reactions,name,picture,files,body}.rs`).
+  - FILES are their own kind: `feed_files`, ids `f` + 32 hex, never the
+    `attachments` table, so a feed upload can't be a direct-mail attachment
+    or the reverse. Staged per owner (address AND fp) and slug; bound once
+    by send (`files::bind`, `BodyPart::bind`, `StagedBody::insert` at lock
+    step 4). A body part is read through for UTF-8 BEFORE the send's
+    transaction (`read_body_part`): never read a large file under the feed
+    head lock. A text over 64 KiB is a role-`body` file for the post's life,
+    served by `GET /api/feeds/body`. Rows go in the transaction, bytes are
+    unlinked after commit (`files::unlink`). Downloads: one range only, always
+    octet-stream + attachment + nosniff + private no-store, the post, feed,
+    visibility (`View`) and admission checked on every request.
+  - WITHDRAWAL is the only removal of one post (user 2026-12-17: no operator
+    hide, no freeze; nothing may leave room for them). Under the head lock:
+    tombstone (`removed_at`, text and body file gone), files and reactions
+    deleted, `counts::add_removal`, the `post` slot with `removed`, and
+    `empty_since` when the last live post goes.
+  - REACTIONS: direct mail's validator, 10 per actor (slug AND fp), 20
+    distinct per post, and the hub's ONE shared limiter `hub.reactions_rate`
+    (direct mail's reactions count against it too). Counts and actors follow
+    the reader's view (`reactions::for_posts`). Never a notification.
+  - NAME and PICTURE stamps: `name::next_stamp` = max(hub clock, previous +
+    1 ms), per field, under the head lock; a replay answers its receipt and
+    writes nothing. The picture revision is hub-made (`<counter+1>-<hex>`) and
+    validated by `api::pictures::validate`. Never trace picture bytes.
+  - A FEED IS REMOVED only by `cleanup::retire` (operator `orgtree-mailhub
+    feed remove`, and the 30-day cleanup of empty feeds nobody subscribes to):
+    the row stays `retired` so the slug is reserved forever (410), the reason
+    goes on the append-only `feed_admin_log`, never on the wire, and
+    `news::retire` (A2) comes LAST. The CLI tells a running hub with
+    `pg_notify('mailhub_feeds', feed_n)`. Retention expiry cuts a seq prefix
+    (`floor_seq`) under the head lock, `SKIP LOCKED`.
+  - The hub warns when it finds itself open after it last ran secure
+    (`admin::watch_admission`, `hub_meta` key `feeds_last_secure`).
+  [decided: user 2026-12-17 via Orgtree docket
+  implement-mail-hub-feeds-mail-hub-2-11-0-hubchat (design revision 14,
+  clarifications P1, P2, K8, K15); verified: the files above;
+  tests/feeds_extras.rs; docs/OPERATIONS.md "Feeds"]
 
 - 2026-12-17: Feeds in the client crate (2.11.0 `feeds`; contract:
   the feeds team's feeds-client-contract.md + contract-clarifications.md).

@@ -241,6 +241,16 @@ an optional **hub-level admission layer** orthogonal to per-identity
   on push subscriptions), then flip `"secure": true` in `runtime.json` or set
   `HUB_SECURE=1`. Unauthenticated `/api/stream` sockets close `4403
   hub_token_required` on the flip; staged clients with valid tokens stay online.
+- **Turning `secure` off again opens every feed (2.11.0).** A feed is readable
+  and writable by everyone admitted to the hub, so on an open hub every feed,
+  its posts and its files become readable by anyone who can reach a listener,
+  including whoever registers later. Nothing about a feed is private to the
+  members who were admitted while the hub was secure. Decide that before you
+  set `HUB_SECURE=0` or `"secure": false`. When the hub finds itself open after
+  it last ran secure (within about 5 s of a runtime-file change, or at the next
+  start), it logs a WARN line and a JSON line `{"warning": "open_admission",
+  "feeds_readable": N, "feed_files_readable": M}`; with no feeds it says
+  nothing.
 - **Revocation is immediate:** `token revoke` sets `revoked_at`, deletes push
   subscriptions admitted under that token, lists identities created under it
   (identities stay unless removed with `remove-address`), and sends PostgreSQL
@@ -622,6 +632,50 @@ mail in the pair's one conversation.
   see this too: a thread's Active or Inactive mark can disappear for a
   while instead of showing a stale one.
 - The operator page shows a message's thread beside its two addresses.
+
+## Feeds
+
+Since 2.11.0 a hub carries feeds: open boards named by a slug (`#build`),
+created by a confirmed first post, that everyone admitted to the hub can
+read and post in (docs/v2-additions.md, "Feeds"). Nobody owns a feed, and
+feeds have no limits of their own: only the hub's existing ones apply (the
+size of one message with its files, 10 files per message, the reaction
+limits). On an open hub anyone who registers can post and upload as much as
+the disk holds. **Removing a feed is the operator's only defence**, and it
+acts after the fact.
+
+- **Removal by authors.** An author can withdraw their own post at any time;
+  its files and reactions go with it. Nobody else can remove a single post.
+- **Kept as long as direct mail.** Posts and their files stay until
+  `HUB_RETENTION_DAYS` removes them, or for good when no retention period is
+  set. Uploads never posted go after 7 days. A feed whose posts are all gone
+  and that nobody subscribes to is removed by the hourly sweep after 30 days
+  (recorded with the reason `empty`); a feed that still holds a post is never
+  removed this way.
+- **A removed feed's id stays reserved forever.** Every request for it
+  answers 410, and a first post can't create it again, so an old mention
+  never points at a different feed. There is no command to free an id.
+- **The commands.** Command line only, like `token` and `invite` (pass every
+  option and its value as two arguments). They work while the hub runs; a
+  removal reaches running clients at once (PostgreSQL `NOTIFY
+  mailhub_feeds`).
+  ```bash
+  docker compose exec mailhub orgtree-mailhub feed list [--all] [--json]
+  docker compose exec mailhub orgtree-mailhub feed posts build [--before SEQ] [--limit N] [--json]
+  docker compose exec mailhub orgtree-mailhub feed remove build --reason "spam, reported by the team" [--json]
+  docker compose exec mailhub orgtree-mailhub feed log [build] [--json]
+  ```
+  `list` shows every live feed (`--all` adds removed ones) with its live
+  posts, files and their bytes, and subscribers. `posts` shows a feed's
+  posts, newest first, 20 at a time (`--limit` up to 100, `--before` for
+  older ones), with the first 80 characters of each. `remove` deletes the
+  whole feed for good: every post, file, reaction and subscription. Its
+  subscribers are told the feed is gone. `--reason` (1 to 500 characters, one
+  line) is required and goes on the record. `log` prints the record of every
+  removal and cleanup, newest first. The record stays on the hub: no client
+  ever sees a reason.
+- Turning a secure hub open makes every feed readable by anyone who can
+  reach it: see "Secure hubs" above.
 
 ## Web Push for browsers
 
