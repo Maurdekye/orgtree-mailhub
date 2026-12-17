@@ -384,12 +384,14 @@ async fn subscribe_delivery_reactions_state_and_news() {
     let subs = alice.feed_subscribers(FeedSubscribersRequest::new("build")).await.unwrap();
     assert_eq!(subs.count, 1);
 
-    let stale = bob.set_feed_state(FeedStateRequest::unsubscribe("build", rev)).await.unwrap_err();
-    let f = feed_refusal(&stale);
-    assert_eq!((f.kind, f.reason.as_deref()), (FeedErrorKind::Conflict, Some("revision")));
-    assert_eq!(f.rev.as_deref(), Some(listed.rev.to_string().as_str()));
+    // K49: `listed(true)` while listed changed nothing, so `rev` is unchanged; a stale
+    // `rev` is one from before a real change.
     let off = bob.set_feed_state(FeedStateRequest::unsubscribe("build", listed.rev)).await.unwrap();
     assert_eq!(off.mode, FeedMode::Off);
+    let stale = bob.set_feed_state(FeedStateRequest::new("build", rev).listed(true)).await.unwrap_err();
+    let f = feed_refusal(&stale);
+    assert_eq!((f.kind, f.reason.as_deref()), (FeedErrorKind::Conflict, Some("revision")));
+    assert_eq!(f.rev.as_deref(), Some(off.rev.to_string().as_str()));
     let unlisted = bob.set_feed_state(FeedStateRequest::new("build", off.rev).listed(false)).await.unwrap();
     assert!(!unlisted.listed && unlisted.mode == FeedMode::Off, "K28: listed false alone is accepted while off");
     let gone = bob.feed_delivery(FeedDeliveryRequest::new("build", off.rev, "")).await.unwrap_err();

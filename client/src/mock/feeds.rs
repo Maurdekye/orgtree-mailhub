@@ -1008,6 +1008,9 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
         return Err(invalid("listed false only for an account that ends up off (K28)"));
     }
     let ended = mode == Some("off") && a.subscribed;
+    // K49: a call that leaves the subscription and the listing as they were keeps `rev`
+    // and sends no `state` hint.
+    let changed = ended || listed.is_some_and(|l| l != a.listed);
     if mode == Some("off") {
         a.subscribed = false;
         a.start = None;
@@ -1015,7 +1018,9 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
     if let Some(l) = listed {
         a.listed = l;
     }
-    a.rev += 1;
+    if changed {
+        a.rev += 1;
+    }
     let out = json!({
         "feed_id": feed,
         "mode": if a.subscribed { "subscribe" } else { "off" },
@@ -1026,7 +1031,9 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
     if ended {
         st.drop_dirty_news(me, &feed);
     }
-    st.state_news(me, &feed);
+    if changed {
+        st.state_news(me, &feed);
+    }
     st.keep(me, "state", &op, args, &out);
     Ok(out)
 }
