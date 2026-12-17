@@ -2,15 +2,314 @@
 //! subscribers' news and push (`feeds.fanned_through`). Piece A2.
 //!
 //! Every mutation that records a change wakes it after its commit with
-//! `hub.feed_fanout.notify_one()`; it also runs at start and periodically, so
-//! a missed wake only delays.
+//! `hub.feed_fanout.notify_one()`; writes from another process (the
+//! operator's `orgtree-mailhub feed remove`) send `pg_notify('mailhub_feeds',
+//! ...)`, which it LISTENs for; it also runs at start and every few seconds,
+//! so a missed wake only delays.
+//!
+//! One pass per feed, in one transaction, in the lock order (the feed head
+//! lock first, then the subscribers' rows, then push rows, then
+//! `mailbox_heads` LAST): read the changes after `fanned_through`, give every
+//! subscriber that sees one of them `dirty` (its own posts too, K6), queue a
+//! push to its feed-aware devices for new visible incoming posts above its
+//! boundary, and move `fanned_through`. Nothing is pushed for backlog, own
+//! posts, reactions, withdrawals, names or pictures (A6).
+//!
+//! Push: a Web Push device gets a `feed_push_marks` row at its first queued
+//! post s of a feed (notified_seq = s - 1, the subscription's epoch); the
+//! push worker words the notification and rechecks everything at dispatch.
+//! A UnifiedPush wake is content-free and coalesced with the mail ones, so it
+//! is only queued while the reader is not in Do not disturb.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
+use deadpool_postgres::GenericClient;
+use tokio_postgres::{AsyncMessage, NoTls};
+use tokio_util::sync::CancellationToken;
+
+use super::news::{self, Entry, Kind};
+use super::visibility::View;
 use crate::api::Hub;
+use crate::config::Config;
+use crate::db::{self, Db};
+use crate::clock;
 
-/// Started in `server::prepare`, right after the token watcher, so tests
-/// that build the hub with `prepare` have it too. It holds only a
-/// `Weak<Hub>` and stops with the hub's watch stop / shutdown. A no-op
-/// until piece A2 lands.
-pub fn spawn(_hub: &Arc<Hub>) {}
+/// The channel another process notifies after a feed write.
+pub const CHANNEL: &str = "mailhub_feeds";
+
+/// Changes one pass of one feed reads at most.
+const BATCH: i64 = 500;
+
+/// Feeds one sweep takes at once.
+const FEEDS_AT_ONCE: i64 = 64;
+
+/// How often the worker looks without being woken.
+const SWEEP_EVERY: Duration = Duration::from_secs(5);
+
+/// Start the worker for `hub` (from `server::prepare`, beside the token
+/// watcher). It holds only a `Weak<Hub>` and stops when the hub is dropped
+/// or shuts down.
+pub fn spawn(hub: &Arc<Hub>) {
+    let weak = Arc::downgrade(hub);
+    let stop = hub._watch_stop.0.clone();
+    let shutdown = hub.shutdown.clone();
+    let notify = hub.feed_fanout.clone();
+    let cfg = hub.cfg.clone();
+    tokio::spawn(worker(weak, cfg, notify, stop, shutdown));
+}
+
+async fn worker(weak: Weak<Hub>, cfg: Config, notify: Arc<tokio::sync::Notify>, stop: CancellationToken, shutdown: CancellationToken) {
+    let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel::<Option<i64>>();
+    let listen = tokio::spawn(listen(cfg, ntx, stop.clone(), shutdown.clone()));
+    // feeds another process named in its notification (a retirement by the
+    // operator's command: its `gone` news needs this process's wake)
+    let mut retired: Vec<i64> = Vec::new();
+    loop {
+        if stop.is_cancelled() || shutdown.is_cancelled() {
+            break;
+        }
+        match weak.upgrade() {
+            Some(hub) => {
+                if !retired.is_empty() && wake_retired(&hub, &retired).await.is_err() {
+                    tracing::warn!("feed fan-out could not wake the subscribers of a retired feed");
+                }
+                retired.clear();
+                if pass(&hub).await.is_err() {
+                    // never formatted: a database error may carry row data
+                    tracing::warn!("feed fan-out pass failed; it runs again shortly");
+                }
+            }
+            None => break,
+        }
+        tokio::select! {
+            _ = notify.notified() => {}
+            Some(named) = nrx.recv() => retired.extend(named),
+            _ = tokio::time::sleep(SWEEP_EVERY) => {}
+            _ = stop.cancelled() => break,
+            _ = shutdown.cancelled() => break,
+        }
+        while let Ok(named) = nrx.try_recv() {
+            retired.extend(named);
+        }
+        retired.sort_unstable();
+        retired.dedup();
+        retired.truncate(1024);
+    }
+    listen.abort();
+}
+
+/// Wake the addresses holding `gone` or `state` news of these feeds, when
+/// they are retired.
+async fn wake_retired(hub: &Arc<Hub>, ns: &[i64]) -> Result<(), tokio_postgres::Error> {
+    let c = hub.db.get().await?;
+    let slugs: Vec<String> = db::query(
+        &c,
+        "SELECT DISTINCT n.slug FROM feed_news n JOIN feeds f ON f.n = n.feed_n
+          WHERE n.feed_n = ANY($1) AND f.state = 'retired' AND n.kind IN ('gone', 'state')",
+        &[&ns],
+    )
+    .await?
+    .iter()
+    .map(|r| r.get(0))
+    .collect();
+    news::wake(hub, slugs.iter().map(String::as_str));
+    Ok(())
+}
+
+/// `LISTEN mailhub_feeds` on a dedicated connection, reconnecting; each
+/// notification wakes the worker.
+async fn listen(cfg: Config, ntx: tokio::sync::mpsc::UnboundedSender<Option<i64>>, stop: CancellationToken, shutdown: CancellationToken) {
+    loop {
+        if stop.is_cancelled() || shutdown.is_cancelled() {
+            return;
+        }
+        let Ok(pg) = Db::config_for(&cfg) else { return };
+        if let Ok((client, mut conn)) = pg.connect(NoTls).await {
+            let tx = ntx.clone();
+            let (s1, s2) = (stop.clone(), shutdown.clone());
+            let pump = tokio::spawn(async move {
+                let mut stream = futures::stream::poll_fn(|cx| conn.poll_message(cx));
+                loop {
+                    tokio::select! {
+                        _ = s1.cancelled() => break,
+                        _ = s2.cancelled() => break,
+                        msg = futures::StreamExt::next(&mut stream) => match msg {
+                            Some(Ok(AsyncMessage::Notification(note))) => {
+                                // the payload names the feed (its n), or nothing
+                                let _ = tx.send(note.payload().parse::<i64>().ok());
+                            }
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) | None => break,
+                        }
+                    }
+                }
+            });
+            if client.batch_execute(&format!("LISTEN {CHANNEL}")).await.is_ok() {
+                // a write that notified before the LISTEN is found by this
+                // wake's sweep
+                let _ = ntx.send(None);
+            }
+            let _ = pump.await;
+            drop(client);
+        }
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+/// Fan out every feed with unfanned changes, a bounded number of rounds.
+pub async fn pass(hub: &Arc<Hub>) -> anyhow::Result<()> {
+    for _ in 0..16 {
+        let ns: Vec<i64> = {
+            let c = hub.db.get().await?;
+            db::query(&c, &format!("SELECT n FROM feeds WHERE change_seq > fanned_through ORDER BY n LIMIT {FEEDS_AT_ONCE}"), &[])
+                .await?
+                .iter()
+                .map(|r| r.get(0))
+                .collect()
+        };
+        if ns.is_empty() {
+            return Ok(());
+        }
+        for n in ns {
+            fan_feed(hub, n).await?;
+        }
+    }
+    Ok(())
+}
+
+/// One subscriber as the fan-out sees it.
+struct Sub {
+    slug: String,
+    fp: String,
+    start: i64,
+    epoch: i64,
+}
+
+/// One change as the fan-out sees it.
+struct Change {
+    slot: String,
+    post_seq: i64,
+    removed: bool,
+    author: Option<String>,
+}
+
+/// One pass of feed `n`: news and push for its changes after
+/// `fanned_through`, at most `BATCH` of them.
+async fn fan_feed(hub: &Arc<Hub>, n: i64) -> anyhow::Result<()> {
+    let mut c = hub.db.get().await?;
+    let tx = c.transaction().await?;
+    // the feed head lock: no change is recorded while this pass runs
+    let Some(f) = db::query_opt(&tx, "SELECT state, fanned_through, change_seq FROM feeds WHERE n = $1 FOR UPDATE", &[&n]).await? else {
+        return Ok(());
+    };
+    let (state, from, head): (String, i64, i64) = (f.get(0), f.get(1), f.get(2));
+    if from >= head {
+        return Ok(());
+    }
+    if state == "retired" {
+        // its subscribers had `gone` when it was retired (news::retire)
+        db::execute(&tx, "UPDATE feeds SET fanned_through = change_seq WHERE n = $1", &[&n]).await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+    let rows = db::query(
+        &tx,
+        &format!(
+            "SELECT seq, slot, post_seq, removed, author_slug FROM feed_changes
+              WHERE feed_n = $1 AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT {BATCH}"
+        ),
+        &[&n, &from, &head],
+    )
+    .await?;
+    let through: i64 = if (rows.len() as i64) < BATCH { head } else { rows.last().map(|r| r.get(0)).unwrap_or(head) };
+    let changes: Vec<Change> = rows
+        .iter()
+        .map(|r| Change { slot: r.get(1), post_seq: r.get(2), removed: r.get(3), author: r.get(4) })
+        .collect();
+    db::execute(&tx, "UPDATE feeds SET fanned_through = $2 WHERE n = $1", &[&n, &through]).await?;
+    let subs: Vec<Sub> = if changes.is_empty() {
+        Vec::new()
+    } else {
+        // held to commit: an unsubscribe waits for this pass, and then drops
+        // what it wrote (news::drop_content)
+        db::query(
+            &tx,
+            "SELECT slug, owner_fp, start_seq, sub_epoch FROM feed_accounts
+              WHERE feed_n = $1 AND subscribed ORDER BY slug FOR SHARE",
+            &[&n],
+        )
+        .await?
+        .iter()
+        .map(|r| Sub { slug: r.get(0), fp: r.get(1), start: r.get(2), epoch: r.get(3) })
+        .collect()
+    };
+    let mut entries = Vec::new();
+    // subscriber -> (first eligible post, its epoch)
+    let mut push: Vec<(String, i64, i64)> = Vec::new();
+    for s in &subs {
+        let view = View::of(hub, &s.slug);
+        let sees = |ch: &Change| match ch.slot.as_str() {
+            "post" | "reactions" => ch.author.as_deref().is_none_or(|a| view.sees(a)),
+            _ => true,
+        };
+        if changes.iter().any(sees) {
+            entries.push(Entry { slug: s.slug.clone(), fp: s.fp.clone(), feed_n: n, kind: Kind::Dirty });
+        }
+        let first = changes
+            .iter()
+            .filter(|ch| ch.slot == "post" && !ch.removed && ch.post_seq > s.start)
+            .filter(|ch| ch.author.as_deref().is_some_and(|a| a != s.slug && view.sees(a)))
+            .map(|ch| ch.post_seq)
+            .min();
+        if let Some(first) = first {
+            push.push((s.slug.clone(), first, s.epoch));
+        }
+    }
+    if !push.is_empty() {
+        queue_push(&tx, n, &push).await?;
+    }
+    let woken: Vec<String> = entries.iter().map(|e| e.slug.clone()).collect();
+    news::log(&tx, entries).await?;
+    tx.commit().await?;
+    news::wake(hub, woken.iter().map(String::as_str));
+    Ok(())
+}
+
+/// Queue the feed part of a push for these subscribers' feed-aware devices
+/// (`(address, first eligible post seq, subscription epoch)`), before the
+/// heads. A Web Push device gets its mark for this feed when it has none
+/// (or one of an earlier subscription); a UnifiedPush device is woken only
+/// while its reader is not in Do not disturb.
+async fn queue_push(tx: &impl GenericClient, feed_n: i64, push: &[(String, i64, i64)]) -> Result<(), tokio_postgres::Error> {
+    let slugs: Vec<&str> = push.iter().map(|p| p.0.as_str()).collect();
+    let firsts: Vec<i64> = push.iter().map(|p| p.1 - 1).collect();
+    let epochs: Vec<i64> = push.iter().map(|p| p.2).collect();
+    db::execute(
+        tx,
+        "UPDATE device_push p SET pending = pending + 1,
+           next_attempt = COALESCE(next_attempt, GREATEST($2::timestamptz, last_sent + interval '5 seconds')),
+           attempts = CASE WHEN next_attempt IS NULL THEN 0 ELSE attempts END
+          WHERE p.feeds AND p.slug = ANY($1::text[])
+            AND (p.kind = 'webpush' OR NOT EXISTS (SELECT 1 FROM identities i WHERE i.slug = p.slug AND i.status = 'dnd'))",
+        &[&slugs, &clock::now()],
+    )
+    .await?;
+    db::execute(
+        tx,
+        "INSERT INTO feed_push_marks (slug, device_id, feed_n, notified_seq, sub_epoch)
+         SELECT p.slug, p.device_id, $1, u.mark, u.epoch
+           FROM unnest($2::text[], $3::bigint[], $4::bigint[]) AS u(slug, mark, epoch)
+           JOIN device_push p ON p.slug = u.slug AND p.feeds AND p.kind = 'webpush'
+         ON CONFLICT (slug, device_id, feed_n) DO UPDATE
+           SET notified_seq = EXCLUDED.notified_seq, sub_epoch = EXCLUDED.sub_epoch
+           WHERE feed_push_marks.sub_epoch <> EXCLUDED.sub_epoch",
+        &[&feed_n, &slugs, &firsts, &epochs],
+    )
+    .await?;
+    Ok(())
+}
