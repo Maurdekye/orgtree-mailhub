@@ -2,10 +2,12 @@
 //! (clarification P2, user ruling "just keep remove, dont implement hide or
 //! freeze"). Piece A3.
 //!
-//!     orgtree-mailhub feed list [--all] [--json]
-//!     orgtree-mailhub feed posts FEED [--before SEQ] [--limit N] [--json]
-//!     orgtree-mailhub feed remove FEED --reason TEXT [--json]
-//!     orgtree-mailhub feed log [FEED] [--json]
+//! ```text
+//! orgtree-mailhub feed list [--all] [--json]
+//! orgtree-mailhub feed posts FEED [--before SEQ] [--limit N] [--json]
+//! orgtree-mailhub feed remove FEED --reason TEXT [--json]
+//! orgtree-mailhub feed log [FEED] [--json]
+//! ```
 //!
 //! Built like `token` and `invite` (tokens.rs): command line only, never a
 //! network admin API; every option and its value as two arguments; human
