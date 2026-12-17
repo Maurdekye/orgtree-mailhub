@@ -17,7 +17,7 @@ use axum::{
     Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use http::{HeaderMap, Response};
+use http::Response;
 use http_body_util::BodyExt;
 use mailhub::Hub;
 use serde_json::{json, Value};
