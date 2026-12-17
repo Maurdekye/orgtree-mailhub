@@ -48,7 +48,9 @@ use crate::db;
 /// whose bytes the caller unlinks after commit.
 pub async fn owner_changed(tx: &impl GenericClient, slug: &str, fp: &str) -> Result<Vec<String>, tokio_postgres::Error> {
     db::execute(tx, "DELETE FROM feed_accounts WHERE slug = $1 AND owner_fp IS DISTINCT FROM $2", &[&slug, &fp]).await?;
-    files::owner_changed(tx, slug, fp).await
+    let gone = files::owner_changed(tx, slug, fp).await?;
+    news::owner_changed(tx, slug, fp).await?;
+    Ok(gone)
 }
 
 /// The feed part of the hub's hourly sweep: receipts past their 30 days,

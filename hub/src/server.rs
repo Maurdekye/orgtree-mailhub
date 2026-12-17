@@ -60,6 +60,9 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
     hub.tokens.load_initial(&hub.cfg, &hub.db).await.context("could not load access tokens")?;
     let watch_ready = crate::tokens::spawn_watch_loop(&hub, watch_stop);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), watch_ready).await;
+    // v2.11.0: spreads feed changes to subscribers' news and push (in
+    // prepare, so the hub tests run it too; holds only a Weak<Hub>)
+    crate::feeds::fanout::spawn(&hub);
     // v2.6.0: who blocks whom (the mirror for heartbeats and sync prints)
     {
         let c = hub.db.get().await.context("could not read the blocks")?;
@@ -125,8 +128,6 @@ pub async fn serve(cfg: Config) -> Result<()> {
     tokio::spawn(api::sync::presence_loop(hub.clone()));
     let push_task = tokio::spawn(crate::push::run(hub.clone()));
     tokio::spawn(crate::translate::run(hub.clone()));
-    // v2.11.0: spreads feed changes to subscribers' news and push
-    tokio::spawn(crate::feeds::fanout::run(hub.clone()));
     // v2.11.0: warns once when a hub that ran secure now runs open (piece A3)
     tokio::spawn(crate::feeds::admin::watch_admission(hub.clone()));
     {

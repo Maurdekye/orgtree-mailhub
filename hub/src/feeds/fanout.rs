@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use crate::api::Hub;
 
-/// Started with the server's other workers (`server::serve`). A no-op until
-/// piece A2 lands.
-pub async fn run(_hub: Arc<Hub>) {}
+/// Started in `server::prepare`, right after the token watcher, so tests
+/// that build the hub with `prepare` have it too. It holds only a
+/// `Weak<Hub>` and stops with the hub's watch stop / shutdown. A no-op
+/// until piece A2 lands.
+pub fn spawn(_hub: &Arc<Hub>) {}
