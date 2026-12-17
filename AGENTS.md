@@ -84,6 +84,32 @@
   feed_api,error,capabilities,sync,poll,mock,mock/feeds}.rs;
   client/tests/{feeds_wire,unit_feeds,feeds_stall}.rs]
 
+- 2026-12-17: Feed subscriptions, delivery and feed news (feeds piece A2).
+  - Feed news (`feed_news`, `mailbox_heads.feed_seq`): one entry per
+    (address, feed, kind) moved to the end of the address's counter. Every
+    writer calls `feeds::news::{log, log_state, refresh, retire}` LAST in its
+    transaction (it takes `mailbox_heads` in address order) and
+    `news::wake` after commit. `dirty`/`refresh` only for a current
+    subscription; unsubscribe drops them. A lockdown's `refresh` goes in its
+    own transaction after the lockdown commits (its apply may already hold
+    head rows).
+  - The fan-out worker (`feeds::fanout::spawn` in `server::prepare`, a
+    `Weak<Hub>`) moves `feeds.fanned_through`: one feed per transaction,
+    head lock first, `mailbox_heads` last. It LISTENs on `mailhub_feeds`
+    (payload: the feed's n) for writes from the operator CLI.
+  - Delivery cursors are bound to the subscription epoch (409 `scope` for
+    another one); `rev` never moves while subscribed. Below
+    `changes_floor`: `reset`, then a rebuild cursor over retained posts. The
+    `name`/`picture` changes are the same for every reader (K29).
+  - Subscribe marks only through `feeds::marks::mark`. Push: `device_push.feeds`
+    opt-in; UnifiedPush queued only at fan-out (K25); Web Push rechecks at
+    dispatch through `feed_push_marks`.
+  [decided: user 2026-12-17 via the feeds docket (contract A2-A6,
+  clarifications K4-K6, K16, K25, K26, K28, K29); verified:
+  hub/src/feeds/{news,fanout}.rs, hub/src/api/feeds/{subscribe,state,
+  subscribers,delivery}.rs, api/{sync,mail,stream,blocks,lockdown}.rs,
+  push.rs, webpush.rs; tests/feeds_delivery.rs, tests/feeds_push.rs]
+
 - 2026-12-15: Shareable `.mailhub-invite` files (2.10.1, zero wire/schema change;
   docs/v2-additions.md "Secure hubs", docs/OPERATIONS.md). `orgtree-mailhub
   invite create` writes a `.mailhub-invite` JSON file (`format:

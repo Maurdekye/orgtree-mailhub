@@ -2436,7 +2436,7 @@ id, 422 malformed or a future `through`.
 ```
 POST /api/feeds/subscribe {"hub_id", "slug"?, "feed_id", "unread_only"?: bool, "limit"?: n}   Idempotency-Key: <key>
 → 200 {"posts", "more", "more_unread", "before_cursor"?}
-POST /api/feeds/state {"hub_id", "slug"?, "feed_id", "op", "if_rev"?, "mode"?: "off", "listed"?: bool}
+POST /api/feeds/state {"hub_id", "slug"?, "feed_id", "op", "if_rev", "mode"?: "off", "listed"?: bool}
 → 200 {"feed_id", "mode", "listed", "rev", "duplicate"}
 GET /api/feeds/subscribers?hub_id&slug&feed_id&limit?&cursor?
 → 200 {"items": [{"from", "author_ref"}], "count": n, "next"}
@@ -2446,10 +2446,18 @@ GET /api/feeds/subscribers?hub_id&slug&feed_id&limit?&cursor?
   samples H under the head lock and answers a read page (no cursor in, never
   `newer` or `unread_cursor` out). `unread_only` defaults to true and `limit`
   to 32 (A8); `limit: 0` subscribes with no history. Subscribing again reads
-  again without resetting live delivery. Continue with `read`.
-- `state` unsubscribes (`mode: "off"`) or changes `listed`; only off allows
-  `listed: false`; subscribing here is 422; a stale `if_rev` is 409
-  `revision`. Read marks stay.
+  again without resetting live delivery. Continue with `read`. It marks
+  exactly the posts it returns, through the one writer of read marks. A
+  retry with the same key replays the original selection (the posts still
+  visible, with their flags from before the read, and fresh counts) and
+  subscribes nothing again (K16).
+- `state` unsubscribes (`mode: "off"`) or changes `listed`. `if_rev` is
+  required: the decimal `Feed.state.rev` the client last saw, `"0"` for an
+  account with no state on the feed; missing is 422, stale is 409 `revision`
+  with the current `rev` (K28). `listed: false` only when the account ends up
+  off (already off, or `mode: "off"` in the same call); subscribing here is
+  422. Read marks stay. A later subscription starts a new boundary and a new
+  epoch.
 - Subscribers: each subscribed identity once (the caller too), filtered by the
   reader's view, `count` the total this reader sees; inspectors are never
   listed; nothing about read positions.
@@ -2467,8 +2475,14 @@ POST /api/feeds/delivery {"hub_id", "slug"?, "feed_id", "rev", "cursor", "limit"
 Subscribers only. Live changes in commit order from the feed's change log;
 an empty cursor starts at the subscription boundary. It marks nothing. A
 cursor or `rev` from an older subscription is 409 (K4); `reset` means history
-was compacted below the cursor of this same subscription (K5); `truncated`
-means the page ended at the 256 KiB bound. 50 changes by default, 100 at most.
+was compacted below the cursor of this same subscription (K5): the answer has
+no changes and the cursor `""`, and the client rebuilds from the retained
+posts above its boundary, page by page, then continues live with no post
+twice. `truncated` means the page ended at the 256 KiB bound. 50 changes by
+default, 100 at most. Withdrawn posts come as `removed`; a `reactions` change
+of a post that is gone says nothing. The `name` and `picture` changes carry
+nothing about the setter and are the same for every reader (K29): `picture`
+always has the real `revision`; the picture route masks the record itself.
 
 #### Withdraw, reactions
 
@@ -2515,6 +2529,27 @@ account its own subscription, listing or read marks changed. A client that
 does not ask gets exactly the earlier answers. `POST /api/push` takes
 `"feeds": true` (false by default, both kinds); only such devices are pushed
 for new visible incoming posts above H of subscribed feeds.
+
+- The cursor `""` starts with one `state` per feed the account has state on,
+  then continues live with nothing lost; a cursor this hub never wrote (or one
+  of a previous owner) answers `reset` with a fresh live cursor. The stream
+  carries the same `feeds` fields on its `sync` and `poll` frames, and a
+  parked sync, poll or stream poll answers when news arrives.
+- `refresh`: a block either way (both sides) or the account's own lockdown
+  changed what it sees in its subscribed feeds. `gone`: a subscribed feed was
+  retired, also by the operator's command. `dirty` and `refresh` reach only a
+  current subscription.
+- Push is queued after commit by the fan-out worker, never for backlog, the
+  reader's own posts, reactions, withdrawals, names or pictures. UnifiedPush
+  gets the existing content-free wake, queued only when the post is eligible
+  at fan-out and the reader is not in Do not disturb; a wake already queued
+  may still go out after an unsubscribe, and the app then finds no feed news
+  (K25). Web Push gets its own encrypted notification beside the mail one,
+  rechecked at dispatch. Previews on, one feed: "<name or #slug> · <sender>"
+  and the post's text (or "N new posts"), opening the feed; several feeds:
+  "N new posts" and "In A and B" / "In A, B and 1 other" / "In A, B and k
+  others" (K26). Previews off: "Hubchat" and "New post" or "N new posts",
+  nothing of the feed.
 
 #### Older apps and hubs
 
