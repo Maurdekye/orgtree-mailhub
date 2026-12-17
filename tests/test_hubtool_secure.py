@@ -1,4 +1,4 @@
-"""Secure hubs support in hubtool.py (Mail hub 2.10.0, feature `secure_hubs`):
+"""Secure hubs support in the Rust hubtool (Mail hub 2.10.0, feature `secure_hubs`):
   1. A9: refuses 3xx redirects without following or forwarding X-Org-Auth / X-Hub-Token.
   2. Protected per-profile `hub_tokens` SQLite storage + `set-token` / `addhub`
      with `--token-stdin`, `--invite-stdin`, `--clear`, and `MAILHUB_TOKEN` fallback
@@ -8,7 +8,7 @@
 
 Hermetic: uses loopback `http.server` instances only — zero live hub access.
 
-    python tests/test_hubtool_secure.py
+    HUBTOOL_BIN=/path/to/hubtool python tests/test_hubtool_secure.py
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-import urllib.error
+import uuid
 from typing import Any
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -38,30 +38,38 @@ os.makedirs(os.environ["HOME"], exist_ok=True)
 os.environ.pop("MAILHUB_NAME", None)
 os.environ.pop("MAILHUB_TOKEN", None)
 
-import hubtool  # noqa: E402
+# The Rust hubtool under test: HUBTOOL_BIN=/path/to/hubtool (hubtool.py is retired).
+_BINARY = os.environ["HUBTOOL_BIN"]
+_ID_DIR = os.path.join(_TMP, "home", ".orgtree", "hub-clients")
 
-hubtool._ID_DIR = os.path.join(_TMP, "home", ".orgtree", "hub-clients")
-hubtool._LEGACY_ID = os.path.join(_TMP, "home", ".orgtree", "hub-client.json")
 
+class hubtool:  # noqa: N801 - the assertions below read like the old module's
+    """The binary across its process boundary, under the names the checks use."""
+    _ID_DIR = _ID_DIR
+    HUB = ""
 
-# With HUBTOOL_BIN, run the same assertions across the actual process boundary.
-_BINARY = os.getenv("HUBTOOL_BIN")
-if _BINARY:
-    def binary_cli(args):
+    @staticmethod
+    def cli(args):
         proc = subprocess.run([_BINARY, *args], input=sys.stdin.read() if isinstance(sys.stdin, io.StringIO) else "",
                               encoding="utf-8", capture_output=True, timeout=20)
         sys.stdout.write(proc.stdout)
         return proc.returncode
 
-    def binary_register(name):
+    @staticmethod
+    def register(name):
         proc = subprocess.run([_BINARY, "register", name], stdin=subprocess.DEVNULL,
                               encoding="utf-8", capture_output=True, timeout=20)
         out = json.loads(proc.stdout)
         assert proc.returncode == int("error" in out)
         return out
 
-    hubtool.cli = binary_cli
-    hubtool.register = binary_register
+    @staticmethod
+    def _ident(name):
+        """A local identity with no hub yet: a legacy <name>.json, which the
+        binary imports into clients.sqlite3 the next time it opens its store."""
+        os.makedirs(_ID_DIR, exist_ok=True)
+        with open(os.path.join(_ID_DIR, name + ".json"), "w", encoding="utf-8") as fh:
+            json.dump({"uid": uuid.uuid4().hex + uuid.uuid4().hex}, fh)
 
 
 def _start_server(handler_cls: type[http.server.BaseHTTPRequestHandler]) -> tuple[http.server.ThreadingHTTPServer, str]:
@@ -106,29 +114,11 @@ def test_redirect_refused_without_forwarding_headers() -> None:
     try:
         os.environ["MAILHUB_URL"] = redir_url
         hubtool.HUB = redir_url
-        if _BINARY:
-            os.environ["MAILHUB_TOKEN"] = "test-only"
-            result = hubtool.register("redir-bot")
-            os.environ.pop("MAILHUB_TOKEN")
-            assert "307" in result["hubs"][redir_url]["error"]
-            assert not trap_hits
-            print("  ok   binary refuses redirects")
-            return
-        try:
-            hubtool._healthz(redir_url)
-            raise AssertionError("_healthz followed a 307 redirect instead of refusing it!")
-        except urllib.error.HTTPError as e:
-            assert e.code == 307, f"expected 307 HTTPError, got {e.code}"
+        os.environ["MAILHUB_TOKEN"] = "test-only"
+        result = hubtool.register("redir-bot")
+        os.environ.pop("MAILHUB_TOKEN")
+        assert "307" in result["hubs"][redir_url]["error"], result
         assert not trap_hits, f"redirect target received request / leaked headers: {trap_hits}"
-
-        # Also test _call (POST with X-Org-Auth + X-Hub-Token).
-        hubtool._ident("redir-bot")
-        try:
-            hubtool._call("/api/register", {"slug": "x"}, hub=redir_url)
-            raise AssertionError("_call followed a 307 redirect instead of refusing it!")
-        except urllib.error.HTTPError as e:
-            assert e.code == 307, f"expected 307 HTTPError, got {e.code}"
-        assert not trap_hits, f"redirect target received _call credentials: {trap_hits}"
         print("  ok   A9: 3xx redirect refused without forwarding headers")
     finally:
         redir_srv.shutdown()

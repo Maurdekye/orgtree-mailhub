@@ -1,7 +1,7 @@
 """HUBTOOL_BIN=/path/to/hubtool python tests/test_hubtool_binary.py
 
-Exercise CLI and MCP through the process boundary, using the original threads
-suite's in-memory fake hubs on ephemeral loopback ports and a private HOME.
+Exercise CLI and MCP through the process boundary, using the in-memory fake
+hubs of tests/hubtool_fakehub.py on ephemeral loopback ports and a private HOME.
 """
 import contextlib
 import hashlib
@@ -16,7 +16,9 @@ import threading
 import urllib.parse
 import unittest
 
-import test_hubtool_threads as fixture
+import hubtool_fakehub as fixture
+
+SRC = Path(__file__).resolve().parents[1] / "hubtool" / "src"
 
 BIN = os.environ["HUBTOOL_BIN"]
 PEER = fixture.PEER
@@ -110,12 +112,14 @@ class Binary(unittest.TestCase):
         self.assertIn("hubtool 1.", run("--version"))
         self.assertIn("listen|register", run("--help"))
         replies = run(data='{"id":1,"method":"initialize"}\n{"id":2,"method":"tools/list"}\n').splitlines()
-        self.assertEqual(json.loads(replies[0])["result"]["instructions"], fixture.hubtool._INSTRUCTIONS)
-        self.assertEqual(json.loads(replies[1])["result"]["tools"], fixture.hubtool.TOOLS)
+        self.assertEqual(json.loads(replies[0])["result"]["instructions"],
+                         (SRC / "instructions.txt").read_text(encoding="utf8").strip())
+        self.assertEqual(json.loads(replies[1])["result"]["tools"],
+                         json.loads((SRC / "tools.json").read_text(encoding="utf8")))
         self.assertIn("|react|", run("--unknown", rc=2))
         self.assertIn("no identity", run("listen", "typo"))
         self.assertIn("no identity", run("send", "typo", PEER, "text", rc=1))
-        self.assertFalse(fixture.hubtool._load_ident("typo"))
+        self.assertFalse(fixture.store("typo"))
         self.assertEqual(cli("defaulthub", self.h.url, MAILHUB_URL="")["source"], "stored")
         self.assertTrue(cli("defaulthub", "--clear")["cleared"])
         self.assertIn(PEER, run("list", "bot"))
@@ -150,9 +154,8 @@ class Binary(unittest.TestCase):
         self.assertFalse(empty["messages"])
         self.assertEqual([path for path, _ in self.calls if path in ("/api/ack", "/api/receipts")],
                          ["/api/ack", "/api/receipts"])
-        self.assertEqual(fixture.hubtool._load_ident("bot")["seen"][self.h.url], ["1", "2"])
+        self.assertEqual(fixture.store("bot")["seen"][self.h.url], ["1", "2"])
         cursor = history["next_cursor"]
-        self.assertFalse(fixture.hubtool._read_cursor(PEER, cursor)[2])
         self.assertEqual(cli("history", "bot", PEER, cursor)["messages"][0]["id"], "1")
         self.assertEqual(cli("message", "bot", "2")["body"], "second ✓")
         self.assertEqual(cli("react", "bot", "1", "✅")["reactions"][0]["emoji"], "✅")
@@ -170,7 +173,7 @@ class Binary(unittest.TestCase):
         slug = cli("register", "old")["slug"]
         self.assertTrue(slug.endswith(hashlib.sha256(b"synthetic").hexdigest()[:6]))
         self.assertEqual(path.read_bytes(), data)
-        self.assertEqual(fixture.hubtool._load_ident("old")["seen"][self.h.url], ["past"])
+        self.assertEqual(fixture.store("old")["seen"][self.h.url], ["past"])
         path.write_text('{"uid":"different"}')
         self.assertIn("migration_conflict", cli("register", "old"))
         self.assertEqual(cli("register", "old")["slug"], slug)
