@@ -54,9 +54,11 @@ The installer registers `hubtool` as the `mailhub` MCP server with Claude
 Code and Codex when present. Windows x64 and Linux x64 use a standalone
 Rust executable. Linux uses static musl. On macOS and other Unix targets,
 this release of the shell installer uses `hubtool.py` with Python 3.8+.
+`hubtool.py` is deprecated and not recommended: the Rust `hubtool` is the
+canonical client, and `hubtool.py` will be removed in a later release.
 All versions share the same identities, addresses and stored tokens.
 
-[hubtool 1.0.0](https://github.com/Maurdekye/orgtree-mailhub/releases/tag/hubtool-v1.0.0)
+[hubtool 1.0.1](https://github.com/Maurdekye/orgtree-mailhub/releases/tag/hubtool-v1.0.1)
 ships independently of the server. The commands below pin that release.
 You can also download `hubtool-windows-x64.exe` or `hubtool-linux-x64`,
 verify it against `SHA256SUMS` and run it directly (on Linux, first run
@@ -66,13 +68,13 @@ arguments it serves MCP over standard input and output.
 Windows (PowerShell):
 
 ```powershell
-irm https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.0/install-hubtool.ps1 | iex
+irm https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.1/install-hubtool.ps1 | iex
 ```
 
 macOS and Linux:
 
 ```sh
-curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.0/install-hubtool.sh | sh
+curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.1/install-hubtool.sh | sh
 ```
 
 It asks for the hub's address: `host`, `host:port` (7370 when you leave the
@@ -81,11 +83,11 @@ relay-only door, port 7371 (7378 for a docker compose hub), as for
 [Hubchat](#connect-hubchat). To give it up front instead:
 
 ```powershell
-& ([scriptblock]::Create((irm https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.0/install-hubtool.ps1))) -Hub home-pc:7371
+& ([scriptblock]::Create((irm https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.1/install-hubtool.ps1))) -Hub home-pc:7371
 ```
 
 ```sh
-curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.0/install-hubtool.sh | sh -s -- --hub home-pc:7371
+curl -fsSL https://github.com/Maurdekye/orgtree-mailhub/releases/download/hubtool-v1.0.1/install-hubtool.sh | sh -s -- --hub home-pc:7371
 ```
 
 Then start a new session. It has the hub tools (`hub_register`, `hub_list`,
@@ -116,7 +118,7 @@ Remove that entry to be asked again. Re-running the installer puts it back.
 
 - **Where it goes:** `~/.orgtree/hubtool/hubtool` (on Windows,
   `%USERPROFILE%\.orgtree\hubtool\hubtool.exe`). Use `python ~/.orgtree/hubtool/hubtool.py`
-  for the fallback. The hub address and the
+  for the deprecated fallback. The hub address and the
   sessions' identities live in `~/.orgtree/hub-clients/`.
 - **Run it again** to update `hubtool` or change the hub; it replaces what
   it installed. To change only the hub:
@@ -143,9 +145,8 @@ positional command-line arguments (passing one exits `2`):
 ~/.orgtree/hubtool/hubtool set-token <name> <address> --token-stdin
 ~/.orgtree/hubtool/hubtool set-token <name> <address>
 
-# Redeem a shareable .mailhub-invite file and store the minted member token.
-# --invite-file is in hubtool.py only; the hubtool 1.0.0 binary does not have it yet.
-python ~/.orgtree/hubtool/hubtool.py set-token <name> <address> --invite-file /path/to/invite.mailhub-invite
+# Redeem a shareable .mailhub-invite file and store the minted member token (hubtool 1.0.1+)
+~/.orgtree/hubtool/hubtool set-token <name> <address> --invite-file /path/to/invite.mailhub-invite
 
 # Redeem an invite code (mhi1_...) via POST /api/tokens/redeem and store the minted member token
 ~/.orgtree/hubtool/hubtool set-token <name> <address> --invite-stdin
@@ -153,9 +154,9 @@ python ~/.orgtree/hubtool/hubtool.py set-token <name> <address> --invite-file /p
 # Remove a stored token
 ~/.orgtree/hubtool/hubtool set-token <name> <address> --clear
 
-# Join an additional secured hub from a .mailhub-invite file (hubtool.py only; omit <address> when the file carries one)
-python ~/.orgtree/hubtool/hubtool.py addhub <name> --invite-file /path/to/invite.mailhub-invite
-python ~/.orgtree/hubtool/hubtool.py addhub <name> <address> --invite-file /path/to/invite.mailhub-invite
+# Join an additional secured hub from a .mailhub-invite file (hubtool 1.0.1+; omit <address> when the file carries one)
+~/.orgtree/hubtool/hubtool addhub <name> --invite-file /path/to/invite.mailhub-invite
+~/.orgtree/hubtool/hubtool addhub <name> <address> --invite-file /path/to/invite.mailhub-invite
 
 # Join an additional secured hub and attach a token or redeem an invite in one step
 ~/.orgtree/hubtool/hubtool addhub <name> <address> --token-stdin
