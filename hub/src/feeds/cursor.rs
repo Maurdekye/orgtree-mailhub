@@ -108,7 +108,7 @@ pub fn list_after(raw: &str, hub_id: &str, me: &Account, q: Option<&str>, mine: 
 /// cursor's form. Piece A2 owns that form and may change this function: a
 /// cursor carrying the subscription epoch and the change seq.
 pub fn changes_cursor(hub_id: &str, me: &Account, feed: &str, epoch: i64, change_seq: i64) -> String {
-    encode('M', &json!({ "v": 1, "o": owner(hub_id, me), "f": feed, "e": epoch, "c": change_seq }))
+    crate::api::feeds::delivery::live_cursor(hub_id, me, feed, epoch, change_seq)
 }
 
 /// A `read_state` continuation: after the run ending at `after_hi`, for the
