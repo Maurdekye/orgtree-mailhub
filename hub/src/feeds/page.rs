@@ -50,6 +50,26 @@ pub mod test_hook {
         ARMED.lock().unwrap().get_or_insert_with(HashMap::new).insert(feed.to_string(), (reached, go));
     }
 
+    static FAILS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+
+    /// The next `n` tries of a read of `feed` fail with a serialization
+    /// error (SQLSTATE 40001) raised in their transaction.
+    pub fn fail(feed: &str, n: u32) {
+        FAILS.lock().unwrap().get_or_insert_with(HashMap::new).insert(feed.to_string(), n);
+    }
+
+    /// Whether this try of a read of `feed` is to fail (and count it).
+    pub fn take_failure(feed: &str) -> bool {
+        let mut g = FAILS.lock().unwrap();
+        match g.as_mut().and_then(|m| m.get_mut(feed)) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub async fn pause(feed: &str) {
         let armed = ARMED.lock().unwrap().as_mut().and_then(|m| m.remove(feed));
         if let Some((reached, go)) = armed {

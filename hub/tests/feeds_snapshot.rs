@@ -92,3 +92,26 @@ async fn two_overlapping_reads_with_one_key_answer_the_same_selection() {
     assert_eq!(seqs(&first), vec![4, 5, 6]);
     assert_eq!(flags(&first), vec![true, true, true], "retried after the other read committed: {first}");
 }
+
+/// A read that collides on every try (SQLSTATE 40001, raised by the test
+/// hook) answers 503 `feed_unavailable`, and the same key can be sent
+/// again; one that collides fewer times than the bound answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_keeps_colliding_answers_503() {
+    let (_pg, _url, hub) = feed_hub("fdbusy", &[]).await;
+    let a = register(&hub, "alice").await;
+    let b = register(&hub, "bob").await;
+    post_text(&hub, &a, "busy", "post 1").await;
+    // four collisions: the fifth try answers
+    mailhub::feeds::page::test_hook::fail("busy", 4);
+    let r = feed_read(&hub, &b, "k-four", json!({ "feed_id": "busy" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    // five: every try collides
+    mailhub::feeds::page::test_hook::fail("busy", 5);
+    let r = feed_read(&hub, &b, "k-five", json!({ "feed_id": "busy" })).await;
+    assert_eq!(r.code(), 503, "{}", r.text());
+    assert_eq!(code_of(&r), "feed_unavailable");
+    // the same key again: it answers
+    let r = feed_read(&hub, &b, "k-five", json!({ "feed_id": "busy" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+}

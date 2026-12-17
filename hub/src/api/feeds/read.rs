@@ -101,6 +101,10 @@ async fn attempt(hub: &Arc<Hub>, me: &Account, view: &View, slug: &str, key: &st
     let (feed, _) = store::live_with_state(&tx, slug, me).await?;
     #[cfg(feature = "test-clock")]
     page::test_hook::pause(&feed.slug).await;
+    #[cfg(feature = "test-clock")]
+    if page::test_hook::take_failure(&feed.slug) {
+        crate::db::execute(&tx, "DO $$ BEGIN RAISE EXCEPTION 'test collision' USING ERRCODE = '40001'; END $$", &[]).await?;
+    }
     // lock step 3, then the receipt
     marks::lock_account(&tx, feed.n, me).await?;
     let state = store::account_state(&tx, feed.n, me).await?;

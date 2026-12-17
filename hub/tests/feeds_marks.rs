@@ -201,11 +201,12 @@ async fn mark_read_by_ids_through_and_inspected() {
     }
     let mut no_op = json!({ "feed_id": "mk", "ids": [ids[0]] });
     assert_eq!(mark(&hub, &b, no_op.clone()).await.code(), 422, "op is required");
-    // an id the caller can't see: 404
+    // K46: ids alone that the caller sees none of: 404
     block(&hub, &b, &c.0).await;
     no_op["op"] = json!(op());
-    no_op["ids"] = json!([ids[0], ids[2]]);
-    assert_eq!(mark(&hub, &b, no_op.clone()).await.code(), 404, "carol's post is hidden from bob");
+    no_op["ids"] = json!([ids[2]]);
+    assert_eq!(mark(&hub, &b, no_op.clone()).await.code(), 404, "carol's post alone, hidden from bob");
+    no_op["op"] = json!(op());
     no_op["ids"] = json!(["pnosuchpost"]);
     assert_eq!(mark(&hub, &b, no_op).await.code(), 404);
     // through 5 with carol hidden: 1, 2, 4, 5 read, 3 stays a hole (K13)
@@ -237,6 +238,53 @@ async fn mark_read_by_ids_through_and_inspected() {
     let u = marked(&hub, &d, json!({ "feed_id": "mk", "ids": [ids[4]], "through": "2" })).await;
     assert_eq!(u["last_seen_post"], json!(ids[4]));
     assert_eq!(marks_of(&hub, &d, "mk").await, json!({ "read_through": "2", "runs": [["5", "5"]] }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mark_read_skips_the_ids_it_cannot_show() {
+    let (_pg, url, hub) = feed_hub("fmskip", &[]).await;
+    let a = register(&hub, "alice").await;
+    let b = register(&hub, "bob").await;
+    let c = register(&hub, "carol").await;
+    let ids = posts(&hub, &a, "sk", 3).await;
+    let carol = post_text(&hub, &c, "sk", "carol 4").await["post_id"].as_str().unwrap().to_string();
+    // K46: a batch with one withdrawn post (and an unknown id) marks the others
+    let sql = sql_client(&url).await;
+    sql.execute("UPDATE feed_posts SET removed_at = now() WHERE id = $1", &[&ids[1]]).await.unwrap();
+    let v = marked(&hub, &b, json!({ "feed_id": "sk", "ids": [ids[0], ids[1], ids[2], "pnosuchpost"] })).await;
+    assert_eq!(v["last_seen_post"], json!(ids[2]), "{v}");
+    assert_eq!(marks_of(&hub, &b, "sk").await, json!({ "read_through": "3", "runs": [] }), "1 and 3 marked; 2, withdrawn, folds");
+    // ids the caller sees none of, with inspected: the visit, and nothing marked
+    block(&hub, &b, &c.0).await;
+    let v = marked(&hub, &b, json!({ "feed_id": "sk", "ids": [carol], "inspected": true })).await;
+    assert!(v["last_inspected_at"].as_str().is_some(), "{v}");
+    assert_eq!(marks_of(&hub, &b, "sk").await, json!({ "read_through": "3", "runs": [] }), "carol's post stays unread");
+    // ids alone, none visible: 404
+    let r = mark(&hub, &b, json!({ "feed_id": "sk", "op": op(), "ids": [carol, ids[1]] })).await;
+    assert_eq!(r.code(), 404, "{}", r.text());
+    assert_eq!(code_of(&r), "feed_not_found");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fold_over_runs_it_did_not_load_leaves_no_overlap() {
+    let (_pg, url, hub) = feed_hub("fmover", &[]).await;
+    let a = register(&hub, "alice").await;
+    let b = register(&hub, "bob").await;
+    let ids = posts(&hub, &a, "ov", 48).await;
+    let pick = |seqs: &[usize]| seqs.iter().map(|s| ids[s - 1].clone()).collect::<Vec<_>>();
+    marked(&hub, &b, json!({ "feed_id": "ov", "ids": pick(&[1, 2, 3, 4, 6, 10, 11, 12, 20, 21, 22, 40, 41, 42, 43, 44, 45]) })).await;
+    assert_eq!(
+        marks_of(&hub, &b, "ov").await,
+        json!({ "read_through": "4", "runs": [["6", "6"], ["10", "12"], ["20", "22"], ["40", "45"]] })
+    );
+    // 7 to 39 withdrawn; 5, 46 and 47 stay unread
+    let sql = sql_client(&url).await;
+    sql.execute("UPDATE feed_posts SET removed_at = now() WHERE feed_n = (SELECT n FROM feeds WHERE slug = 'ov') AND seq BETWEEN 7 AND 39", &[])
+        .await
+        .unwrap();
+    // marking 48 folds 6 to 45 into one run, the runs it didn't read included
+    marked(&hub, &b, json!({ "feed_id": "ov", "ids": pick(&[48]) })).await;
+    assert_eq!(marks_of(&hub, &b, "ov").await, json!({ "read_through": "4", "runs": [["6", "45"], ["48", "48"]] }), "P7: no overlapping runs");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
