@@ -120,10 +120,16 @@
   (`wasm_upload_timeout`, 120 s per 8 MiB). Downloads and long bodies have no
   total limit but an idle bound (the request timeout per answer and per
   chunk, failing as `Io(TimedOut)`). The mock (`client/src/mock/feeds.rs`) lists its
-  simplifications in its header. [decided: user via the feeds lead
-  2026-12-17 (clarifications K1-K29, P1-P8); verified: client/src/{types/feeds,
+  simplifications in its header; like the hub, it keeps `rev` for a `state`
+  call that changes neither the subscription nor the listing (K49).
+  `client/tests/feeds_real_hub.rs` runs the crate against the real hub
+  in-process (the hub's own `tests/support`, a throwaway PostgreSQL from
+  `HUB_TEST_PG` or `HUB_TEST_DATABASE_URL`): every feed operation but push. Hub
+  rules the mock is laxer about show up only there (a picture must be a
+  square PNG). [decided: user via the feeds lead
+  2026-12-17 (clarifications K1-K29, K49, P1-P8); verified: client/src/{types/feeds,
   feed_api,error,capabilities,sync,poll,mock,mock/feeds}.rs;
-  client/tests/{feeds_wire,unit_feeds,feeds_stall}.rs]
+  client/tests/{feeds_wire,unit_feeds,feeds_stall,feeds_real_hub}.rs]
 
 - 2026-12-17: Feed subscriptions, delivery and feed news (feeds piece A2).
   - Feed news (`feed_news`, `mailbox_heads.feed_seq`): one entry per
