@@ -276,10 +276,10 @@ async fn live_page(
         } else {
             match slot.as_str() {
                 "post" if r.get::<_, bool>(4) => Some(json!({ "type": "removed", "post": {
-                    "id": r.get::<_, Option<String>>(3), "feed_id": feed.slug, "seq": post_seq.to_string(), "removed": true } })),
+                    "id": r.get::<_, String>(3), "feed_id": feed.slug, "seq": post_seq.to_string(), "removed": true } })),
                 "post" => rendered.remove(&post_seq).map(|p| json!({ "type": "post", "post": p })),
                 "reactions" if rx_live.contains(&post_seq) => Some(json!({
-                    "type": "reactions", "post_id": r.get::<_, Option<String>>(3), "reactions": rx.remove(&post_seq).unwrap_or_default() })),
+                    "type": "reactions", "post_id": r.get::<_, String>(3), "reactions": rx.remove(&post_seq).unwrap_or_default() })),
                 "reactions" => None,
                 "name" => Some(json!({ "type": "name", "at": clock::iso(r.get(6)) })),
                 // K29: the same for every reader; the picture route masks the
