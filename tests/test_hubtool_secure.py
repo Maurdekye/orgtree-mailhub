@@ -269,9 +269,6 @@ def test_secure_hub_token_storage_invite_redeem_and_register_errors() -> None:
 
 
 def test_invite_file_addhub_and_set_token() -> None:
-    if _BINARY:
-        print("  skip invite-file test against standalone binary")
-        return
     expected_token = "mht1_file_member_token_1234567890abcdefghijk"
     expected_invite = "mhi1_file_invite_code_123456"
     expected_hub_id = "11111111-2222-3333-4444-555555555555"
@@ -423,6 +420,64 @@ def test_invite_file_addhub_and_set_token() -> None:
             sys.stdout = old_stdout
         assert rc_with_addr == 0, f"address-less addhub with explicit <address> failed ({rc_with_addr}): {buf.getvalue()}"
         print("  ok   address-less .mailhub-invite requires explicit address and redeems cleanly")
+
+        # 4. Bad files exit 2 before any hub call, and never echo the invite code.
+        def run(args: list[str]) -> tuple[int, str]:
+            old_out = sys.stdout
+            b = io.StringIO()
+            sys.stdout = b
+            try:
+                return hubtool.cli(args), b.getvalue()
+            finally:
+                sys.stdout = old_out
+
+        too_big = os.path.join(_TMP, "big.mailhub-invite")
+        with open(too_big, "w", encoding="utf-8") as fh:
+            fh.write('{"invite": "' + expected_invite + '", "pad": "' + "x" * (17 * 1024) + '"}')
+        not_json = os.path.join(_TMP, "notjson.mailhub-invite")
+        with open(not_json, "w", encoding="utf-8") as fh:
+            fh.write("mhi1_not_a_json_file " + expected_invite)
+        newer = os.path.join(_TMP, "newer.mailhub-invite")
+        with open(newer, "w", encoding="utf-8") as fh:
+            json.dump({"format": "orgtree-mailhub-invite", "version": 2, "hubs": [hub_url], "invite": expected_invite}, fh)
+        no_code = os.path.join(_TMP, "nocode.mailhub-invite")
+        with open(no_code, "w", encoding="utf-8") as fh:
+            json.dump({"format": "orgtree-mailhub-invite", "version": 1, "hubs": [hub_url], "invite": "nope"}, fh)
+        missing = os.path.join(_TMP, "does-not-exist.mailhub-invite")
+        calls_before = len(redeem_calls)
+        for path in (too_big, not_json, newer, no_code, missing):
+            for args in (["addhub", "file-bot", "--invite-file", path],
+                         ["set-token", "file-bot", hub_url, "--invite-file", path]):
+                rc, text = run(args)
+                assert rc == 2, f"{args} must exit 2, got {rc}: {text}"
+                assert "invalid invite file" in text, f"{args} must name the bad file: {text}"
+                assert expected_invite not in text, f"{args} leaked the invite: {text}"
+        assert len(redeem_calls) == calls_before, "bad invite files must not reach /api/tokens/redeem"
+        rc, text = run(["set-token", "file-bot", hub_url, "--invite-file"])
+        assert rc == 2, f"--invite-file without a path must exit 2, got {rc}: {text}"
+        print("  ok   bad invite files (size, JSON, version, code, missing) exit 2 before any redeem")
+
+        # 5. A refused redeem reports the hub's code, stores nothing and leaks nothing.
+        spent = os.path.join(_TMP, "spent.mailhub-invite")
+        with open(spent, "w", encoding="utf-8") as fh:
+            json.dump({"format": "orgtree-mailhub-invite", "version": 1, "hubs": [hub_url],
+                       "invite": "mhi1_already_spent_code_9876"}, fh)
+        hubtool._ident("file-bot3")
+        rc, text = run(["addhub", "file-bot3", "--invite-file", spent])
+        assert rc == 1 and "invite_invalid" in text, f"refused redeem must exit 1 with its code: {rc} {text}"
+        assert "mhi1_already_spent_code_9876" not in text, f"leaked the invite: {text}"
+        con = sqlite3.connect(os.path.join(hubtool._ID_DIR, "clients.sqlite3"))
+        row = con.execute("SELECT token FROM hub_tokens WHERE name = ?", ("file-bot3",)).fetchone()
+        con.close()
+        assert row is None, f"refused redeem must store no token, got {row}"
+        print("  ok   refused redeem exits 1 with the hub's code and stores no token")
+
+        # 6. set-token --invite-file with an explicit address stores the token and prints only its hint.
+        rc, text = run(["set-token", "file-bot2", hub_url, "--invite-file", inv_path])
+        assert rc == 0, f"set-token --invite-file failed ({rc}): {text}"
+        assert expected_token not in text and expected_invite not in text, f"leaked secret: {text}"
+        assert json.loads(text.strip().splitlines()[-1]).get("token_hint") == expected_token[:9], text
+        print("  ok   set-token --invite-file stores the token and prints only its hint")
     finally:
         srv.shutdown()
 
