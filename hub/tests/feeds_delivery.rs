@@ -355,7 +355,9 @@ async fn subscribers_lists_identities_only_through_the_callers_view() {
     assert_eq!(page["count"], json!(2));
     assert!(page["next"].is_null(), "{page}");
     for item in page["items"].as_array().unwrap() {
-        let keys: Vec<&String> = item.as_object().unwrap().keys().collect();
+        // compared sorted: the map keeps the hub's key order
+        let mut keys: Vec<&String> = item.as_object().unwrap().keys().collect();
+        keys.sort();
         assert_eq!(keys, vec!["author_ref", "from"], "identities only: {item}");
     }
 
