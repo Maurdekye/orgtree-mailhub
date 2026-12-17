@@ -27,7 +27,7 @@ pub const KIND_MAX_CHARS: usize = 64;
 pub const DEFAULT_KIND: &str = "agent/org";
 
 /// Bidi control, line/paragraph separator, and format characters rejected in a kind string.
-fn is_forbidden_char(c: char) -> bool {
+pub(crate) fn is_forbidden_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

@@ -127,6 +127,8 @@ pub async fn serve(cfg: Config) -> Result<()> {
     tokio::spawn(crate::translate::run(hub.clone()));
     // v2.11.0: spreads feed changes to subscribers' news and push
     tokio::spawn(crate::feeds::fanout::run(hub.clone()));
+    // v2.11.0: warns once when a hub that ran secure now runs open (piece A3)
+    tokio::spawn(crate::feeds::admin::watch_admission(hub.clone()));
     {
         let hub = hub.clone();
         tokio::spawn(async move {

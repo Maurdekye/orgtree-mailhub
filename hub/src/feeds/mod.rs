@@ -19,14 +19,21 @@
 
 pub mod admin;
 pub mod admission;
+pub mod changes;
 pub mod cleanup;
 pub mod counts;
+pub mod cursor;
 pub mod error;
 pub mod fanout;
 pub mod files;
 pub mod limits;
+pub mod marks;
 pub mod news;
+pub mod ops;
+pub mod page;
+pub mod posts;
 pub mod reactions;
+pub mod store;
 pub mod visibility;
 
 use deadpool_postgres::GenericClient;
@@ -44,7 +51,12 @@ pub async fn owner_changed(tx: &impl GenericClient, slug: &str, fp: &str) -> Res
     files::owner_changed(tx, slug, fp).await
 }
 
-/// The feed part of the hub's hourly sweep.
+/// The feed part of the hub's hourly sweep: receipts past their 30 days,
+/// then piece A3's retention and cleanup.
 pub async fn sweep(hub: &Hub) -> anyhow::Result<()> {
+    {
+        let c = hub.db.get().await?;
+        ops::prune(&c, crate::clock::now()).await?;
+    }
     cleanup::run_once(hub).await
 }

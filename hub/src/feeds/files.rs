@@ -51,9 +51,27 @@ pub async fn bind(_tx: &impl GenericClient, _owner: &str, _fp: &str, _slug: &str
     Err(FeedError::not_implemented("files in feed posts", "A3"))
 }
 
-/// Bind the staged upload `id` as the long body of post `post_seq`.
-pub async fn bind_body(_tx: &impl GenericClient, _owner: &str, _fp: &str, _slug: &str, _post_seq: i64, _id: &str) -> Result<LongBody, FeedError> {
+/// A staged upload named as a post's `body_part`, read through once before
+/// the send's transaction (UTF-8 without NUL) so no lock is held while a
+/// large file is read. Blobs are never rewritten, so it stays valid.
+#[derive(Clone, Debug)]
+pub struct BodyPart {
+    pub id: String,
+    pub bytes: i64,
+    pub preview: String,
+}
+
+/// Look up and read the staged upload `id` as a long body (no lock held).
+pub async fn read_body_part(_c: &impl GenericClient, _dir: &Path, _owner: &str, _fp: &str, _slug: &str, _id: &str) -> Result<BodyPart, FeedError> {
     Err(FeedError::not_implemented("body_part", "A3"))
+}
+
+impl BodyPart {
+    /// Inside the send's transaction (lock step 4): recheck the row under
+    /// FOR UPDATE and bind it as the long body of post `post_seq`.
+    pub async fn bind(&self, _tx: &impl GenericClient, _owner: &str, _fp: &str, _slug: &str, _post_seq: i64) -> Result<LongBody, FeedError> {
+        Err(FeedError::not_implemented("body_part", "A3"))
+    }
 }
 
 /// Write an inline text over `INLINE_BODY_MAX` to its blob.
