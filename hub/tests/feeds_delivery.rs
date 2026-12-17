@@ -690,3 +690,39 @@ async fn delivery_reset_rebuilds_from_retained_posts() {
     let p5 = p5.unwrap();
     assert_eq!(seen, vec![p2, p3, p4, p5], "every retained post above the boundary, then the live one, each once");
 }
+
+/// A6: `refresh` when what a subscriber sees changed: a block either way
+/// (both sides) and its own lockdown; an inspector gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feed_news_refresh_on_blocks_and_lockdown() {
+    let (_pg, _url, hub, hid) = fresh_hub("fdrefresh", &[]).await;
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+    let carol = register(&hub, "carol").await;
+    board(&hub, &hid, &alice, "build", 1).await;
+    assert_eq!(subscribe(&hub, &hid, &alice, "build", json!({ "limit": 0 })).await.code(), 200);
+    assert_eq!(subscribe(&hub, &hid, &bob, "build", json!({ "limit": 0 })).await.code(), 200);
+    read(&hub, &hid, &carol, "build", json!({})).await;
+    let a0 = s(&sync_feeds(&hub, &alice, "desk", "", 0.0).await["cursor"]);
+    let b0 = s(&sync_feeds(&hub, &bob, "desk", "", 0.0).await["cursor"]);
+    let c0 = s(&sync_feeds(&hub, &carol, "desk", "", 0.0).await["cursor"]);
+
+    assert_eq!(post(&hub, &bob, "/api/blocks", json!({ "address": alice.0, "blocked": true })).await.code(), 200);
+    assert_eq!(post(&hub, &carol, "/api/blocks", json!({ "address": alice.0, "blocked": true })).await.code(), 200);
+    let b1 = sync_feeds(&hub, &bob, "desk", &b0, 2.0).await;
+    assert_eq!(news_of(&b1, "build"), vec!["refresh"], "{b1}");
+    let a1 = sync_feeds(&hub, &alice, "desk", &a0, 2.0).await;
+    assert_eq!(news_of(&a1, "build"), vec!["refresh"], "the blocked side's view changed too: {a1}");
+    let c1 = sync_feeds(&hub, &carol, "desk", &c0, 0.5).await;
+    assert_eq!(news_of(&c1, "build"), Vec::<String>::new(), "an inspector gets no refresh: {c1}");
+
+    // the same block again changes nothing
+    let b1c = s(&b1["cursor"]);
+    assert_eq!(post(&hub, &bob, "/api/blocks", json!({ "address": alice.0, "blocked": true })).await.code(), 200);
+    assert_eq!(news_of(&sync_feeds(&hub, &bob, "desk", &b1c, 0.5).await, "build"), Vec::<String>::new());
+
+    // bob's own lockdown
+    assert_eq!(post(&hub, &bob, "/api/lockdown", json!({ "on": true })).await.code(), 200);
+    let b2 = sync_feeds(&hub, &bob, "desk", &b1c, 2.0).await;
+    assert_eq!(news_of(&b2, "build"), vec!["refresh"], "{b2}");
+}
