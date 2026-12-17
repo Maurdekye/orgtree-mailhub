@@ -683,3 +683,21 @@ async fn k46_mark_read_skips_a_withdrawn_id_and_marks_the_others() {
         .await
         .expect("with inspected it isn't ids alone");
 }
+
+/// K49: a `state` call that leaves the subscription and the listing as they were keeps
+/// `rev` and answers 200 with the current one.
+#[tokio::test]
+async fn k49_a_state_call_that_changes_nothing_keeps_rev() {
+    let hub = MockHub::start().await;
+    let (_alice, bob) = ten_posts(&hub).await;
+    bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(0)).await.unwrap();
+    let rev = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap().feed.state.rev;
+    let same = bob.set_feed_state(FeedStateRequest::new("build", rev).listed(true)).await.unwrap();
+    assert_eq!(same.rev, rev, "listed true while listed changes nothing");
+    let off = bob.set_feed_state(FeedStateRequest::unsubscribe("build", rev)).await.expect("rev is still current");
+    assert!(off.rev > rev);
+    let again = bob.set_feed_state(FeedStateRequest::unsubscribe("build", off.rev)).await.unwrap();
+    assert_eq!(again.rev, off.rev, "off while off changes nothing");
+    let unlisted = bob.set_feed_state(FeedStateRequest::new("build", off.rev).listed(false)).await.unwrap();
+    assert!(unlisted.rev > off.rev, "a real change still moves rev");
+}
