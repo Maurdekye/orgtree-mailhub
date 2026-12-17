@@ -1431,7 +1431,9 @@ dependencies = [
  "gloo-timers",
  "hex",
  "http",
+ "http-body-util",
  "js-sys",
+ "libc",
  "orgtree-mailhub",
  "percent-encoding",
  "png",
@@ -1459,6 +1461,7 @@ dependencies = [
  "web-sys",
  "web-time",
  "webpki-roots 1.0.9",
+ "windows-sys 0.59.0",
  "zeroize",
 ]
 
