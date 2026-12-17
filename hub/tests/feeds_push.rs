@@ -85,8 +85,10 @@ async fn fanned(sql: &tokio_postgres::Client) {
     panic!("the fan-out worker did not catch up within 5 s");
 }
 
-async fn pending(sql: &tokio_postgres::Client, slug: &str) -> i64 {
-    sql.query_one("SELECT COALESCE(sum(pending), 0)::bigint FROM device_push WHERE slug = $1", &[&slug]).await.unwrap().get(0)
+/// The address's devices with a wake due. `pending` itself only counts up
+/// (a sent wake clears `next_attempt`, not the counter).
+async fn queued(sql: &tokio_postgres::Client, slug: &str) -> i64 {
+    sql.query_one("SELECT count(*) FROM device_push WHERE slug = $1 AND next_attempt IS NOT NULL", &[&slug]).await.unwrap().get(0)
 }
 
 /// Make every wake due and send them all. One `dispatch_due` takes one wake
@@ -110,7 +112,7 @@ async fn dispatch(h: &Arc<Hub>, c: &tokio_postgres::Client) -> usize {
 async fn drain_registrations<T: std::fmt::Debug>(h: &Arc<Hub>, c: &tokio_postgres::Client, rx: &mut mpsc::UnboundedReceiver<T>) {
     dispatch(h, c).await;
     while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {}
-    let left: i64 = c.query_one("SELECT COALESCE(sum(pending), 0)::bigint FROM device_push", &[]).await.unwrap().get(0);
+    let left: i64 = c.query_one("SELECT count(*) FROM device_push WHERE next_attempt IS NOT NULL", &[]).await.unwrap().get(0);
     assert_eq!(left, 0, "the registration wakes are sent");
 }
 
@@ -201,15 +203,15 @@ async fn unifiedpush_wakes_only_for_new_visible_incoming_posts_of_subscribed_fee
         .await;
     assert_eq!(r.code(), 200, "{}", r.text());
     fanned(&sql).await;
-    assert_eq!(pending(&sql, &bob.0).await, 0, "subscription history is quiet");
+    assert_eq!(queued(&sql, &bob.0).await, 0, "subscription history is quiet");
 
     // a new post by alice: bob (subscribed, feeds:true) is woken; carol
     // (inspector) and dave (feeds:false) are not
     feed_post(&hub, &hid, &alice, "build", "m2", "new").await;
     fanned(&sql).await;
-    assert!(pending(&sql, &bob.0).await > 0, "bob is queued");
-    assert_eq!(pending(&sql, &carol.0).await, 0, "an inspector is never pushed");
-    assert_eq!(pending(&sql, &dave.0).await, 0, "a device without feeds is not woken for feeds");
+    assert!(queued(&sql, &bob.0).await > 0, "bob is queued");
+    assert_eq!(queued(&sql, &carol.0).await, 0, "an inspector is never pushed");
+    assert_eq!(queued(&sql, &dave.0).await, 0, "a device without feeds is not woken for feeds");
     assert!(dispatch(&hub, &sql).await >= 1);
     let (path, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
     assert_eq!(path, format!("/{}", bob.0));
@@ -222,7 +224,7 @@ async fn unifiedpush_wakes_only_for_new_visible_incoming_posts_of_subscribed_fee
     // `unifiedpush_never_wakes_for_reactions_withdrawals_or_names`)
     feed_post(&hub, &hid, &bob, "build", "b1", "mine").await;
     fanned(&sql).await;
-    assert_eq!(pending(&sql, &bob.0).await, 0, "own posts never push");
+    assert_eq!(queued(&sql, &bob.0).await, 0, "own posts never push");
 
     // a blocked author is not eligible
     assert_eq!(post(&hub, &bob, "/api/blocks", json!({ "address": alice.0, "blocked": true })).await.code(), 200);
@@ -247,7 +249,7 @@ async fn unifiedpush_wakes_only_for_new_visible_incoming_posts_of_subscribed_fee
     let news_cursor = r.json()["feeds"]["cursor"].as_str().unwrap().to_string();
     feed_post(&hub, &hid, &alice, "build", "m5", "queued").await;
     fanned(&sql).await;
-    assert!(pending(&sql, &bob.0).await > 0, "queued while subscribed");
+    assert!(queued(&sql, &bob.0).await > 0, "queued while subscribed");
     let st = Call::new("GET", &format!("/api/feeds/resolve?hub_id={hid}&feed_id=build")).auth(pair(&bob.0, &bob.1)).send(&hub).await.json();
     let r = post(&hub, &bob, "/api/feeds/state", json!({ "hub_id": hid, "feed_id": "build", "op": "off", "if_rev": st["feed"]["state"]["rev"], "mode": "off" })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
@@ -295,7 +297,7 @@ async fn unifiedpush_never_wakes_for_reactions_withdrawals_or_names() {
     let own = feed_post(&hub, &hid, &bob, "build", "b1", "mine").await;
     subscribe(&hub, &hid, &bob, "build", 0).await;
     fanned(&sql).await;
-    assert_eq!(pending(&sql, &bob.0).await, 0);
+    assert_eq!(queued(&sql, &bob.0).await, 0);
 
     let r = post(&hub, &alice, "/api/feeds/reactions", json!({ "hub_id": hid, "feed_id": "build", "post_id": own, "action": "add", "emoji": "👍", "op": "e1" })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
@@ -304,7 +306,7 @@ async fn unifiedpush_never_wakes_for_reactions_withdrawals_or_names() {
     let r = post(&hub, &alice, "/api/feeds/name", json!({ "hub_id": hid, "feed_id": "build", "name": "Build", "op": "n1" })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
     fanned(&sql).await;
-    assert_eq!(pending(&sql, &bob.0).await, 0, "reactions, withdrawals and names never push");
+    assert_eq!(queued(&sql, &bob.0).await, 0, "reactions, withdrawals and names never push");
 }
 
 const SUBSCRIPTION: [u8; 32] = [7u8; 32];
