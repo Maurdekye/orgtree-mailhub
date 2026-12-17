@@ -1253,3 +1253,27 @@ async fn a_hung_up_upload_leaves_no_file_and_no_row() {
     let rows: i64 = db.query_one("SELECT count(*) FROM feed_files", &[]).await.unwrap().get(0);
     assert_eq!(rows, 0, "no row for either upload");
 }
+
+/// K39: an upload that names no type is `application/octet-stream`, so
+/// `FeedFile.mime` is always on the wire: in the receipt and in the post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_without_a_type_is_octet_stream_everywhere() {
+    let fx = fresh("fxmime", &[]).await;
+    let ann = register(&fx.hub, "ann").await;
+    let feed = feed_slug("build");
+    fx.send(&ann, &feed, "start", true).await;
+    let r = fx.upload(&ann, &feed, "notes", b"no type given").await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let file = r.json()["file"].clone();
+    assert_eq!(file["mime"], json!("application/octet-stream"), "the receipt: {file}");
+    let fid = file["id"].as_str().unwrap().to_string();
+    let r = fx.send_with(&ann, json!({ "feed_id": feed, "body": "with an untyped file", "files": [fid] })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let post = fx.posts(&ann, &feed).await.into_iter().find(|p| p["body"] == json!("with an untyped file")).expect("the post");
+    assert_eq!(post["files"][0]["mime"], json!("application/octet-stream"), "the post: {post}");
+    // a named type stays as given
+    let o = op();
+    let digest = sha_hex(b"%PDF");
+    let r = fx.upload_raw(&ann, &[("feed_id", feed.as_str()), ("op", o.as_str()), ("name", "a.pdf"), ("bytes", "4"), ("sha256", digest.as_str()), ("mime", "application/pdf")], b"%PDF".to_vec()).await;
+    assert_eq!(r.json()["file"]["mime"], json!("application/pdf"), "{}", r.text());
+}
