@@ -35,9 +35,6 @@ use crate::{clock, tokens};
 
 const USAGE: &str = "usage: orgtree-mailhub feed <list [--all] [--json] | posts FEED [--before SEQ] [--limit N] [--json] | remove FEED --reason TEXT [--json] | log [FEED] [--json]>";
 
-/// The channel a running hub listens on for feed changes made elsewhere.
-pub const NOTIFY_CHANNEL: &str = "mailhub_feeds";
-
 pub async fn cli(db: &Db, cfg: &Config, args: &[String]) -> Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
@@ -241,7 +238,7 @@ async fn remove(db: &Db, cfg: &Config, args: &[String]) -> Result<()> {
     }
     let subscribers: i64 = db::query_one(&tx, "SELECT count(*)::bigint FROM feed_accounts WHERE feed_n = $1 AND subscribed", &[&n]).await?.get(0);
     let gone = cleanup::retire(&tx, n, &slug, "remove", &reason, now).await?;
-    db::execute(&tx, "SELECT pg_notify($1, $2)", &[&NOTIFY_CHANNEL, &n.to_string()]).await?;
+    db::execute(&tx, "SELECT pg_notify($1, $2)", &[&super::fanout::CHANNEL, &n.to_string()]).await?;
     tx.commit().await?;
     // the bytes after the commit; a running hub's sweep never needs them again
     super::files::unlink(&cfg.blob_dir(), &gone.files).await;
