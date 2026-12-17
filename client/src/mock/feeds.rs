@@ -148,6 +148,20 @@ fn resp(status: StatusCode, body: Value) -> Response<Body> {
     r
 }
 
+/// The methods each feed route answers.
+fn allowed_methods(path: &str) -> Option<&'static str> {
+    Some(match path {
+        "/api/feeds" | "/api/feeds/resolve" | "/api/feeds/subscribers" | "/api/feeds/read_state"
+        | "/api/feeds/body" => "GET",
+        "/api/feeds/picture" => "GET, POST",
+        "/api/feeds/name" | "/api/feeds/send" | "/api/feeds/read" | "/api/feeds/subscribe"
+        | "/api/feeds/state" | "/api/feeds/delivery" | "/api/feeds/mark_read" | "/api/feeds/remove"
+        | "/api/feeds/reactions" | "/api/feeds/files" => "POST",
+        p if p.starts_with("/api/feeds/files/") => "GET",
+        _ => return None,
+    })
+}
+
 type Refusal = (StatusCode, Value);
 
 fn err(status: StatusCode, code: &str, detail: &str) -> Refusal {
@@ -515,6 +529,19 @@ pub(crate) fn handle(
     if !feeds_on {
         return resp(StatusCode::NOT_FOUND, json!({"detail": "not found"}));
     }
+    // A known route with a wrong method: 405 with `Allow`, before any other check, as the
+    // hub's router.
+    if let Some(allow) = allowed_methods(path) {
+        let ok = allow.split(", ").any(|m| m == method.as_str() || (m == "GET" && *method == Method::HEAD));
+        if !ok {
+            let mut r = resp(
+                StatusCode::METHOD_NOT_ALLOWED,
+                json!({"code": "method_not_allowed", "detail": format!("use {allow}")}),
+            );
+            r.headers_mut().insert(header::ALLOW, HeaderValue::from_static(allow));
+            return r;
+        }
+    }
     let out = (|| -> Result<Response<Body>, Refusal> {
         let me = caller(slugs, s(&params, "slug"))?;
         match s(&params, "hub_id") {
@@ -526,15 +553,9 @@ pub(crate) fn handle(
         p.remove("hub_id");
         p.remove("slug");
         if path == "/api/feeds/body" {
-            if *method != Method::GET {
-                return Err(err(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "use GET"));
-            }
             return body_download(st, &p, headers);
         }
         if let Some(id) = path.strip_prefix("/api/feeds/files/") {
-            if *method != Method::GET {
-                return Err(err(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "use GET"));
-            }
             return download(st, &me, id, &p, headers);
         }
         let v = match (method.clone(), path) {
