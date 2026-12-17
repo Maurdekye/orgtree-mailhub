@@ -66,8 +66,12 @@ struct Board {
     name_by: Option<String>,
     picture: Option<Picture>,
     posts: Vec<Post>,
-    /// Change log entries (the change cursor `M<n>` counts entries).
-    changes: Vec<Value>,
+    /// The coalesced change log, as the hub's `feed_changes`: one entry per slot (a post
+    /// and its withdrawal share one, a post's reactions, the name, the picture), moved to
+    /// the end with a fresh seq on every change. Entries are (seq, slot, change); the
+    /// change cursor `M<n>` means "after seq n".
+    changes: Vec<(u64, String, Value)>,
+    change_seq: u64,
 }
 
 #[derive(Clone, Default)]
@@ -81,7 +85,7 @@ struct Account {
     last_seen_post: Option<String>,
     start: Option<u64>,
     /// Change position of the subscription boundary.
-    change_start: usize,
+    change_start: u64,
     /// `rev` at which the current subscription began (clarification K4).
     sub_rev: u64,
 }
@@ -327,7 +331,15 @@ impl FeedsState {
 
     fn log_change(&mut self, feed: &str, change: Value, kind: &str) {
         if let Some(b) = self.boards.get_mut(feed) {
-            b.changes.push(change);
+            let slot = match change["type"].as_str() {
+                Some("post") | Some("removed") => format!("post:{}", change["post"]["id"].as_str().unwrap_or("")),
+                Some("reactions") => format!("reactions:{}", change["post_id"].as_str().unwrap_or("")),
+                Some(t) => t.to_string(),
+                None => String::new(),
+            };
+            b.changes.retain(|(_, s, _)| *s != slot);
+            b.change_seq += 1;
+            b.changes.push((b.change_seq, slot, change));
         }
         let subs: Vec<String> = self
             .accounts
@@ -655,7 +667,7 @@ fn list(st: &FeedsState, me: &str, p: &Map<String, Value>) -> Result<Value, Refu
 
 fn resolve(st: &FeedsState, me: &str, p: &Map<String, Value>) -> Result<Value, Refusal> {
     let feed = feed_of(st, p)?;
-    let changes = st.boards[&feed].changes.len();
+    let changes = st.boards[&feed].change_seq;
     Ok(json!({
         "feed": st.feed_json(me, &feed),
         "head": st.head(&feed).to_string(),
@@ -918,7 +930,7 @@ fn subscribe(st: &mut FeedsState, me: &str, p: &Map<String, Value>, idem: Option
     };
     let limit = limit_of(st, p, 32, 0)?;
     let head = st.head(&feed);
-    let changes = st.boards[&feed].changes.len();
+    let changes = st.boards[&feed].change_seq;
     {
         let a = st.account(me, &feed);
         if !a.subscribed {
@@ -1023,14 +1035,16 @@ fn delivery(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Val
         Some("") => a.change_start,
         Some(c) => c
             .strip_prefix('M')
-            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.parse::<u64>().ok())
             .ok_or_else(|| invalid("malformed cursor"))?,
         None => return Err(invalid("cursor is required")),
     };
-    let log = &st.boards[&feed].changes;
-    let from = from.min(log.len());
-    let end = (from + limit as usize).min(log.len());
-    let mut changes: Vec<Value> = log[from..end].to_vec();
+    let board = &st.boards[&feed];
+    let pending: Vec<&(u64, String, Value)> = board.changes.iter().filter(|(q, _, _)| *q > from).collect();
+    let page = &pending[..pending.len().min(limit as usize)];
+    let more = pending.len() > page.len();
+    let end = if more { page.last().map(|(q, _, _)| *q).unwrap_or(from) } else { board.change_seq.max(from) };
+    let mut changes: Vec<Value> = page.iter().map(|(_, _, c)| c.clone()).collect();
     for c in &mut changes {
         if c["type"] == "reactions" {
             let id = c["post_id"].as_str().map(str::to_string);
@@ -1051,7 +1065,7 @@ fn delivery(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Val
     Ok(json!({
         "changes": changes,
         "cursor": format!("M{end}"),
-        "more": end < log.len(),
+        "more": more,
         "reset": false,
         "truncated": false,
     }))
