@@ -101,7 +101,7 @@ async fn worker(weak: Weak<Hub>, cfg: Config, notify: Arc<tokio::sync::Notify>, 
 
 /// Wake the addresses holding `gone` or `state` news of these feeds, when
 /// they are retired.
-async fn wake_retired(hub: &Arc<Hub>, ns: &[i64]) -> Result<(), tokio_postgres::Error> {
+async fn wake_retired(hub: &Arc<Hub>, ns: &[i64]) -> anyhow::Result<()> {
     let c = hub.db.get().await?;
     let slugs: Vec<String> = db::query(
         &c,
