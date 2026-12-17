@@ -62,6 +62,8 @@ pub async fn read(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     };
     let c = hub.db.get().await?;
     let (feed, state) = store::live_with_state(&c, &slug, &me).await?;
+    #[cfg(feature = "test-clock")]
+    page::test_hook::pause(&feed.slug).await;
     let p = page::select(&c, &feed, &me, &view, &state, Ask { boundary, limit, unread_only }).await?;
     let answer = p.json(&hub.hub_id, &me, &feed.slug, &view);
     drop(c);

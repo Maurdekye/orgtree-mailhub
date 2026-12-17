@@ -23,6 +23,33 @@ use super::store::{AccountState, FeedRow};
 use super::visibility::View;
 use crate::db;
 
+/// Test builds only (feature `test-clock`): pause a `read` of one feed
+/// between its first statement and the page, so a test can commit a post in
+/// between (tests/feeds_snapshot.rs).
+#[cfg(feature = "test-clock")]
+pub mod test_hook {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::Notify;
+
+    static ARMED: Mutex<Option<HashMap<String, (Arc<Notify>, Arc<Notify>)>>> = Mutex::new(None);
+
+    /// The next read of `feed` signals `reached` after reading the feed row
+    /// and waits for `go`.
+    pub fn arm(feed: &str, reached: Arc<Notify>, go: Arc<Notify>) {
+        ARMED.lock().unwrap().get_or_insert_with(HashMap::new).insert(feed.to_string(), (reached, go));
+    }
+
+    pub async fn pause(feed: &str) {
+        let armed = ARMED.lock().unwrap().as_mut().and_then(|m| m.remove(feed));
+        if let Some((reached, go)) = armed {
+            reached.notify_one();
+            go.notified().await;
+        }
+    }
+}
+
 /// What a page asks for.
 #[derive(Clone, Copy, Debug)]
 pub struct Ask {

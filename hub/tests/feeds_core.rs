@@ -294,6 +294,51 @@ async fn send_rules_replies_retries_and_sizes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_op_kept_for_two_feeds_is_409_operation_not_a_server_error() {
+    // two calls with one op for two different feeds pass `prior` under two
+    // different head locks; the second receipt must answer 409, not fail
+    let (_pg, _url, hub) = feed_hub("fdopkey", &[]).await;
+    let a = register(&hub, "alice").await;
+    let me = mailhub::feeds::admission::Account { slug: a.0.clone(), fp: mailhub::auth::fingerprint(&a.1) };
+    let args = mailhub::feeds::ops::digest("send", &json!(["x"]));
+    let now = mailhub::clock::now();
+    let mut conn = hub.db.get().await.unwrap();
+    let tx = conn.transaction().await.unwrap();
+    mailhub::feeds::ops::keep(&tx, &me, "same-op", "send", "one", &args, &json!({}), now).await.unwrap();
+    tx.commit().await.unwrap();
+    let tx = conn.transaction().await.unwrap();
+    let e = mailhub::feeds::ops::keep(&tx, &me, "same-op", "send", "two", &args, &json!({}), now).await.unwrap_err();
+    let e = format!("{e:?}");
+    assert!(e.contains("Operation"), "409 operation, not a database error: {e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_previous_owners_posts_are_not_the_new_owners_own() {
+    let (_pg, _url, hub) = feed_hub("fdowner", &[]).await;
+    let old = register(&hub, "alice").await;
+    post_text(&hub, &old, "own", "by the old owner 1").await;
+    post_text(&hub, &old, "own", "by the old owner 2").await;
+    // the address goes to another owner
+    let r = Call::new("POST", "/api/unregister").auth(pair(&old.0, &old.1)).json(json!({})).send(&hub).await;
+    assert_eq!(r.code(), 200, "unregister: {}", r.text());
+    let new: Id = (old.0.clone(), token_hex16());
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&new.0, &new.1))
+        .json(json!({ "slug": new.0, "org_name": "alice", "username": "alice", "kind": "person" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "register the new owner: {}", r.text());
+    let p = read_page(&hub, &new, "own", None, Some(1)).await;
+    assert_eq!(p["posts"][0]["read"], json!(false), "the previous owner's post is unread for the new one: {p}");
+    assert_eq!(p["more_unread"], json!(1), "{p}");
+    // POSITIVE CONTROL: the new owner's own post is read
+    post_text(&hub, &new, "own", "by the new owner").await;
+    let p = read_page(&hub, &new, "own", None, Some(1)).await;
+    assert_eq!(p["posts"][0]["read"], json!(true), "{p}");
+    assert_eq!(p["more_unread"], json!(2), "{p}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retired_slug_is_never_recreated() {
     let (_pg, url, hub) = feed_hub("fdretired", &[]).await;
     let a = register(&hub, "alice").await;
