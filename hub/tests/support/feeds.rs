@@ -11,6 +11,13 @@ use serde_json::{json, Map, Value};
 
 use super::*;
 
+/// What schema 27 (feeds) adds, dropped: a test that fakes an older schema
+/// runs this first (AGENTS.md: such a test drops what newer schemas add).
+pub const DROP_SCHEMA_27: &str = "DROP TABLE IF EXISTS feed_push_marks, feed_admin_log, feed_news, feed_changes, feed_ops,
+       feed_read_ranges, feed_accounts, feed_pictures, feed_reactions, feed_files, feed_removal_tree, feed_posts, feeds;
+     ALTER TABLE mailbox_heads DROP COLUMN IF EXISTS feed_seq;
+     ALTER TABLE device_push DROP COLUMN IF EXISTS feeds;";
+
 /// A registered address: (slug, secret).
 pub type Id = (String, String);
 

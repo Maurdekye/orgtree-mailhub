@@ -305,6 +305,7 @@ async fn schema_21_migrates_legacy_kinds_and_preserves_custom_and_person() {
 
     // Roll back to schema 20 with legacy stored kinds
     let sql = sql_client(&url).await;
+    sql.batch_execute(support::feeds::DROP_SCHEMA_27).await.unwrap();
     sql.batch_execute(&format!(
         "DROP TABLE IF EXISTS reaction_log;
          DROP TABLE IF EXISTS message_reactions;

@@ -939,6 +939,7 @@ async fn schema_25_migration_backfills_pre_25_tombstones_for_read_claims() {
     // `cancelled_messages` and set `schema_version = 24`, keeping schema-22's
     // recipient `mailbox_log` cancel entry (`slug`, `deleted_id`, `deleted_from`)
     // for `pre25-tomb` while removing it for `pre25-orphan` (control).
+    sql.batch_execute(support::feeds::DROP_SCHEMA_27).await.unwrap();
     sql.batch_execute(
         "ALTER TABLE cancelled_messages DROP COLUMN to_slug, DROP COLUMN late_read_at;
          UPDATE hub_meta SET v = to_jsonb(24::bigint) WHERE k = 'schema_version';
