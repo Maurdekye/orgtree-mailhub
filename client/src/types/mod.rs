@@ -1,5 +1,6 @@
-//! Wire DTOs matching the Orgtree Mail hub 2.10.0 protocol.
+//! Wire DTOs matching the Orgtree Mail hub 2.11.0 protocol.
 
+pub mod feeds;
 pub mod mail;
 pub mod presence;
 pub mod profile;
@@ -9,6 +10,7 @@ pub mod threads;
 pub mod tokens;
 pub mod transfers;
 
+pub use feeds::*;
 pub use mail::*;
 pub use presence::*;
 pub use profile::*;

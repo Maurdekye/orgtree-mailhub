@@ -73,6 +73,72 @@ pub fn hub_token_error_from_code(
     }
 }
 
+/// Machine-readable class of a feed refusal (`code` of feeds-client-contract.md A7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FeedErrorKind {
+    /// 400 `feed_malformed`
+    Malformed,
+    /// 403 `feed_forbidden`
+    Forbidden,
+    /// 404 `feed_not_found`
+    NotFound,
+    /// 405 `method_not_allowed`
+    MethodNotAllowed,
+    /// 409 `feed_conflict` (see [`FeedRefusal::reason`])
+    Conflict,
+    /// 410 `feed_gone`
+    Gone,
+    /// 413 `feed_too_large`
+    TooLarge,
+    /// 416 `feed_range`
+    Range,
+    /// 422 `feed_invalid`
+    Invalid,
+    /// 503 `feed_unavailable`
+    Unavailable,
+    /// A `feed_*` code from a newer hub.
+    Other,
+}
+
+impl FeedErrorKind {
+    /// Map an A7 `code` string to its kind.
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "feed_malformed" => FeedErrorKind::Malformed,
+            "feed_forbidden" => FeedErrorKind::Forbidden,
+            "feed_not_found" => FeedErrorKind::NotFound,
+            "method_not_allowed" => FeedErrorKind::MethodNotAllowed,
+            "feed_conflict" => FeedErrorKind::Conflict,
+            "feed_gone" => FeedErrorKind::Gone,
+            "feed_too_large" => FeedErrorKind::TooLarge,
+            "feed_range" => FeedErrorKind::Range,
+            "feed_invalid" => FeedErrorKind::Invalid,
+            "feed_unavailable" => FeedErrorKind::Unavailable,
+            _ => FeedErrorKind::Other,
+        }
+    }
+}
+
+/// Structured refusal from a feed route (`{"code":"feed_conflict","detail":"..."}`).
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[error("{detail} ({code}, HTTP {status})")]
+#[non_exhaustive]
+pub struct FeedRefusal {
+    pub status: u16,
+    pub code: String,
+    pub kind: FeedErrorKind,
+    pub detail: String,
+    /// 409 reason: `hub`, `scope`, `revision`, `upload` or `operation`.
+    pub reason: Option<String>,
+    /// The current revision a 409 may carry (decimal string as sent).
+    pub rev: Option<String>,
+    /// 413: the hub's `max_message_bytes` when sent.
+    pub max_bytes: Option<u64>,
+    /// The full error body.
+    pub raw: Value,
+}
+
 /// Top-level error returned by `mailhub_client`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -98,6 +164,9 @@ pub enum Error {
     },
     #[error("hub refused request: {0}")]
     Refused(Refusal),
+    /// The hub at this address is not the hub the caller expected (`hub_id` differs from `/healthz`).
+    #[error("hub id mismatch: expected {expected}, the hub at this address is {actual}")]
+    HubIdMismatch { expected: String, actual: String },
     #[error("invalid client input: {0}")]
     InvalidInput(String),
     #[error("response exceeded byte limit ({limit} bytes)")]
@@ -178,6 +247,9 @@ pub enum Refusal {
     Validation { detail: String },
     #[error("hub server error ({status}): {detail}")]
     ServerError { status: u16, detail: String },
+    /// A feed route's structured refusal (Mail hub 2.11.0 `feeds`).
+    #[error("feed refusal: {0}")]
+    Feed(FeedRefusal),
     #[error("hub error ({status}): {detail}")]
     Other {
         status: u16,
@@ -217,6 +289,31 @@ fn parse_retry_after(header: Option<&str>, body: &Value) -> Duration {
 /// Classify a non-2xx HTTP status + optional `Retry-After` header + parsed JSON body into a typed [`Error`].
 pub fn classify_error(status: u16, retry_after_header: Option<&str>, body: Value) -> Error {
     let detail = detail_of(status, &body);
+    // Feed routes answer with an A7 `code`. 401, 429 and the secure-hub admission codes keep
+    // their existing classification below, so auth loss never reads as a feed answer.
+    if !matches!(status, 401 | 429) {
+        if let Some(code) = body.get("code").and_then(Value::as_str) {
+            if code.starts_with("feed_") || code == "method_not_allowed" {
+                let reason = body.get("reason").and_then(Value::as_str).map(str::to_string);
+                let rev = match body.get("rev") {
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    _ => None,
+                };
+                let max_bytes = body.get("max_message_bytes").and_then(Value::as_u64);
+                return Error::Refused(Refusal::Feed(FeedRefusal {
+                    status,
+                    code: code.to_string(),
+                    kind: FeedErrorKind::from_code(code),
+                    detail,
+                    reason,
+                    rev,
+                    max_bytes,
+                    raw: body,
+                }));
+            }
+        }
+    }
     match status {
         401 => Error::Unauthorized { detail },
         429 => Error::RateLimited {

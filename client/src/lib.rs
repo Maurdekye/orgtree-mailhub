@@ -37,7 +37,8 @@ pub use connector::{
     ConnectorConfig, ConnectorCursors, ConnectorRunner, CursorStore, MemoryCursorStore,
 };
 pub use error::{
-    classify_error, hub_token_error_from_code, CancelRejectReason, Error, HubTokenError,
+    classify_error, hub_token_error_from_code, CancelRejectReason, Error, FeedErrorKind,
+    FeedRefusal, HubTokenError,
     HubTokenErrorKind, Refusal, Result,
 };
 pub use kind::{ClientKind, KIND_MAX_CHARS};

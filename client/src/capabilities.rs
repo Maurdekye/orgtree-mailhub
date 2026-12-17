@@ -65,6 +65,10 @@ pub struct Health {
     pub features: Vec<String>,
     #[serde(default)]
     pub max_threads_per_pair: Option<u64>,
+    /// Hub cap on posts per feed page (`read`, subscribe, `return_unread`; 2.11.0 `feeds`).
+    /// `None` is unknown: never substitute a built-in number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_feed_history: Option<u32>,
     #[serde(default)]
     pub now: Option<i64>,
     #[serde(default)]
@@ -122,6 +126,8 @@ pub struct Capabilities {
     pub reactions: bool,
     /// Mail hub 2.10.0+ optional per-hub access tokens (`secure_hubs`).
     pub secure_hubs: bool,
+    /// Mail hub 2.11.0+ open feeds (`feeds`).
+    pub feeds: bool,
 }
 
 impl Capabilities {
@@ -172,6 +178,7 @@ impl Capabilities {
             stream: has("stream"),
             reactions: has("reactions"),
             secure_hubs: has("secure_hubs"),
+            feeds: has("feeds"),
             health,
             features,
             clock_offset_ms,
@@ -198,6 +205,11 @@ impl Capabilities {
             .max_message_bytes
             .or(self.health.max_attachment_bytes)
             .unwrap_or(LEGACY_MAX_ATTACHMENT_BYTES)
+    }
+
+    /// The hub's advertised feed page cap (`Health.max_feed_history`); `None` is unknown.
+    pub fn max_feed_history(&self) -> Option<u32> {
+        self.health.max_feed_history
     }
 
     pub fn clock_offset_ms(&self) -> Option<i64> {
