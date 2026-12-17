@@ -40,6 +40,33 @@
   hub/src/feeds/*, hub/src/api/feeds/*, api/{mod,ops,mail}.rs, config.rs,
   server.rs, sweep.rs; tests/feeds_core.rs]
 
+- 2026-12-17: Feeds in the client crate (2.11.0 `feeds`; contract:
+  the feeds team's feeds-client-contract.md + contract-clarifications.md).
+  `client/src/types/feeds.rs` holds every feed request/response with the wire
+  names: sequences, sizes and revisions are decimal strings on the wire and
+  `u64` in Rust (`dec`/`dec_opt`, strict: no numbers, no leading zeros);
+  counts are JSON numbers; absent keys are omitted, EXCEPT the two clears
+  (`name: null`, `data: null`), which must stay explicit nulls. Request types
+  serialize to exactly the POST body or GET query (`feed_api::to_query`:
+  booleans are `true`/`false` and sent only when true). `client/src/feed_api.rs`:
+  one method per operation; each refuses locally with
+  `UnsupportedFeature("feeds")` before sending; `hub_id` is filled from
+  `/healthz` or checked against it (`Error::HubIdMismatch`, after one refresh);
+  retry keys (`op`, read/subscribe `Idempotency-Key`, never in the body) are
+  made by the request constructors and the crate NEVER retries by itself.
+  `classify_error` maps any `feed_*`/`method_not_allowed` code to
+  `Refusal::Feed` BEFORE the older 409 heuristics, but 401, 429 and the
+  `hub_token_*` codes keep their old classes (auth loss is never empty
+  history). Session feed cursors: `None` sends exactly the pre-feeds body, and
+  on a hub without `feeds` a set cursor is left out quietly. `download_feed_file`
+  and `feed_body` are native-only (the wasm fetch path returns no headers).
+  `register_push` refuses `feeds: true` on a hub without `feeds` (an older hub
+  silently drops the key). The mock (`client/src/mock/feeds.rs`) lists its
+  simplifications in its header. [decided: user via the feeds lead
+  2026-12-17 (clarifications K1-K22, P1-P8); verified: client/src/{types/feeds,
+  feed_api,error,capabilities,sync,poll,mock,mock/feeds}.rs;
+  client/tests/{feeds_wire,unit_feeds}.rs]
+
 - 2026-12-15: Shareable `.mailhub-invite` files (2.10.1, zero wire/schema change;
   docs/v2-additions.md "Secure hubs", docs/OPERATIONS.md). `orgtree-mailhub
   invite create` writes a `.mailhub-invite` JSON file (`format:
