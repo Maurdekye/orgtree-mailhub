@@ -1092,21 +1092,24 @@ fn mark_read(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
         return r;
     }
     let feed = feed_of(st, p)?;
+    // K46: an id the caller can't see (withdrawn, expired, hidden, or no post of this
+    // feed) is skipped; ids alone that mark nothing are 404 (checked below).
+    let mut ids_given = false;
     let ids: Vec<u64> = match p.get("ids") {
         None => Vec::new(),
         Some(Value::Array(a)) => {
             if a.is_empty() || a.len() > 100 {
                 return Err(invalid("ids takes 1 to 100 ids"));
             }
+            ids_given = true;
             let mut out = Vec::new();
             for v in a {
                 let n = v
                     .as_str()
                     .and_then(|s| s.strip_prefix('p'))
                     .and_then(|n| n.parse::<u64>().ok())
-                    .filter(|n| st.visible(&feed).iter().any(|x| x.seq == *n))
-                    .ok_or_else(|| not_found("a post is not visible"))?;
-                out.push(n);
+                    .filter(|n| st.visible(&feed).iter().any(|x| x.seq == *n));
+                out.extend(n);
             }
             out
         }
@@ -1118,6 +1121,9 @@ fn mark_read(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
     }
     let inspected = b(p, "inspected");
     if ids.is_empty() && through.is_none() && !inspected {
+        if ids_given {
+            return Err(not_found("none of these posts is visible"));
+        }
         return Err(invalid("nothing to mark"));
     }
     let visible: Vec<u64> = st.visible(&feed).iter().map(|x| x.seq).collect();

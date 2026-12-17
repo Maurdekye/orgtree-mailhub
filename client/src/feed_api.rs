@@ -342,7 +342,9 @@ impl HubClient {
     }
 
     /// Mark posts read by exact id and/or through a sequence, or record a visit
-    /// (`POST /api/feeds/mark_read`).
+    /// (`POST /api/feeds/mark_read`). Ids the caller can't see (withdrawn, expired,
+    /// hidden, or no post of this feed) are skipped and the others marked (K46); it is
+    /// 404 `feed_not_found` only when the request gives ids alone and none is visible.
     pub async fn mark_feed_read(&self, mut req: FeedMarkReadRequest) -> Result<FeedReadState> {
         self.cancel_token()
             .run(async {
