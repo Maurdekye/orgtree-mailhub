@@ -215,7 +215,7 @@ async fn unifiedpush_wakes_only_for_new_visible_incoming_posts_of_subscribed_fee
     assert!(dispatch(&hub, &sql).await >= 1);
     let (path, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
     assert_eq!(path, format!("/{}", bob.0));
-    assert_eq!(&body[..], b"wake", "content-free signal");
+    assert_eq!(wake_text(&body), b"wake", "content-free signal");
     while let Ok(Some(extra)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
         panic!("one push only, got another to {}", extra.0);
     }
@@ -256,7 +256,7 @@ async fn unifiedpush_wakes_only_for_new_visible_incoming_posts_of_subscribed_fee
     dispatch(&hub, &sql).await;
     let (path, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
     assert_eq!(path, format!("/{}", bob.0));
-    assert_eq!(&body[..], b"wake");
+    assert_eq!(wake_text(&body), b"wake");
     let r = post(&hub, &bob, "/api/sync", json!({ "device_id": "phone", "wait": 0, "feeds": news_cursor })).await;
     let kinds: Vec<Value> = r.json()["feeds"]["changes"].as_array().unwrap().iter().filter(|c| c["feed_id"] == json!("build")).map(|c| c["type"].clone()).collect();
     assert_eq!(kinds, vec![json!("state")], "no feed content news after the unsubscribe: {}", r.text());
@@ -311,6 +311,12 @@ async fn unifiedpush_never_wakes_for_reactions_withdrawals_or_names() {
 
 const SUBSCRIPTION: [u8; 32] = [7u8; 32];
 const AUTH: [u8; 16] = [9u8; 16];
+
+/// A UnifiedPush body decrypted with the keys of `keys()`.
+fn wake_text(bytes: &Bytes) -> Vec<u8> {
+    let private = SecretKey::from_slice(&[7u8; 32]).unwrap();
+    web_push_native::decrypt(bytes.to_vec(), &private, &web_push_native::Auth::from([9u8; 16])).unwrap()
+}
 
 fn opened(bytes: &Bytes) -> Value {
     let private = SecretKey::from_slice(&SUBSCRIPTION).unwrap();
