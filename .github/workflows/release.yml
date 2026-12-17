@@ -1,8 +1,8 @@
 # Mail hub release: one pushed tag in, one complete, checked DRAFT GitHub release out. Never publishes.
 #
 #   resolve  the tag is hub/Cargo.toml's version and docs/release-notes-<v>.md exists
-#   hubtool  tools/hubtool-assets.py: hubtool.py and both one-line installers as committed at the
-#            tag, and their SHA256SUMS lines (the installers must name that hubtool.py)
+#   hubtool  tools/hubtool-assets.py: both one-line installer wrappers as committed at the tag,
+#            and their SHA256SUMS lines (they must pin the tag's hubtool/Cargo.toml version)
 #   build    build-image.yml: the Docker image for linux/amd64 and linux/arm64, each smoked
 #   stage    build-info-docker.json, the whole asset set, and SHA256SUMS over all of it
 #   draft    `gh release create --draft` with every asset, then the draft itself is re-read
@@ -95,7 +95,7 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
           fetch-depth: 1
           persist-credentials: false
-      - name: hubtool.py, install-hubtool.ps1, install-hubtool.sh and their SHA256SUMS lines
+      - name: install-hubtool.ps1, install-hubtool.sh and their SHA256SUMS lines
         env:
           SHA: ${{ needs.resolve.outputs.sha }}
         run: python3 tools/hubtool-assets.py dist "$SHA" && ls -la dist && cat dist/SHA256SUMS
@@ -147,11 +147,11 @@ jobs:
           # hubtool-assets.py wrote the hubtool lines; they stay byte for byte, the image lines follow
           sha256sum "orgtree-mailhub-$VERSION-docker-amd64.tar.gz" "orgtree-mailhub-$VERSION-docker-arm64.tar.gz" build-info-docker.json >> SHA256SUMS
           have="$(ls | sort | tr '\n' ' ')"
-          want="$(printf '%s\n' SHA256SUMS hubtool.py install-hubtool.ps1 install-hubtool.sh build-info-docker.json \
+          want="$(printf '%s\n' SHA256SUMS install-hubtool.ps1 install-hubtool.sh build-info-docker.json \
             "orgtree-mailhub-$VERSION-docker-amd64.tar.gz" "orgtree-mailhub-$VERSION-docker-arm64.tar.gz" | sort | tr '\n' ' ')"
           [ "$have" = "$want" ] || { echo "::error::staged [$have], expected [$want]"; exit 1; }
           sha256sum -c SHA256SUMS
-          [ "$(wc -l < SHA256SUMS)" = 6 ] || { echo "::error::SHA256SUMS should list 6 files"; exit 1; }
+          [ "$(wc -l < SHA256SUMS)" = 5 ] || { echo "::error::SHA256SUMS should list 5 files"; exit 1; }
           {
             echo "### Mail hub $VERSION"
             echo

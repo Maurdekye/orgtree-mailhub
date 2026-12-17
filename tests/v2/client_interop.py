@@ -1,4 +1,4 @@
-"""A real client against both hubs: hubtool.py, the Claude Code chat client.
+"""A real client against both hubs: hubtool (HUBTOOL_BIN, the Rust binary), the chat client.
 
 The same session — CLI verbs, the listener, and the MCP server over stdio —
 runs once against the v1 Python hub and once against the v2 binary, each
@@ -31,7 +31,7 @@ _REPO = os.path.normpath(os.path.join(_HERE, "..", ".."))
 sys.path.insert(0, _HERE)
 import differential as dif  # noqa: E402
 
-HUBTOOL = os.path.join(_REPO, "hubtool.py")
+HUBTOOL = os.environ.get("HUBTOOL_BIN") or sys.exit("set HUBTOOL_BIN to the hubtool executable under test")
 TS = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z?")
 HEX32 = re.compile(r"\b[0-9a-f]{32}\b")
 
@@ -47,7 +47,7 @@ class Session:
         self.failures: list[str] = []
 
     def cli(self, *args: str, timeout: float = 30) -> str:
-        r = subprocess.run([sys.executable, HUBTOOL, *args], env=self.env, capture_output=True, text=True,
+        r = subprocess.run([HUBTOOL, *args], env=self.env, capture_output=True, text=True,
                            encoding="utf-8", timeout=timeout)
         return r.stdout.strip() or json.dumps({"error": "no output", "stderr": r.stderr.strip()[-600:], "rc": r.returncode})
 
@@ -108,7 +108,7 @@ def run(s: Session) -> None:
                       json={"to": two, "body": "with a file", "attachments": [up["id"]]}).json()
     s.check("attachment upload and send", "id" in sent, sent)
     # ── the listener: prints, acks, sends delivered receipts
-    lst = subprocess.Popen([sys.executable, HUBTOOL, "listen", "interop-two"], env=s.env, stdout=subprocess.PIPE,
+    lst = subprocess.Popen([HUBTOOL, "listen", "interop-two"], env=s.env, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     lines: list[str] = []
     deadline = time.time() + 30
@@ -150,7 +150,7 @@ def run(s: Session) -> None:
             os.path.basename(path) == "plain-report.txt" and open(path, "rb").read() == b"plain bytes", out)
     s.note("fetch (ASCII name)", {"name": os.path.basename(path), "bytes": out.get("bytes")})
     # ── the MCP server over stdio
-    mcp = subprocess.Popen([sys.executable, HUBTOOL], env=s.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    mcp = subprocess.Popen([HUBTOOL], env=s.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
     assert mcp.stdin is not None and mcp.stdout is not None
 
     def rpc(i: int, method: str, params: dict[str, Any] | None = None) -> Any:
@@ -176,7 +176,7 @@ def run(s: Session) -> None:
     s.note("mcp list", sorted([r.get("slug"), r.get("kind")] for r in (roster if isinstance(roster, list) else roster.get("roster", []))))
     mcp.stdin.close()
     mcp.wait(10)
-    mcp2 = subprocess.Popen([sys.executable, HUBTOOL], env=s.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    mcp2 = subprocess.Popen([HUBTOOL], env=s.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
     assert mcp2.stdin is not None and mcp2.stdout is not None
     mcp = mcp2
     rpc(1, "initialize")

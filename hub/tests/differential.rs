@@ -35,18 +35,18 @@ async fn run_script(script: &str, extra: &[&str]) {
     assert!(status.success(), "the script found problems (see its report above)");
 }
 
-/// hubtool.py, the real chat client (CLI, listener, MCP server), against
-/// each hub in a throwaway HOME; transcripts compared.
+/// hubtool (HUBTOOL_BIN, the Rust client: CLI, listener, MCP server),
+/// against each hub in a throwaway HOME; transcripts compared.
 #[tokio::test]
-#[ignore = "needs Python with the v1 hub's requirements; run with --ignored"]
+#[ignore = "needs Python with the v1 hub's requirements and HUBTOOL_BIN; run with --ignored"]
 async fn hubtool_works_against_both_hubs() {
     run_script("client_interop.py", &[]).await;
 }
 
-/// hubtool.py on two v2 hubs at once: hub_history merges the conversation
-/// from both, pages without gaps or repeats, and names a hub that is down.
+/// hubtool (HUBTOOL_BIN) on two v2 hubs at once: hub_history merges the
+/// conversation from both, pages without gaps or repeats, and names a hub that is down.
 #[tokio::test]
-#[ignore = "needs Python with httpx; run with --ignored"]
+#[ignore = "needs Python with httpx and HUBTOOL_BIN; run with --ignored"]
 async fn hubtool_reads_history_from_every_hub() {
     run_script("multi_hub.py", &[]).await;
 }

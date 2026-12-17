@@ -8,6 +8,15 @@ import shutil
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = "hubtool-windows-x64.exe"
 LINUX = "hubtool-linux-x64"
+MACOS_ARM64 = "hubtool-macos-arm64"
+MACOS_X64 = "hubtool-macos-x64"
+ASSETS = (WINDOWS, LINUX, MACOS_ARM64, MACOS_X64)
+# Each installer names the SHA-256 of the binaries it may install.
+MARKERS = {
+    "install-hubtool.ps1": {"@WINDOWS_SHA@": WINDOWS},
+    "install-hubtool.sh": {"@LINUX_SHA@": LINUX, "@MACOS_ARM64_SHA@": MACOS_ARM64,
+                           "@MACOS_X64_SHA@": MACOS_X64},
+}
 
 
 def digest(path):
@@ -26,17 +35,13 @@ def stage(binaries, dest, tag):
     dest.mkdir(parents=True, exist_ok=True)
     if list(dest.iterdir()):
         raise SystemExit("Stage in an empty directory")
-    for name in (WINDOWS, LINUX):
+    for name in ASSETS:
         if not (binaries / name).stat().st_size:
             raise SystemExit(f"Empty asset {name}")
         shutil.copyfile(binaries / name, dest / name)
-    shutil.copyfile(ROOT / "hubtool.py", dest / "hubtool.py")
-    for ext, asset, marker in (("ps1", WINDOWS, "@WINDOWS_SHA@"), ("sh", LINUX, "@LINUX_SHA@")):
-        name = f"install-hubtool.{ext}"
+    for name, markers in MARKERS.items():
         text = (ROOT / "hubtool" / name).read_text(encoding="utf8")
-        replacements = {"@TAG@": expected, marker: digest(dest / asset)}
-        if ext == "sh":
-            replacements["@PYTHON_SHA@"] = digest(dest / "hubtool.py")
+        replacements = {"@TAG@": expected, **{m: digest(dest / a) for m, a in markers.items()}}
         for key, value in replacements.items():
             if text.count(key) != 1:
                 raise SystemExit(f"Expected one {key} in {name}")

@@ -1,31 +1,12 @@
 #!/bin/sh
-# Install the verified Linux x64 executable or the Python compatibility client.
-# Registers mailhub in Claude Code and Codex and pre-approves this server only.
+# Install the verified hubtool executable for Linux x86-64, macOS arm64 or
+# macOS x86-64. Registers mailhub in Claude Code and Codex and pre-approves
+# this server only. Other systems get instructions to build it from source.
 set -eu
-HUBTOOL_SHA256=@PYTHON_SHA@
 SERVER=mailhub
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'install-hubtool: %s\n' "$*" >&2; }
-
-# Python 3.8 or newer, as this user's shell would run it: sets PY, PYVER.
-find_python() {
-    for name in python3 python; do
-        cmd=$(command -v "$name" 2>/dev/null) || continue
-        ver=$("$cmd" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) || continue
-        major=${ver%%.*}
-        minor=${ver#*.}
-        case "$major.$minor" in
-            *[!0-9.]*|.*|*.) continue ;;
-        esac
-        if [ "$major" -eq 3 ] && [ "$minor" -ge 8 ]; then
-            PY=$cmd
-            PYVER=$ver
-            return 0
-        fi
-    done
-    return 1
-}
 
 download() {
     if command -v curl >/dev/null 2>&1; then
@@ -38,29 +19,31 @@ download() {
     fi
 }
 
-# One field of the JSON `hubtool.py defaulthub` printed, '' when absent.
-field() {
-    if [ "$native" = yes ]; then
-        printf '%s' "$1" | "$DEST" --installer-field "$2"
-        return
+# The SHA-256 of a file, with sha256sum or, where there is none (macOS
+# before 15), shasum -a 256.
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        hash=$(sha256sum < "$1")
+    elif command -v shasum >/dev/null 2>&1; then
+        hash=$(shasum -a 256 < "$1")
+    else
+        fail "neither sha256sum nor shasum is available"
+        return 1
     fi
-    printf '%s' "$1" | "$PY" -c 'import json, sys
-try:
-    v = json.load(sys.stdin).get(sys.argv[1])
-except ValueError:
-    v = None
-print("" if v is None or v is False else ("yes" if v is True else v))' "$2"
+    printf '%s' "${hash%% *}"
+}
+
+# One field of the JSON `hubtool defaulthub` printed, '' when absent.
+field() {
+    printf '%s' "$1" | "$DEST" --installer-field "$2"
 }
 
 # Sessions use the mailhub tools without asking each time (the user's
-# choice): hubtool.py writes the one setting a client reads for that. Sets
+# choice): hubtool writes the one setting a client reads for that. Sets
 # APPROVAL_ERROR ('' when it worked), APPROVAL_CHANGED (yes or '') and
 # APPROVAL_FILE.
-launch() {
-    if [ "$native" = yes ]; then "$DEST" "$@"; else "$PY" "$DEST" "$@"; fi
-}
 approve() {
-    res=$(launch preapprove "$@" 2>/dev/null) || true
+    res=$("$DEST" preapprove "$@" 2>/dev/null) || true
     APPROVAL_ERROR=$(field "$res" error)
     APPROVAL_CHANGED=$(field "$res" changed)
     APPROVAL_FILE=$(field "$res" file)
@@ -71,7 +54,7 @@ approve() {
 
 uninstall() {
     APPROVAL_ERROR= APPROVAL_CHANGED= APPROVAL_FILE=
-    if [ -f "$DEST" ] && { [ "$native" = yes ] || find_python; }; then
+    if [ -f "$DEST" ]; then
         approve claude --remove
     fi
     if command -v claude >/dev/null 2>&1; then
@@ -95,6 +78,20 @@ uninstall() {
     say "of your addresses) and the hub address. Delete it too if you no longer want them."
 }
 
+# No release build for this system: how to build and register it by hand.
+from_source() {
+    fail "there is no hubtool release build for $(uname -s) $(uname -m)."
+    say "Build it from source with Rust (https://rustup.rs), then register it:"
+    say "  git clone https://github.com/Maurdekye/orgtree-mailhub"
+    say "  cargo install --locked --path orgtree-mailhub/hubtool"
+    say "  ~/.cargo/bin/hubtool defaulthub <hub address>"
+    say "  claude mcp add -s user $SERVER -- ~/.cargo/bin/hubtool"
+    say "  ~/.cargo/bin/hubtool preapprove claude"
+    say "  codex mcp add $SERVER -- ~/.cargo/bin/hubtool"
+    say "  ~/.cargo/bin/hubtool preapprove codex"
+    say "Nothing was changed."
+}
+
 main() {
     HUB=${HUBTOOL_HUB:-}
     UNINSTALL=
@@ -116,30 +113,20 @@ main() {
     BASE=${HUBTOOL_BASE_URL:-https://github.com/Maurdekye/orgtree-mailhub/releases/download/@TAG@}
     BASE=${BASE%/}
     DIR=$HOME/.orgtree/hubtool
-    native=no
-    asset=hubtool.py
-    DEST=$DIR/hubtool.py
-    if [ "$(uname -sm)" = "Linux x86_64" ]; then
-        native=yes
-        asset=hubtool-linux-x64
-        DEST=$DIR/hubtool
-        HUBTOOL_SHA256=@LINUX_SHA@
-    fi
+    DEST=$DIR/hubtool
+    case "$(uname -s) $(uname -m)" in
+        "Linux x86_64") asset=hubtool-linux-x64; HUBTOOL_SHA256=@LINUX_SHA@ ;;
+        "Darwin arm64") asset=hubtool-macos-arm64; HUBTOOL_SHA256=@MACOS_ARM64_SHA@ ;;
+        "Darwin x86_64") asset=hubtool-macos-x64; HUBTOOL_SHA256=@MACOS_X64_SHA@ ;;
+        *) asset=; HUBTOOL_SHA256= ;;
+    esac
 
     if [ -n "$UNINSTALL" ]; then
         uninstall
         exit 0
     fi
-
-    if [ "$native" = no ] && ! find_python; then
-        fail "Python 3.8 or newer is needed and was not found."
-        case "$(uname -s 2>/dev/null)" in
-            Darwin) say "Install it from https://www.python.org/downloads/ or with Homebrew"
-                    say "(brew install python), then run this command again." ;;
-            *) say "Install python3 with your package manager (for example"
-               say "sudo apt install python3, or sudo dnf install python3), then run"
-               say "this command again." ;;
-        esac
+    if [ -z "$asset" ]; then
+        from_source
         exit 1
     fi
 
@@ -151,12 +138,7 @@ main() {
         fail "could not download $BASE/$asset"
         exit 1
     fi
-    if [ "$native" = yes ]; then
-        hash=$(sha256sum < "$tmp")
-        sha=${hash%% *}
-    else
-        sha=$("$PY" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$tmp")
-    fi
+    sha=$(sha256 "$tmp") || { rm -f "$tmp"; exit 1; }
     if [ "$sha" != "$HUBTOOL_SHA256" ]; then
         rm -f "$tmp"
         fail "the downloaded $asset is not the one this installer was released with"
@@ -164,20 +146,13 @@ main() {
         say "moment ago: run the command again. Nothing was changed."
         exit 1
     fi
-    if [ "$native" = yes ]; then chmod 755 "$tmp"; fi
+    chmod 755 "$tmp"
     mv -f "$tmp" "$DEST"
 
     # The hub address: --hub, else HUBTOOL_HUB, else ask (the current one is the default).
-    if [ "$native" = yes ]; then
-        set -- "$DEST"
-        suggest=$("$DEST" --installer-default)
-        command_text="\"$DEST\""
-    else
-        set -- "$PY" "$DEST"
-        command_text="\"$PY\" \"$DEST\""
-        suggest=$("$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import hubtool; print(hubtool._stored_default_hub() or hubtool._LOCAL_HUB)' "$DIR" 2>/dev/null) \
-        || suggest=http://127.0.0.1:7370
-    fi
+    set -- "$DEST"
+    suggest=$("$DEST" --installer-default)
+    command_text="\"$DEST\""
     if [ -z "$HUB" ]; then
         if (exec </dev/tty) 2>/dev/null; then
             printf 'Hub address (host, host:port or https://...) [%s]: ' "$suggest" >/dev/tty
@@ -187,7 +162,7 @@ main() {
         fi
         [ -n "$HUB" ] || HUB=$suggest
     fi
-    if res=$(launch defaulthub "$HUB" 2>/dev/null); then :; else
+    if res=$("$DEST" defaulthub "$HUB" 2>/dev/null); then :; else
         why=$(field "$res" error)
         fail "the hub address was not set: ${why:-$res}"
         say "hubtool is installed; run this command again with a valid address."

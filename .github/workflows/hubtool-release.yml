@@ -23,6 +23,14 @@ jobs:
             target: x86_64-unknown-linux-musl
             exe: hubtool
             asset: hubtool-linux-x64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            exe: hubtool
+            asset: hubtool-macos-arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            exe: hubtool
+            asset: hubtool-macos-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -43,8 +51,9 @@ jobs:
           rustup target add "$TARGET"
           cargo build --manifest-path hubtool/Cargo.toml --locked --release --target "$TARGET"
           cargo test --manifest-path hubtool/Cargo.toml --locked --release --target "$TARGET"
-          python -B tests/test_hubtool_secure.py
-          python -B tests/test_hubtool_binary.py
+          if [ "$RUNNER_OS" = Windows ]; then PY=python; else PY=python3; fi
+          "$PY" -B tests/test_hubtool_secure.py
+          "$PY" -B tests/test_hubtool_binary.py
           cp "$HUBTOOL_BIN" "$ASSET"
       - name: Verify static x86-64 ELF
         if: runner.os == 'Linux'
@@ -53,6 +62,14 @@ jobs:
           readelf -h "$ASSET" | grep 'Advanced Micro Devices X86-64'
           readelf -l -d "$ASSET" > elf.txt
           if grep -E 'INTERP|NEEDED' elf.txt; then exit 1; fi
+      - name: Verify the macOS executable's architecture
+        if: runner.os == 'macOS'
+        run: |
+          file "$ASSET"
+          case "$TARGET" in
+            aarch64-*) lipo -archs "$ASSET" | grep -qx arm64 ;;
+            x86_64-*) lipo -archs "$ASSET" | grep -qx x86_64 ;;
+          esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
@@ -80,6 +97,8 @@ jobs:
           (cd dist && sha256sum --strict --check SHA256SUMS)
           sh -n dist/install-hubtool.sh
           python3 tests/test_hubtool_install_binary.py dist
+          python3 tests/test_install_hubtool.py
+          python3 tools/hubtool-assets.py --check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hubtool-release
@@ -117,6 +136,6 @@ jobs:
             id=$(jq -er --arg name "$name" '.assets[] | select(.name == $name) | .id' draft.json)
             gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "check/$name"
           done
-          jq -e '.assets | length == 6' draft.json
+          jq -e '.assets | length == 7' draft.json
           diff -r dist check
           (cd check && sha256sum --strict --check SHA256SUMS)

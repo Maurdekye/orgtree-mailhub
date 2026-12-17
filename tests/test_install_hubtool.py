@@ -45,6 +45,7 @@ if hasattr(sys.stdout, "reconfigure"):
 REPO = Path(__file__).resolve().parents[1]
 RELEASE = "https://github.com/Maurdekye/orgtree-mailhub/releases"
 WRAPPERS = ("install-hubtool.sh", "install-hubtool.ps1")
+PY_CLIENT = re.compile(r"(?<![\w.-])hubtool\.py")  # not stage-hubtool.py, test_install_hubtool.py
 BINARIES = {  # uname -sm -> release asset
     "Linux x86_64": "hubtool-linux-x64",
     "Darwin arm64": "hubtool-macos-arm64",
@@ -84,7 +85,7 @@ def posix_sh() -> str | None:
     git = shutil.which("git")
     if git:
         for up in (Path(git).parent.parent, Path(git).parent.parent.parent):
-            sh = up / "bin" / "sh.exe"
+            sh = up / "usr" / "bin" / "sh.exe"  # not bin/sh.exe: that one puts /usr/bin first on PATH
             if sh.exists():
                 return str(sh)
     return None
@@ -120,7 +121,7 @@ def toolbox(root: Path, uname_sm: str, shasum_only: bool = False) -> Path:
         found = shutil.which(tool, path=os.environ.get("PATH"))
         if not found and os.name == "nt":
             sh = posix_sh()
-            cand = Path(sh).parent.parent / "usr" / "bin" / (tool + ".exe") if sh else None
+            cand = Path(sh).parent / (tool + ".exe") if sh else None  # Git's usr/bin
             found = str(cand) if cand and cand.exists() else None
         assert found, f"{tool} is needed to run this test"
         real[tool] = Path(found).as_posix()
@@ -136,6 +137,7 @@ def toolbox(root: Path, uname_sm: str, shasum_only: bool = False) -> Path:
         script(tool, f'exec "{path}" "$@"')
     if shasum_only:  # macOS before 15 has shasum, not sha256sum
         script("shasum", f'[ "$1" = -a ] && [ "$2" = 256 ] || exit 2\nshift 2\nexec "{real["sha256sum"]}" "$@"')
+    script("sh", f'exec "{Path(posix_sh()).as_posix()}" "$@"')
     system, machine = uname_sm.split()
     script("uname", f'case "$1" in -s) echo {system} ;; -m) echo {machine} ;; '
                     f'-sm|"") echo {system} {machine} ;; esac')
@@ -179,7 +181,7 @@ def _no_python_client():
     installers = ("hubtool/install-hubtool.sh", "hubtool/install-hubtool.ps1", *WRAPPERS)
     for name in installers + ("tools/stage-hubtool.py", "tools/hubtool-assets.py",
                               ".github/workflows/hubtool-release.yml", ".github/workflows/release.yml"):
-        assert "hubtool.py" not in read(name), f"{name} still names hubtool.py"
+        assert not PY_CLIENT.search(read(name)), f"{name} still names hubtool.py"
     for name in installers:
         assert "python" not in read(name).lower(), f"{name} still uses Python"
 
@@ -343,7 +345,9 @@ def _readme_names_the_released_urls():
         assert f"{RELEASE}/latest/download/{name}" in readme, f"README lacks {RELEASE}/latest/download/{name}"
     for name in WRAPPERS:
         assert f"{RELEASE}/download/@TAG@" in read("hubtool/" + name)
-    assert "hubtool.py" not in readme and "session-start.sh" not in readme
+    # the retired client and hook may be named as removed, never as something to run
+    runs = re.findall(r"(?:^|`)\s*python3?\s+\S+", readme, re.M)
+    assert not runs, f"the README still tells someone to run Python: {runs}"
 
 
 def _workflows_ship_the_binaries():
@@ -386,7 +390,7 @@ def main() -> int:
     else:
         SKIP.append("the PowerShell checks (no PowerShell here)")
     check("neither PowerShell installer calls exit", _no_exit_in_the_ps1s)
-    check("the README names the release URLs, and no Python client", _readme_names_the_released_urls)
+    check("the README names the release URLs and no Python command", _readme_names_the_released_urls)
     check("hubtool-release.yml builds macOS; release.yml ships the wrappers only",
           _workflows_ship_the_binaries)
     for s in SKIP:

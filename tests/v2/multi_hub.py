@@ -12,8 +12,7 @@ points hubtool at a dead address, so a slip fails instead of reaching it.
 
     python tests/v2/multi_hub.py --rust-bin PATH --database-url URL --database-url-b URL [--hubtool PATH]
 
---hubtool runs another copy of hubtool.py (the v2.0.0 one shows what this
-test catches).
+--hubtool names the hubtool executable under test (default: HUBTOOL_BIN).
 """
 
 from __future__ import annotations
@@ -58,7 +57,7 @@ def start_hub(rust_bin: str, data: str, url: str, name: str, port: int = 0) -> d
 
 
 class Home:
-    """The throwaway HOME and the hubtool.py under test."""
+    """The throwaway HOME and the hubtool under test."""
 
     def __init__(self, hubtool: str, home: str) -> None:
         self.hubtool = hubtool
@@ -67,7 +66,7 @@ class Home:
         self.env.pop("MAILHUB_NAME", None)
 
     def cli(self, *args: str, url: str = DEAD) -> dict[str, Any]:
-        r = subprocess.run([sys.executable, self.hubtool, *args], env=dict(self.env, MAILHUB_URL=url), capture_output=True,
+        r = subprocess.run([self.hubtool, *args], env=dict(self.env, MAILHUB_URL=url), capture_output=True,
                            text=True, encoding="utf-8", timeout=90)
         try:
             return dict(json.loads(r.stdout.strip().splitlines()[-1]))
@@ -86,7 +85,7 @@ class Mcp:
     """hubtool's MCP server over stdio: the path a session uses."""
 
     def __init__(self, home: Home) -> None:
-        self.p = subprocess.Popen([sys.executable, home.hubtool], env=home.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.p = subprocess.Popen([home.hubtool], env=home.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
         self.n = 0
         self.rpc("initialize")
@@ -244,8 +243,10 @@ def main() -> int:
     ap.add_argument("--rust-bin", required=True)
     ap.add_argument("--database-url", required=True)
     ap.add_argument("--database-url-b", required=True)
-    ap.add_argument("--hubtool", default=os.path.join(_REPO, "hubtool.py"))
+    ap.add_argument("--hubtool", default=os.environ.get("HUBTOOL_BIN"))
     args = ap.parse_args()
+    if not args.hubtool:
+        ap.error("give --hubtool or set HUBTOOL_BIN to the hubtool executable under test")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print(f"hubtool on two hubs: {args.hubtool}")
