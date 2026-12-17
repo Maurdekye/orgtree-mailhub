@@ -291,7 +291,10 @@ async fn state_unsubscribes_manages_the_list_entry_and_keeps_marks() {
     assert_eq!(r.code(), 422, "only off permits listed false: {}", r.text());
     let r = state(&hub, &hid, &bob, "build", "s3", json!({ "if_rev": (rev - 1).to_string(), "mode": "off" })).await;
     assert_eq!(r.code(), 409, "{}", r.text());
+    // K7: the conflict names its reason and the current revision
     assert_eq!(r.json()["code"], json!("feed_conflict"));
+    assert_eq!(r.json()["reason"], json!("revision"));
+    assert_eq!(r.json()["rev"], json!(rev.to_string()));
     let r = state(&hub, &hid, &bob, "nope", "s4", json!({ "if_rev": "0", "mode": "off" })).await;
     assert_eq!(r.code(), 404, "{}", r.text());
 
@@ -419,7 +422,10 @@ async fn delivery_carries_changes_from_the_boundary_and_marks_nothing() {
     assert_eq!(ch[0]["type"], json!("post"));
     assert_eq!(ch[0]["post"]["id"], json!(p3));
     assert_eq!(ch[0]["post"]["seq"], json!("3"));
-    assert_eq!(ch[1], json!({ "type": "reactions", "post_id": p3 }));
+    // P4: the post's current reactions as the caller sees them, with actors
+    assert_eq!(ch[1], json!({ "type": "reactions", "post_id": p3, "reactions": [{ "emoji": "👍", "count": 1, "actors": [alice.0.clone()] }] }));
+    // P5: a delivered post carries `read` as it is now
+    assert_eq!(ch[0]["post"]["read"], json!(false));
     assert_eq!(ch[2]["type"], json!("removed"));
     assert_eq!(ch[2]["post"], json!({ "id": posts[0], "feed_id": "build", "seq": "1", "removed": true }));
     assert_eq!(ch[3]["type"], json!("name"));
@@ -447,6 +453,22 @@ async fn delivery_carries_changes_from_the_boundary_and_marks_nothing() {
     let unread = read(&hub, &hid, &bob, "build", json!({ "unread_only": true })).await;
     assert_eq!(ids(&unread), vec![posts[1].clone(), p3.clone()]);
 
+    // K4: a `listed` write alone never makes a consumer stale (while
+    // subscribed only `listed: true` is allowed; whether or not it moves the
+    // rev, the old rev of the same subscription keeps working)
+    let st = resolve(&hub, &hid, &bob, "build").await["feed"]["state"].clone();
+    assert_eq!(state(&hub, &hid, &bob, "build", "l1", json!({ "if_rev": st["rev"], "listed": true })).await.code(), 200);
+    let newer_rev = s(&resolve(&hub, &hid, &bob, "build").await["feed"]["state"]["rev"]);
+    assert_eq!(delivery(&hub, &hid, &bob, "build", &rev, &c4, None).await.code(), 200, "an old rev of the same subscription still works");
+    assert_eq!(delivery(&hub, &hid, &bob, "build", &newer_rev, &c4, None).await.code(), 200);
+    // K5: rev and cursor are required, limit at most 100
+    let r = post(&hub, &bob, "/api/feeds/delivery", json!({ "hub_id": hid, "feed_id": "build", "cursor": "" })).await;
+    assert_eq!(r.code(), 422, "rev is required: {}", r.text());
+    let r = post(&hub, &bob, "/api/feeds/delivery", json!({ "hub_id": hid, "feed_id": "build", "rev": rev })).await;
+    assert_eq!(r.code(), 422, "cursor is required: {}", r.text());
+    assert_eq!(delivery(&hub, &hid, &bob, "build", &rev, "", Some(101)).await.code(), 422);
+    assert_eq!(delivery(&hub, &hid, &bob, "build", &rev, "", Some(100)).await.code(), 200);
+
     // refusals: an inspector (wrong mode), a stale rev, a malformed cursor,
     // a bad limit, a missing feed
     let crev = s(&resolve(&hub, &hid, &carol, "build").await["feed"]["state"]["rev"]);
@@ -456,6 +478,7 @@ async fn delivery_carries_changes_from_the_boundary_and_marks_nothing() {
     assert_eq!(subscribe(&hub, &hid, &bob, "build", json!({ "limit": 0 })).await.code(), 200);
     assert_eq!(delivery(&hub, &hid, &bob, "build", &rev, &c4, None).await.code(), 409, "a stale subscription");
     let rev2 = s(&resolve(&hub, &hid, &bob, "build").await["feed"]["state"]["rev"]);
+    assert_eq!(delivery(&hub, &hid, &bob, "build", &rev2, &c4, None).await.code(), 409, "a cursor of the older subscription, with a current rev");
     assert_eq!(delivery(&hub, &hid, &bob, "build", &rev2, "not-a-cursor", None).await.code(), 422);
     assert_eq!(delivery(&hub, &hid, &bob, "build", &rev2, "", Some(0)).await.code(), 422);
     assert_eq!(delivery(&hub, &hid, &bob, "nope", &rev2, "", None).await.code(), 404);
@@ -511,6 +534,13 @@ async fn feed_news_on_sync_reaches_subscribers_only() {
     assert_eq!(news_of(&b1, "build"), vec!["dirty"], "{b1}");
     let c1 = sync_feeds(&hub, &carol, "desk", &ccur, 0.5).await;
     assert_eq!(news_of(&c1, "build"), Vec::<String>::new(), "an inspector gets no content hints: {c1}");
+
+    // K6: an own post gives the author's own subscribed account `dirty`
+    let b1c = s(&b1["cursor"]);
+    feed_post(&hub, &hid, &bob, "build", "b-own", "mine").await;
+    let own = sync_feeds(&hub, &bob, "phone", &b1c, 5.0).await;
+    assert_eq!(news_of(&own, "build"), vec!["dirty"], "{own}");
+    let b1 = own;
 
     // carol's own read is personal state: `state`, never `dirty`
     read(&hub, &hid, &carol, "build", json!({})).await;

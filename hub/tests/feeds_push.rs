@@ -233,3 +233,98 @@ async fn unifiedpush_wakes_only_for_new_visible_incoming_posts_of_subscribed_fee
     dispatch(&hub, &sql).await;
     assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "unsubscribing stops pending alerts");
 }
+
+const SUBSCRIPTION: [u8; 32] = [7u8; 32];
+const AUTH: [u8; 16] = [9u8; 16];
+
+fn opened(bytes: &Bytes) -> Value {
+    let private = SecretKey::from_slice(&SUBSCRIPTION).unwrap();
+    let plain = web_push_native::decrypt(bytes.to_vec(), &private, &web_push_native::Auth::from(AUTH)).unwrap();
+    assert!(plain.len() <= 2000);
+    serde_json::from_slice(&plain).unwrap()
+}
+
+/// P3: a feed post is its own Web Push, also when direct mail is waiting in
+/// the same wake; preview on names the feed and the sender and opens the
+/// feed; preview off says nothing of the feed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webpush_feed_notification_is_its_own_push_and_honours_preview() {
+    let pg = TestPg::start();
+    let database = pg.fresh_db("fpweb").await;
+    let data = std::env::temp_dir().join(format!("fpweb-{}", token_hex16()));
+    let hub = hub(&database, &data, &[]).await;
+    let sql = sql_client(&database).await;
+    let hid = Call::new("GET", "/healthz").send(&hub).await.json()["hub_id"].as_str().unwrap().to_string();
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+    let carol = register(&hub, "carol").await;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(receive).with_state(Receiver { received: tx });
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let private = SecretKey::from_slice(&SUBSCRIPTION).unwrap();
+    let p256dh = URL_SAFE_NO_PAD.encode(private.public_key().to_encoded_point(false).as_bytes());
+    for (who, preview) in [(&bob, true), (&carol, false)] {
+        assert_eq!(post(&hub, who, "/api/sync", json!({ "device_id": "web", "wait": 0 })).await.code(), 200);
+        let reg = json!({ "kind": "webpush", "device_id": "web", "endpoint": format!("{base}/{}", who.0), "p256dh": p256dh,
+            "auth": URL_SAFE_NO_PAD.encode(AUTH), "vapid": URL_SAFE_NO_PAD.encode([11u8; 32]), "navigate": "http://localhost:8080",
+            "preview": preview, "feeds": true });
+        assert_eq!(post(&hub, who, "/api/push", reg).await.json(), json!({ "registered": true }));
+    }
+    feed_post(&hub, &hid, &alice, "build", "m0", "backlog").await;
+    subscribe(&hub, &hid, &bob, "build", 0).await;
+    subscribe(&hub, &hid, &carol, "build", 0).await;
+    fanned(&sql).await;
+
+    // direct mail and a feed post in the same wake: two pushes to bob
+    let r = post(&hub, &alice, "/api/send", json!({ "to": bob.0, "id": "dm1", "body": "a direct message", "kind": "message" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    feed_post(&hub, &hid, &alice, "build", "m1", "Ready to ship").await;
+    fanned(&sql).await;
+    dispatch(&hub, &sql).await;
+    let mut got: Vec<(String, Value)> = Vec::new();
+    while let Ok(Some((path, body))) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+        got.push((path, opened(&body)));
+    }
+    let bobs: Vec<&Value> = got.iter().filter(|(p, _)| p == &format!("/{}", bob.0)).map(|(_, v)| v).collect();
+    assert_eq!(bobs.len(), 2, "mail and feed are separate pushes: {got:?}");
+    let feed = bobs.iter().find(|v| v["notification"]["tag"] == json!("hf-build")).expect("a feed notification");
+    assert_eq!(feed["notification"]["title"], json!("#build · alice"));
+    assert_eq!(feed["notification"]["body"], json!("Ready to ship"));
+    assert_eq!(feed["notification"]["navigate"], json!(format!("http://localhost:8080/#/feed/{hid}/build")));
+    assert!(bobs.iter().any(|v| v["notification"]["body"] == json!("a direct message")), "{bobs:?}");
+
+    // preview off: nothing of the feed, no slug, no text
+    let carols: Vec<&Value> = got.iter().filter(|(p, _)| p == &format!("/{}", carol.0)).map(|(_, v)| v).collect();
+    assert_eq!(carols.len(), 1, "{got:?}");
+    let n = &carols[0]["notification"];
+    assert_eq!(n["title"], json!("Hubchat"));
+    assert_eq!(n["body"], json!("New post"));
+    assert_eq!(n["navigate"], json!("http://localhost:8080/"));
+    assert_eq!(n["tag"], json!("hc-new"));
+    let text = carols[0].to_string();
+    assert!(!text.contains("build") && !text.contains("Ready") && !text.contains(&alice.0), "{text}");
+
+    // two posts of one feed before the next wake: "2 new posts"; nothing
+    // repeats what was already announced
+    feed_post(&hub, &hid, &alice, "build", "m2", "two").await;
+    feed_post(&hub, &hid, &alice, "build", "m3", "three").await;
+    fanned(&sql).await;
+    dispatch(&hub, &sql).await;
+    let (path, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    let v = opened(&body);
+    let who = if path == format!("/{}", bob.0) { "bob" } else { "carol" };
+    let (path2, body2) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert_ne!(path, path2);
+    let v2 = opened(&body2);
+    let (vb, vc) = if who == "bob" { (v, v2) } else { (v2, v) };
+    assert_eq!(vb["notification"]["body"], json!("2 new posts"), "{vb}");
+    assert_eq!(vb["notification"]["tag"], json!("hf-build"));
+    assert_eq!(vc["notification"]["body"], json!("2 new posts"), "{vc}");
+    dispatch(&hub, &sql).await;
+    assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "nothing announced twice");
+}
