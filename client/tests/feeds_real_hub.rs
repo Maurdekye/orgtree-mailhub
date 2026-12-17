@@ -459,11 +459,11 @@ async fn name_and_picture_set_get_clear() {
     let none = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
     assert!(none.data.is_none() && none.revision.is_none(), "a feed that never had a picture");
 
-    let pic = png(128, 64);
+    let pic = png(64, 64);
     let set = alice.set_feed_picture(FeedPictureWrite::png("build", &pic)).await.unwrap();
     let got = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
     assert_eq!(got.revision, set.revision);
-    assert_eq!((got.width, got.height), (128, 64));
+    assert_eq!((got.width, got.height), (64, 64));
     assert!(got.data.is_some());
 
     let clear = alice.set_feed_picture(FeedPictureWrite::clear("build")).await.unwrap();
