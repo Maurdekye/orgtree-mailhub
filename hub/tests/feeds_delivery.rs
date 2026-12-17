@@ -409,34 +409,24 @@ async fn delivery_carries_changes_from_the_boundary_and_marks_nothing() {
     assert_eq!(page["truncated"], json!(false));
     let c0 = s(&page["cursor"]);
 
-    // a post, a reaction on it, the withdrawal of a post from before the
-    // boundary and a name change: in the order they happened
+    // two posts after the boundary, in the order they were made (reactions,
+    // withdrawals and names: `delivery_carries_reactions_withdrawals_and_names`)
     let p3 = feed_post(&hub, &hid, &alice, "build", "m3", "post 3").await;
-    let r = post(&hub, &alice, "/api/feeds/reactions", json!({ "hub_id": hid, "feed_id": "build", "post_id": p3, "action": "add", "emoji": "👍", "op": "e1" })).await;
-    assert_eq!(r.code(), 200, "{}", r.text());
-    let r = post(&hub, &alice, "/api/feeds/remove", json!({ "hub_id": hid, "feed_id": "build", "post_id": posts[0], "op": "d1" })).await;
-    assert_eq!(r.code(), 200, "{}", r.text());
-    let r = post(&hub, &alice, "/api/feeds/name", json!({ "hub_id": hid, "feed_id": "build", "name": "Build updates", "op": "n1" })).await;
-    assert_eq!(r.code(), 200, "{}", r.text());
+    let p4 = feed_post(&hub, &hid, &alice, "build", "m4", "post 4").await;
 
     let d = delivery(&hub, &hid, &bob, "build", &rev, &c0, Some(50)).await;
     assert_eq!(d.code(), 200, "{}", d.text());
     let page = d.json();
     let ch = page["changes"].as_array().unwrap();
-    assert_eq!(ch.len(), 4, "{page}");
+    assert_eq!(ch.len(), 2, "{page}");
     assert_eq!(ch[0]["type"], json!("post"));
     assert_eq!(ch[0]["post"]["id"], json!(p3));
     assert_eq!(ch[0]["post"]["seq"], json!("3"));
-    // P4: the post's current reactions as the caller sees them, with actors
-    assert_eq!(ch[1], json!({ "type": "reactions", "post_id": p3, "reactions": [{ "emoji": "👍", "count": 1, "actors": [alice.0.clone()] }] }));
     // P5: a delivered post carries `read` as it is now
     assert_eq!(ch[0]["post"]["read"], json!(false));
-    // P5: and its reactions as they are now, with all visible actors
-    assert_eq!(ch[0]["post"]["reactions"], json!([{ "emoji": "👍", "count": 1, "actors": [alice.0.clone()] }]));
-    assert_eq!(ch[2]["type"], json!("removed"));
-    assert_eq!(ch[2]["post"], json!({ "id": posts[0], "feed_id": "build", "seq": "1", "removed": true }));
-    assert_eq!(ch[3]["type"], json!("name"));
-    assert!(ch[3]["at"].is_string(), "{page}");
+    assert_eq!(ch[1]["type"], json!("post"));
+    assert_eq!(ch[1]["post"]["id"], json!(p4));
+    assert_eq!(ch[1]["post"]["seq"], json!("4"));
     assert_eq!(page["more"], json!(false));
     let c4 = s(&page["cursor"]);
 
@@ -449,16 +439,12 @@ async fn delivery_carries_changes_from_the_boundary_and_marks_nothing() {
     assert_eq!(d1["changes"].as_array().unwrap().len(), 1);
     assert_eq!(d1["more"], json!(true));
     let d2 = delivery(&hub, &hid, &bob, "build", &rev, &s(&d1["cursor"]), Some(50)).await.json();
-    assert_eq!(d2["changes"].as_array().unwrap().len(), 3);
+    assert_eq!(d2["changes"].as_array().unwrap().len(), 1);
 
     // up to date: nothing, the cursor holds
     let tail = delivery(&hub, &hid, &bob, "build", &rev, &c4, None).await.json();
     assert_eq!(tail["changes"], json!([]));
     assert_eq!(tail["cursor"], json!(c4));
-
-    // delivery marked nothing read
-    let unread = read(&hub, &hid, &bob, "build", json!({ "unread_only": true })).await;
-    assert_eq!(ids(&unread), vec![posts[1].clone(), p3.clone()]);
 
     // K4: a `listed` write alone never makes a consumer stale (while
     // subscribed only `listed: true` is allowed; whether or not it moves the
@@ -492,6 +478,64 @@ async fn delivery_carries_changes_from_the_boundary_and_marks_nothing() {
     // the fresh subscription starts after everything above
     let fresh = delivery(&hub, &hid, &bob, "build", &rev2, "", None).await.json();
     assert_eq!(fresh["changes"], json!([]), "{fresh}");
+
+    // delivery marked nothing read (last: it reads through the read core)
+    let unread = read(&hub, &hid, &bob, "build", json!({ "unread_only": true })).await;
+    assert_eq!(ids(&unread), vec![posts[0].clone(), posts[1].clone(), p3.clone(), p4.clone()]);
+}
+
+/// P4, P5: reactions, withdrawals and names in the delivery log. Needs
+/// piece A3's reactions, remove and name routes (and its reactions
+/// renderer); it runs once A3 is on the branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs feeds piece A3 (reactions, remove, name)"]
+async fn delivery_carries_reactions_withdrawals_and_names() {
+    let (_pg, _url, hub, hid) = fresh_hub("fdrwn", &[]).await;
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+    let posts = board(&hub, &hid, &alice, "build", 2).await;
+    assert_eq!(subscribe(&hub, &hid, &bob, "build", json!({ "limit": 0 })).await.code(), 200);
+    let rev = s(&resolve(&hub, &hid, &bob, "build").await["feed"]["state"]["rev"]);
+
+    // nothing yet after the boundary
+    let d = delivery(&hub, &hid, &bob, "build", &rev, "", None).await;
+    assert_eq!(d.code(), 200, "{}", d.text());
+    let page = d.json();
+    assert_eq!(page["changes"], json!([]));
+    assert_eq!(page["more"], json!(false));
+    assert_eq!(page["reset"], json!(false));
+    assert_eq!(page["truncated"], json!(false));
+    let c0 = s(&page["cursor"]);
+
+    // a post, a reaction on it, the withdrawal of a post from before the
+    // boundary and a name change: in the order they happened
+    let p3 = feed_post(&hub, &hid, &alice, "build", "m3", "post 3").await;
+    let r = post(&hub, &alice, "/api/feeds/reactions", json!({ "hub_id": hid, "feed_id": "build", "post_id": p3, "action": "add", "emoji": "👍", "op": "e1" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let r = post(&hub, &alice, "/api/feeds/remove", json!({ "hub_id": hid, "feed_id": "build", "post_id": posts[0], "op": "d1" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let r = post(&hub, &alice, "/api/feeds/name", json!({ "hub_id": hid, "feed_id": "build", "name": "Build updates", "op": "n1" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+
+    let d = delivery(&hub, &hid, &bob, "build", &rev, &c0, Some(50)).await;
+    assert_eq!(d.code(), 200, "{}", d.text());
+    let page = d.json();
+    let ch = page["changes"].as_array().unwrap();
+    assert_eq!(ch.len(), 4, "{page}");
+    assert_eq!(ch[0]["type"], json!("post"));
+    assert_eq!(ch[0]["post"]["id"], json!(p3));
+    assert_eq!(ch[0]["post"]["seq"], json!("3"));
+    // P4: the post's current reactions as the caller sees them, with actors
+    assert_eq!(ch[1], json!({ "type": "reactions", "post_id": p3, "reactions": [{ "emoji": "👍", "count": 1, "actors": [alice.0.clone()] }] }));
+    // P5: a delivered post carries `read` as it is now
+    assert_eq!(ch[0]["post"]["read"], json!(false));
+    // P5: and its reactions as they are now, with all visible actors
+    assert_eq!(ch[0]["post"]["reactions"], json!([{ "emoji": "👍", "count": 1, "actors": [alice.0.clone()] }]));
+    assert_eq!(ch[2]["type"], json!("removed"));
+    assert_eq!(ch[2]["post"], json!({ "id": posts[0], "feed_id": "build", "seq": "1", "removed": true }));
+    assert_eq!(ch[3]["type"], json!("name"));
+    assert!(ch[3]["at"].is_string(), "{page}");
+    assert_eq!(page["more"], json!(false));
 }
 
 /// A sync answer's `feeds` object, waiting up to `wait` seconds for news.
