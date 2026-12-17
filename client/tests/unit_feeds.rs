@@ -535,19 +535,63 @@ async fn picture_set_get_clear() {
     let none = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
     assert!(none.data.is_none() && none.revision.is_none() && none.width == 0);
 
-    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-    png.extend_from_slice(&128u32.to_be_bytes());
-    png.extend_from_slice(&64u32.to_be_bytes());
-    png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let png = encode_png(64, 64, png::ColorType::Rgba, png::BitDepth::Eight, false);
     let set = alice.set_feed_picture(FeedPictureWrite::png("build", &png)).await.unwrap();
     let got = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
     assert_eq!(got.revision, set.revision);
-    assert_eq!((got.width, got.height, got.bytes), (128, 64, png.len() as u64));
+    assert_eq!((got.width, got.height, got.bytes), (64, 64, png.len() as u64));
 
     alice.set_feed_picture(FeedPictureWrite::clear("build")).await.unwrap();
     let cleared = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
     assert!(cleared.data.is_none());
     assert!(cleared.at.is_some(), "a clear keeps its time");
+}
+
+fn encode_png(width: u32, height: u32, color: png::ColorType, depth: png::BitDepth, text: bool) -> Vec<u8> {
+    let channels = match color {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        _ => 1,
+    };
+    let per = if depth == png::BitDepth::Sixteen { 2 } else { 1 };
+    let mut bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut bytes, width, height);
+        enc.set_color(color);
+        enc.set_depth(depth);
+        if text {
+            enc.add_text_chunk("Software".into(), "an editor".into()).unwrap();
+        }
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![90u8; (width * height * channels * per) as usize]).unwrap();
+    }
+    bytes
+}
+
+#[tokio::test]
+async fn k51_the_mock_accepts_only_what_the_hubs_picture_validator_accepts() {
+    let hub = MockHub::start().await;
+    let (alice, _) = client(&hub, "alice").await;
+    alice.send_feed(FeedSendRequest::new("build", "x").create_if_missing(None)).await.unwrap();
+    let good = encode_png(64, 64, png::ColorType::Rgba, png::BitDepth::Eight, false);
+    alice.set_feed_picture(FeedPictureWrite::png("build", &good)).await.expect("a square 8-bit RGBA PNG");
+    let rgb = encode_png(32, 32, png::ColorType::Rgb, png::BitDepth::Eight, false);
+    alice.set_feed_picture(FeedPictureWrite::png("build", &rgb)).await.expect("a square 8-bit RGB PNG");
+    let refused = [
+        ("not square", encode_png(128, 64, png::ColorType::Rgba, png::BitDepth::Eight, false)),
+        ("over 512", encode_png(513, 513, png::ColorType::Rgb, png::BitDepth::Eight, false)),
+        ("a text chunk", encode_png(64, 64, png::ColorType::Rgba, png::BitDepth::Eight, true)),
+        ("16-bit", encode_png(16, 16, png::ColorType::Rgba, png::BitDepth::Sixteen, false)),
+        ("grey levels", encode_png(16, 16, png::ColorType::Grayscale, png::BitDepth::Eight, false)),
+        ("not a PNG", b"GIF89a not a png at all".to_vec()),
+    ];
+    for (why, data) in refused {
+        let e = alice.set_feed_picture(FeedPictureWrite::png("build", &data)).await.unwrap_err();
+        let r = feed_refusal(&e);
+        assert_eq!((r.status, r.kind), (422, FeedErrorKind::Invalid), "{why}: {r:?}");
+        assert_eq!(r.code, "feed_invalid", "{why}");
+    }
 }
 
 #[tokio::test]
