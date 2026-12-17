@@ -21,6 +21,18 @@ use crate::transfers::UploadSource;
 use crate::types::*;
 
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The slowest link a whole-file upload is planned for: 256 KiB/s (about 2 Mbit/s).
+const UPLOAD_MIN_RATE: u64 = 256 * 1024;
+
+/// Time limit of one whole-file feed upload: the fixed floor (or the request timeout,
+/// if longer) plus the time `total` bytes take at [`UPLOAD_MIN_RATE`]. A feed file goes
+/// in ONE request (unlike a parted mail upload), so the limit must grow with the size:
+/// 1 GiB gets about 70 minutes.
+fn upload_timeout(total: u64, request_timeout: std::time::Duration) -> std::time::Duration {
+    UPLOAD_TIMEOUT
+        .max(request_timeout)
+        .saturating_add(std::time::Duration::from_secs(total / UPLOAD_MIN_RATE))
+}
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidInput(msg.into())
@@ -445,7 +457,7 @@ impl HubClient {
                     .post(self.address().join(&with_query("/api/feeds/files", &q)))
                     .header("X-Org-Auth", header)
                     .header("Content-Type", "application/octet-stream")
-                    .timeout(UPLOAD_TIMEOUT.max(self.request_timeout));
+                    .timeout(upload_timeout(total, self.request_timeout));
                 let http = match source {
                     UploadSource::Bytes(b) => http.body(b),
                     #[cfg(not(target_arch = "wasm32"))]
