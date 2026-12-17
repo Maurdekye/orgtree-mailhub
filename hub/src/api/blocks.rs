@@ -59,8 +59,9 @@ pub async fn set(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // v2.11.0: both sides' views of their subscribed feeds changed (LAST)
     let refreshed = if changed { crate::feeds::news::refresh(&tx, &[me.as_str(), address.as_str()]).await? } else { Vec::new() };
     tx.commit().await?;
-    crate::feeds::news::wake(hub, refreshed.iter().map(String::as_str));
     let list = hub.blocks.reload(&c, &me).await?;
+    // after the reload: a woken client's feed view is built from the mirror
+    crate::feeds::news::wake(hub, refreshed.iter().map(String::as_str));
     // both sides' prints moved: their devices in use hear it now
     hub.presence.wake_sync([me.as_str(), address.as_str()]);
     ok(json!({ "blocked": list }))
