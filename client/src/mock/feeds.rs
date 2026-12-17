@@ -343,6 +343,16 @@ impl FeedsState {
         }
     }
 
+    /// Contract A6: changes queued from an ended subscription are dropped. The entries
+    /// stay as placeholders so that news cursors (`N<n>`, positions) keep their meaning.
+    fn drop_dirty_news(&mut self, slug: &str, feed: &str) {
+        for c in self.news.get_mut(slug).into_iter().flatten() {
+            if c["feed_id"] == feed && c["type"] == "dirty" {
+                *c = Value::Null;
+            }
+        }
+    }
+
     fn state_news(&mut self, slug: &str, feed: &str) {
         self.news
             .entry(slug.to_string())
@@ -971,6 +981,7 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
     if listed == Some(false) && mode != Some("off") && a.subscribed {
         return Err(invalid("listed false only for an account that ends up off (K28)"));
     }
+    let ended = mode == Some("off") && a.subscribed;
     if mode == Some("off") {
         a.subscribed = false;
         a.start = None;
@@ -986,6 +997,9 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
         "rev": a.rev.to_string(),
         "duplicate": false,
     });
+    if ended {
+        st.drop_dirty_news(me, &feed);
+    }
     st.state_news(me, &feed);
     st.keep(me, "state", &op, args, &out);
     Ok(out)
@@ -1456,6 +1470,10 @@ pub(crate) fn news(st: &mut FeedsState, slug: &str, cursor: &str) -> Result<Valu
         .and_then(|n| n.parse().ok())
         .filter(|n| *n <= log_len)
         .ok_or_else(|| (StatusCode::UNPROCESSABLE_ENTITY, json!({"detail": "invalid feeds cursor"})))?;
-    let changes: Vec<Value> = st.news.get(slug).map(|l| l[from..].to_vec()).unwrap_or_default();
+    let changes: Vec<Value> = st
+        .news
+        .get(slug)
+        .map(|l| l[from..].iter().filter(|c| !c.is_null()).cloned().collect())
+        .unwrap_or_default();
     Ok(json!({"cursor": format!("N{log_len}"), "changes": changes, "more": false, "reset": false}))
 }
