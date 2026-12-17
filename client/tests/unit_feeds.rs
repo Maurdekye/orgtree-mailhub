@@ -1,0 +1,583 @@
+//! Feed methods, sessions and errors of `HubClient` against the in-process mock hub
+//! (`mock-hub`): what goes on the wire, local refusals, and the contract's own
+//! counting examples (feeds-client-contract.md A3 "Skip to older unread posts" and
+//! "Unread only").
+
+#![cfg(all(feature = "mock-hub", not(target_arch = "wasm32")))]
+
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use mailhub_client::mock::{MockHub, MOCK_HUB_ID};
+use mailhub_client::{
+    Auth, Error, FeedBodyRequest, FeedDeliveryChange, FeedDeliveryRequest, FeedDownloadRequest,
+    FeedErrorKind, FeedListRequest, FeedMarkReadRequest, FeedMode, FeedNameRequest,
+    FeedNewsKind, FeedPictureRequest, FeedPictureWrite, FeedReactionAction, FeedReactionRequest,
+    FeedReadRequest, FeedReadRun, FeedReadStateRequest, FeedRemoveRequest, FeedResolveRequest, FeedSendRequest, FeedStateRequest,
+    FeedSubscribeRequest, FeedSubscribersRequest, FeedUploadRequest, HubClient, Identity,
+    PollConfig, PushRegistration, PushRemoval, Refusal, RegisterRequest, StreamConfig,
+    SyncConfig, UploadSource,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+async fn client(hub: &MockHub, label: &str) -> (HubClient, Identity) {
+    let id = Identity::generate(label, None).unwrap();
+    let c = HubClient::builder(hub.url())
+        .unwrap()
+        .auth(Auth::Shared(id.clone()))
+        .stream_config(StreamConfig::default().time_divisor(1000))
+        .build()
+        .unwrap();
+    c.register(RegisterRequest::new(label)).await.unwrap();
+    (c, id)
+}
+
+fn feed_refusal(e: &Error) -> &mailhub_client::FeedRefusal {
+    match e {
+        Error::Refused(Refusal::Feed(f)) => f,
+        other => panic!("expected a feed refusal, got {other:?}"),
+    }
+}
+
+/// Ten posts by alice in `build`; returns (alice, bob).
+async fn ten_posts(hub: &MockHub) -> (HubClient, HubClient) {
+    let (alice, _) = client(hub, "alice").await;
+    let (bob, _) = client(hub, "bob").await;
+    alice
+        .send_feed(FeedSendRequest::new("build", "post 1").create_if_missing(Some("Build updates".into())))
+        .await
+        .unwrap();
+    for i in 2..=10 {
+        alice.send_feed(FeedSendRequest::new("build", format!("post {i}"))).await.unwrap();
+    }
+    (alice, bob)
+}
+
+fn seqs(page: &mailhub_client::FeedReadPage) -> Vec<u64> {
+    page.posts.iter().map(|p| p.seq).collect()
+}
+
+#[tokio::test]
+async fn feed_methods_refuse_locally_on_a_hub_without_feeds() {
+    let hub = MockHub::start().await;
+    let (c, _) = client(&hub, "alice").await;
+    hub.set_features(&["sync", "threads", "unifiedpush"]);
+    c.refresh_capabilities().await.unwrap();
+
+    let calls: Vec<Error> = vec![
+        c.list_feeds(FeedListRequest::new()).await.unwrap_err(),
+        c.resolve_feed(FeedResolveRequest::new("build")).await.unwrap_err(),
+        c.send_feed(FeedSendRequest::new("build", "hi")).await.unwrap_err(),
+        c.read_feed(FeedReadRequest::new("build")).await.unwrap_err(),
+        c.subscribe_feed(FeedSubscribeRequest::new("build")).await.unwrap_err(),
+        c.mark_feed_read(FeedMarkReadRequest::through("build", 1)).await.unwrap_err(),
+        c.feed_picture(FeedPictureRequest::new("build")).await.unwrap_err(),
+        c.register_push(PushRegistration::unifiedpush("desk", "https://p.example/x", "k", "a").feeds(true))
+            .await
+            .unwrap_err(),
+    ];
+    for e in &calls {
+        assert!(matches!(e, Error::UnsupportedFeature { feature: "feeds", .. }), "{e:?}");
+    }
+    assert!(hub.feed_requests().is_empty(), "nothing is sent to an older hub");
+}
+
+#[tokio::test]
+async fn local_validation_sends_nothing() {
+    let hub = MockHub::start().await;
+    let (c, _) = client(&hub, "alice").await;
+    let bad = [
+        c.send_feed(FeedSendRequest::new("Build", "hi")).await.unwrap_err(),
+        c.send_feed(FeedSendRequest::empty("build")).await.unwrap_err(),
+        c.send_feed(FeedSendRequest::new("build", "a\0b")).await.unwrap_err(),
+        c.send_feed(FeedSendRequest::new("build", "hi").op("bad op")).await.unwrap_err(),
+        c.read_feed(FeedReadRequest::new("build").limit(0)).await.unwrap_err(),
+        c.mark_feed_read(FeedMarkReadRequest::new("build")).await.unwrap_err(),
+        c.mark_feed_read(FeedMarkReadRequest::ids("build", (0..101).map(|i| format!("p{i}")))).await.unwrap_err(),
+        c.set_feed_state(FeedStateRequest::new("build").mode(FeedMode::Subscribe)).await.unwrap_err(),
+        c.set_feed_state(FeedStateRequest::new("build").listed(false)).await.unwrap_err(),
+        c.set_feed_state(FeedStateRequest::new("build")).await.unwrap_err(),
+    ];
+    for e in &bad {
+        assert!(matches!(e, Error::InvalidInput(_)), "{e:?}");
+    }
+    assert!(hub.feed_requests().is_empty());
+}
+
+#[tokio::test]
+async fn hub_id_is_filled_from_healthz_and_a_different_hub_is_refused() {
+    let hub = MockHub::start().await;
+    let (c, _) = client(&hub, "alice").await;
+    c.send_feed(FeedSendRequest::new("build", "hi").create_if_missing(None)).await.unwrap();
+    let reqs = hub.feed_requests();
+    assert_eq!(reqs[0].path, "/api/feeds/send");
+    assert_eq!(reqs[0].params["hub_id"], json!(MOCK_HUB_ID));
+
+    let n = hub.feed_requests().len();
+    let e = c
+        .resolve_feed(FeedResolveRequest::new("build").hub_id("another-hub"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::HubIdMismatch { expected, actual } if expected == "another-hub" && actual == MOCK_HUB_ID),
+        "{e:?}"
+    );
+    assert_eq!(hub.feed_requests().len(), n, "a mismatched hub id sends nothing");
+    c.resolve_feed(FeedResolveRequest::new("build").hub_id(MOCK_HUB_ID)).await.unwrap();
+}
+
+#[tokio::test]
+async fn send_create_resolve_name_list_and_unread_receipts() {
+    let hub = MockHub::start().await;
+    let (alice, _) = client(&hub, "alice").await;
+    let (bob, _) = client(&hub, "bob").await;
+
+    let missing = alice.send_feed(FeedSendRequest::new("build", "hi")).await.unwrap_err();
+    assert_eq!(feed_refusal(&missing).kind, FeedErrorKind::NotFound, "a mistyped name creates nothing");
+
+    let first = alice
+        .send_feed(FeedSendRequest::new("build", "Starting").create_if_missing(Some("Build updates".into())).op("m1"))
+        .await
+        .unwrap();
+    assert!(first.created && first.seq == 1);
+    assert_eq!(first.unread, Some(0));
+    let again = alice
+        .send_feed(FeedSendRequest::new("build", "Starting").create_if_missing(Some("Build updates".into())).op("m1"))
+        .await
+        .unwrap();
+    assert!(again.duplicate, "resending the same op replays the receipt");
+    assert_eq!(again.post_id, first.post_id);
+    let clash = alice
+        .send_feed(FeedSendRequest::new("build", "Other").op("m1"))
+        .await
+        .unwrap_err();
+    assert_eq!(feed_refusal(&clash).reason.as_deref(), Some("operation"));
+
+    alice.send_feed(FeedSendRequest::new("build", "Ready")).await.unwrap();
+    let sent = bob.send_feed(FeedSendRequest::new("build", "Hello")).await.unwrap();
+    assert_eq!(sent.unread, Some(2), "an inspecting sender learns its unread count");
+
+    let head = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap();
+    assert_eq!(head.head, 3);
+    assert_eq!(head.feed.name.as_deref(), Some("Build updates"));
+    assert_eq!(head.feed.state.mode, FeedMode::Off);
+
+    let named = bob.set_feed_name(FeedNameRequest::clear("build")).await.unwrap();
+    assert_eq!(named.name, None);
+    let reqs = hub.feed_requests();
+    assert_eq!(reqs.last().unwrap().params["name"], Value::Null, "the clear goes as an explicit null");
+
+    alice.send_feed(FeedSendRequest::new("shop-app", "x").create_if_missing(None)).await.unwrap();
+    let all = bob.list_feeds(FeedListRequest::new()).await.unwrap();
+    assert_eq!(all.items.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["build", "shop-app"]);
+    let mine = bob.list_feeds(FeedListRequest::new().mine(true)).await.unwrap();
+    assert!(mine.items.is_empty());
+    let q = bob.list_feeds(FeedListRequest::new().query("sh").limit(1)).await.unwrap();
+    assert_eq!(q.items.len(), 1);
+    let list_req = hub.feed_requests().into_iter().rev().find(|r| r.path == "/api/feeds").unwrap();
+    assert_eq!(list_req.params["q"], json!("sh"));
+    assert!(list_req.params.get("mine").is_none(), "mine false is not sent (K8)");
+}
+
+#[tokio::test]
+async fn send_with_return_unread_marks_what_it_returns() {
+    let hub = MockHub::start().await;
+    let (_alice, bob) = ten_posts(&hub).await;
+    hub.set_max_feed_history(Some(4));
+    bob.refresh_capabilities().await.unwrap();
+    let sent = bob.send_feed(FeedSendRequest::new("build", "me too").return_unread(true)).await.unwrap();
+    let posts = sent.posts.as_ref().unwrap();
+    assert_eq!(posts.iter().map(|p| p.seq).collect::<Vec<_>>(), [7, 8, 9, 10], "newest up to the maximum, oldest first");
+    assert!(posts.iter().all(|p| p.read == Some(false)));
+    assert_eq!((sent.more_unread, sent.more, sent.unread), (Some(6), Some(6), None));
+    let again = bob.send_feed(FeedSendRequest::new("build", "again")).await.unwrap();
+    assert_eq!(again.unread, Some(6), "exactly the returned posts were marked");
+}
+
+#[tokio::test]
+async fn read_marks_returns_flags_and_replays_with_the_same_key() {
+    let hub = MockHub::start().await;
+    let (_alice, bob) = ten_posts(&hub).await;
+    let req = FeedReadRequest::new("build").limit(3);
+    let key = req.idempotency_key.clone();
+    let page = bob.read_feed(req.clone()).await.unwrap();
+    assert_eq!(seqs(&page), [8, 9, 10]);
+    assert!(page.posts.iter().all(|p| p.read == Some(false)));
+    assert_eq!((page.more, page.more_unread), (7, 7));
+    assert_eq!(page.before_cursor.as_deref(), Some("B8"));
+    assert!(page.newer.is_none(), "newer counts only on a positioned read");
+
+    let rec = hub.feed_requests().into_iter().rev().find(|r| r.path == "/api/feeds/read").unwrap();
+    assert_eq!(rec.idempotency_key.as_deref(), Some(key.as_str()));
+    assert!(rec.params.get("idempotency_key").is_none());
+
+    let replay = bob.read_feed(req).await.unwrap();
+    assert_eq!(replay, page, "resending the same request replays the original selection");
+
+    let next = bob.read_feed(FeedReadRequest::new("build").limit(3)).await.unwrap();
+    assert!(next.posts.iter().all(|p| p.read == Some(true)), "a fresh read sees them as read");
+    let older = bob
+        .read_feed(FeedReadRequest::new("build").cursor(page.before_cursor.clone().unwrap()).limit(3))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&older), [5, 6, 7]);
+    assert_eq!((older.newer, older.newer_unread), (Some(3), Some(0)));
+}
+
+#[tokio::test]
+async fn contract_example_skip_to_older_unread_posts() {
+    let hub = MockHub::start().await;
+    let (_alice, bob) = ten_posts(&hub).await;
+    // Posts 7 and 8 read; the first page shows 9 and 10.
+    bob.mark_feed_read(FeedMarkReadRequest::ids("build", ["p7", "p8"])).await.unwrap();
+    let page = bob.read_feed(FeedReadRequest::new("build").limit(2)).await.unwrap();
+    assert_eq!(seqs(&page), [9, 10]);
+    assert_eq!((page.more, page.more_unread), (8, 6));
+    assert_eq!(page.before_cursor.as_deref(), Some("B9"));
+    assert_eq!(page.unread_cursor.as_deref(), Some("U6"), "post 8 is read, the nearest older unread is 6");
+
+    let jump = bob
+        .read_feed(FeedReadRequest::new("build").cursor("U6").limit(3))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&jump), [4, 5, 6]);
+    assert_eq!((jump.newer, jump.newer_unread), (Some(4), Some(0)));
+    assert_eq!((jump.more, jump.more_unread), (3, 3));
+    assert!(jump.unread_cursor.is_none(), "post 3 is unread: only the normal continuation");
+
+    let sub = bob.subscribe_feed(FeedSubscribeRequest::new("build").unread_only(false).limit(2)).await.unwrap();
+    assert!(sub.unread_cursor.is_none() && sub.newer.is_none(), "subscribe never returns them");
+}
+
+#[tokio::test]
+async fn contract_example_unread_only() {
+    let hub = MockHub::start().await;
+    let (_alice, bob) = ten_posts(&hub).await;
+    // Only 4, 8 and 10 unread out of ten.
+    bob.mark_feed_read(FeedMarkReadRequest::ids("build", ["p1", "p2", "p3", "p5", "p6", "p7", "p9"]))
+        .await
+        .unwrap();
+    let first = bob
+        .read_feed(FeedReadRequest::new("build").unread_only(true).limit(2))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&first), [8, 10]);
+    assert_eq!((first.more, first.more_unread), (7, 1));
+    let cursor = first.before_cursor.clone().expect("a cursor");
+    let next = bob
+        .read_feed(FeedReadRequest::new("build").unread_only(true).cursor(cursor).limit(2))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&next), [4]);
+    assert_eq!((next.more, next.more_unread), (3, 0));
+    assert_eq!((next.newer, next.newer_unread), (Some(6), Some(0)));
+    let none = bob
+        .read_feed(FeedReadRequest::new("build").unread_only(true))
+        .await
+        .unwrap();
+    assert!(none.posts.is_empty() && none.more == 0 && none.more_unread == 0 && none.before_cursor.is_none());
+}
+
+#[tokio::test]
+async fn p7_read_state_restarts_when_marks_change_between_pages() {
+    let hub = MockHub::start().await;
+    let (alice, _) = client(&hub, "alice").await;
+    let bob_id = Identity::generate("bob", None).unwrap();
+    let device = |hub: &MockHub| {
+        HubClient::builder(hub.url())
+            .unwrap()
+            .auth(Auth::Shared(bob_id.clone()))
+            .build()
+            .unwrap()
+    };
+    let (bob, bob2) = (device(&hub), device(&hub));
+    bob.register(RegisterRequest::new("bob")).await.unwrap();
+    alice.send_feed(FeedSendRequest::new("build", "1").create_if_missing(None)).await.unwrap();
+    for i in 2..=14 {
+        alice.send_feed(FeedSendRequest::new("build", i.to_string())).await.unwrap();
+    }
+    bob.mark_feed_read(FeedMarkReadRequest::through("build", 4)).await.unwrap();
+    bob.mark_feed_read(FeedMarkReadRequest::ids("build", ["p9", "p10", "p13", "p14"])).await.unwrap();
+
+    let first = bob.feed_read_state(FeedReadStateRequest::new("build").limit(1)).await.unwrap();
+    assert_eq!(first.read_through, 4);
+    assert_eq!(first.runs, [FeedReadRun { first: 9, last: 10 }]);
+    let after = first.next.clone().expect("more runs");
+
+    bob2.mark_feed_read(FeedMarkReadRequest::ids("build", ["p5", "p6", "p7", "p8"])).await.unwrap();
+    let e = bob
+        .feed_read_state(FeedReadStateRequest::new("build").after(after).limit(1))
+        .await
+        .unwrap_err();
+    let f = feed_refusal(&e);
+    assert_eq!((f.status, f.reason.as_deref()), (409, Some("revision")));
+
+    let again = bob.feed_read_state(FeedReadStateRequest::new("build").limit(1)).await.unwrap();
+    assert_eq!(again.read_through, 10);
+    assert_eq!(again.runs, [FeedReadRun { first: 13, last: 14 }], "11 and 12 are still unread");
+    assert!(again.next.is_none());
+    assert!(again.read_rev > first.read_rev);
+}
+
+#[tokio::test]
+async fn subscribe_delivery_reactions_state_and_news() {
+    let hub = MockHub::start().await;
+    let (alice, bob) = ten_posts(&hub).await;
+
+    let mut sync = bob.sync_stream(SyncConfig::new("desk").wait_secs(0).feeds_cursor(Some(String::new())));
+    let snap = sync.next_batch().await.unwrap();
+    assert!(snap.feeds.as_ref().unwrap().changes.is_empty());
+    let news_cursor = sync.feeds_cursor().unwrap().to_string();
+
+    let sub = bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(3)).await.unwrap();
+    assert_eq!(seqs(&sub), [8, 9, 10], "a plain subscribe returns unread posts (A8)");
+    assert_eq!((sub.more, sub.more_unread), (7, 7));
+    assert_eq!(sub.before_cursor.as_deref(), Some("B8"));
+    let rec = hub.feed_requests().into_iter().rev().find(|r| r.path == "/api/feeds/subscribe").unwrap();
+    assert_eq!(rec.params, json!({"hub_id": MOCK_HUB_ID, "feed_id": "build", "limit": 3}));
+    assert!(rec.idempotency_key.is_some());
+
+    let head = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap();
+    assert_eq!(head.feed.state.mode, FeedMode::Subscribe);
+    assert_eq!(head.feed.state.start, Some(10));
+    let rev = head.feed.state.rev;
+
+    let p11 = alice.send_feed(FeedSendRequest::new("build", "eleven")).await.unwrap();
+    alice
+        .react_feed(FeedReactionRequest::new("build", p11.post_id.clone(), FeedReactionAction::Add, "👍"))
+        .await
+        .unwrap();
+    let news = sync.next_batch().await.unwrap();
+    let kinds: Vec<FeedNewsKind> = news.feeds.as_ref().unwrap().changes.iter().map(|c| c.kind).collect();
+    assert!(kinds.contains(&FeedNewsKind::Dirty), "{kinds:?}");
+    assert_ne!(sync.feeds_cursor().unwrap(), news_cursor, "the session advanced its feed cursor");
+
+    let page = bob.feed_delivery(FeedDeliveryRequest::new("build", rev, "")).await.unwrap();
+    assert!(matches!(&page.changes[0], FeedDeliveryChange::Post { post } if post.seq == 11 && post.read == Some(false)));
+    match &page.changes[1] {
+        FeedDeliveryChange::Reactions { post_id, reactions } => {
+            assert_eq!(*post_id, p11.post_id);
+            let r = reactions.as_ref().unwrap();
+            assert_eq!(r[0].emoji, "👍");
+            assert_eq!(r[0].count, 1);
+            assert_eq!(r[0].actors.as_ref().unwrap().len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!page.more && !page.reset && !page.truncated);
+    let later = bob.feed_delivery(FeedDeliveryRequest::new("build", rev, page.cursor.clone())).await.unwrap();
+    assert!(later.changes.is_empty());
+    let after = bob.read_feed(FeedReadRequest::new("build").limit(1)).await.unwrap();
+    assert_eq!(after.posts[0].read, Some(false), "delivery marks nothing read");
+
+    let listed = bob.set_feed_state(FeedStateRequest::new("build").listed(true)).await.unwrap();
+    bob.feed_delivery(FeedDeliveryRequest::new("build", listed.rev, page.cursor.clone()))
+        .await
+        .expect("a listing change alone never makes the consumer stale (K4)");
+
+    let subs = alice.feed_subscribers(FeedSubscribersRequest::new("build")).await.unwrap();
+    assert_eq!(subs.count, 1);
+
+    let stale = bob.set_feed_state(FeedStateRequest::unsubscribe("build").if_rev(rev)).await.unwrap_err();
+    let f = feed_refusal(&stale);
+    assert_eq!((f.kind, f.reason.as_deref()), (FeedErrorKind::Conflict, Some("revision")));
+    assert_eq!(f.rev.as_deref(), Some(listed.rev.to_string().as_str()));
+    let off = bob.set_feed_state(FeedStateRequest::unsubscribe("build").if_rev(listed.rev)).await.unwrap();
+    assert_eq!(off.mode, FeedMode::Off);
+    let gone = bob.feed_delivery(FeedDeliveryRequest::new("build", off.rev, "")).await.unwrap_err();
+    assert_eq!(feed_refusal(&gone).kind, FeedErrorKind::Conflict);
+
+    let rm = alice.remove_feed_post(FeedRemoveRequest::new("build", p11.post_id.clone())).await.unwrap();
+    assert!(rm.removed);
+    let not_mine = bob.remove_feed_post(FeedRemoveRequest::new("build", "p1")).await.unwrap_err();
+    assert_eq!(feed_refusal(&not_mine).kind, FeedErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn unset_feed_cursors_send_exactly_todays_requests() {
+    let hub = MockHub::start().await;
+    let (c, id) = client(&hub, "alice").await;
+    let mut sync = c.sync_stream(SyncConfig::new("desk").wait_secs(0));
+    let batch = sync.next_batch().await.unwrap();
+    assert!(batch.feeds.is_none());
+    assert!(hub.sync_bodies().iter().all(|b| b.get("feeds").is_none()));
+    let mut poll = c.poll_stream(PollConfig::new().wait_secs(0));
+    let pb = poll.next_batch().await.unwrap();
+    assert!(pb.feeds.is_none());
+    assert!(hub.poll_bodies().iter().all(|b| b.get("feeds").is_none()));
+
+    // A hub without `feeds`: a configured cursor is left out quietly (K11).
+    hub.set_features(&["sync", "threads"]);
+    c.refresh_capabilities().await.unwrap();
+    let mut sync = c.sync_stream(SyncConfig::new("desk").wait_secs(0).feeds_cursor(Some(String::new())));
+    assert!(sync.next_batch().await.unwrap().feeds.is_none());
+    let mut cursors = BTreeMap::new();
+    cursors.insert(id.slug().to_string(), String::new());
+    let mut poll = c.poll_stream(PollConfig::new().wait_secs(0).feeds_cursors(Some(cursors)));
+    assert!(poll.next_batch().await.unwrap().feeds.is_none());
+    assert!(hub.sync_bodies().iter().all(|b| b.get("feeds").is_none()));
+    assert!(hub.poll_bodies().iter().all(|b| b.get("feeds").is_none()));
+}
+
+#[tokio::test]
+async fn poll_session_carries_feed_cursors_per_identity() {
+    let hub = MockHub::start().await;
+    let (alice, _) = client(&hub, "alice").await;
+    let (bob, bob_id) = client(&hub, "bob").await;
+    alice.send_feed(FeedSendRequest::new("build", "one").create_if_missing(None)).await.unwrap();
+    bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(0)).await.unwrap();
+
+    let mut cursors = BTreeMap::new();
+    cursors.insert(bob_id.slug().to_string(), String::new());
+    cursors.insert("not-mine.000000".to_string(), String::new());
+    let mut poll = bob.poll_stream(PollConfig::new().wait_secs(0).feeds_cursors(Some(cursors)));
+    let first = poll.next_batch().await.unwrap();
+    let news = &first.feeds.as_ref().unwrap()[bob_id.slug()];
+    assert_eq!(news.changes[0].feed_id, "build");
+    assert_eq!(news.changes[0].kind, FeedNewsKind::State);
+    let sent = hub.poll_bodies().last().unwrap().clone();
+    assert_eq!(sent["feeds"], json!({ bob_id.slug(): "" }), "only proved identities are asked for");
+
+    alice.send_feed(FeedSendRequest::new("build", "two")).await.unwrap();
+    let second = poll.next_batch().await.unwrap();
+    let news = &second.feeds.as_ref().unwrap()[bob_id.slug()];
+    assert_eq!(news.changes[0].kind, FeedNewsKind::Dirty);
+    assert_eq!(poll.feeds_cursors().unwrap()[bob_id.slug()], news.cursor);
+    let sent = hub.poll_bodies().last().unwrap().clone();
+    assert_ne!(sent["feeds"][bob_id.slug()], json!(""), "the next poll resumed from the returned cursor");
+}
+
+#[tokio::test]
+async fn upload_send_download_and_long_body() {
+    let hub = MockHub::start().await;
+    let (alice, _) = client(&hub, "alice").await;
+    let (bob, _) = client(&hub, "bob").await;
+    let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    let sha = hex::encode(Sha256::digest(&data));
+
+    let up = alice
+        .upload_feed_file(
+            FeedUploadRequest::new("build", "plan.bin").mime("application/octet-stream").create_if_missing(true),
+            UploadSource::Bytes(Bytes::from(data.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!((up.file.bytes, up.file.sha256.as_str()), (5000, sha.as_str()));
+    let rec = hub.feed_requests().into_iter().rev().find(|r| r.path == "/api/feeds/files").unwrap();
+    assert_eq!(rec.params["bytes"], json!("5000"));
+    assert_eq!(rec.params["sha256"], json!(sha));
+    assert_eq!(rec.params["create_if_missing"], json!("true"));
+    assert_eq!(rec.params["hub_id"], json!(MOCK_HUB_ID), "hub_id goes in the query beside slug");
+
+    let long = "é".repeat(40_000); // 80,000 bytes
+    let part = alice
+        .upload_feed_file(FeedUploadRequest::new("build", "body.txt").create_if_missing(true), UploadSource::Bytes(Bytes::from(long.clone())))
+        .await
+        .unwrap();
+    let sent = alice
+        .send_feed(FeedSendRequest::empty("build").body_part(part.file.id.clone()).file(up.file.id.clone()).create_if_missing(None))
+        .await
+        .unwrap();
+
+    let page = bob.read_feed(FeedReadRequest::new("build")).await.unwrap();
+    let post = &page.posts[0];
+    assert_eq!(post.body_bytes, Some(80_000), "a long text comes cut, with its size (P1)");
+    assert_eq!(post.body.as_ref().unwrap().chars().count(), 20_000);
+
+    let mut text = Vec::new();
+    let got = bob.feed_body(FeedBodyRequest::new("build", sent.post_id.clone()), &mut text).await.unwrap();
+    assert_eq!(String::from_utf8(text).unwrap(), long);
+    assert_eq!((got.size, got.streamed, got.status), (80_000, 80_000, 200));
+
+    let mut full = Vec::new();
+    let d = bob
+        .download_feed_file(FeedDownloadRequest::new("build", sent.post_id.clone(), up.file.id.clone()), &mut full)
+        .await
+        .unwrap();
+    assert_eq!(full, data);
+    assert_eq!((d.status, d.streamed, d.size, d.sha256.as_str()), (200, 5000, 5000, sha.as_str()));
+
+    let mut tail = data[..1000].to_vec();
+    let r = bob
+        .download_feed_file(FeedDownloadRequest::new("build", sent.post_id.clone(), up.file.id.clone()).offset(1000), &mut tail)
+        .await
+        .unwrap();
+    assert_eq!((r.status, r.streamed, r.size), (206, 4000, 5000));
+    assert_eq!(tail, data, "a resumed download completes the file");
+
+    let wrong = bob
+        .download_feed_file(FeedDownloadRequest::new("build", "p9", up.file.id.clone()), &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(feed_refusal(&wrong).kind, FeedErrorKind::NotFound);
+    let range = bob
+        .download_feed_file(FeedDownloadRequest::new("build", sent.post_id.clone(), up.file.id.clone()).offset(5000), &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(feed_refusal(&range).kind, FeedErrorKind::Range);
+}
+
+#[tokio::test]
+async fn picture_set_get_clear() {
+    let hub = MockHub::start().await;
+    let (alice, _) = client(&hub, "alice").await;
+    alice.send_feed(FeedSendRequest::new("build", "x").create_if_missing(None)).await.unwrap();
+    let none = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
+    assert!(none.data.is_none() && none.revision.is_none() && none.width == 0);
+
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend_from_slice(&128u32.to_be_bytes());
+    png.extend_from_slice(&64u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let set = alice.set_feed_picture(FeedPictureWrite::png("build", &png)).await.unwrap();
+    let got = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
+    assert_eq!(got.revision, set.revision);
+    assert_eq!((got.width, got.height, got.bytes), (128, 64, png.len() as u64));
+
+    alice.set_feed_picture(FeedPictureWrite::clear("build")).await.unwrap();
+    let cleared = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
+    assert!(cleared.data.is_none());
+    assert!(cleared.at.is_some(), "a clear keeps its time");
+}
+
+#[tokio::test]
+async fn push_registration_with_and_without_feeds() {
+    let hub = MockHub::start().await;
+    let (c, _) = client(&hub, "alice").await;
+    c.register_push(PushRegistration::unifiedpush("desk", "https://p.example/x", "k", "a")).await.unwrap();
+    c.register_push(PushRegistration::unifiedpush("desk", "https://p.example/x", "k", "a").feeds(true))
+        .await
+        .unwrap();
+    let bodies = hub.push_bodies();
+    assert!(bodies[0].get("feeds").is_none(), "without feeds the registration is as before");
+    assert_eq!(bodies[1]["feeds"], json!(true));
+    let off = c.unregister_push(PushRemoval::new("desk")).await.unwrap();
+    assert!(!off.registered);
+    let rec = hub.feed_requests().into_iter().rev().find(|r| r.method == "DELETE").unwrap();
+    assert_eq!(rec.params, json!({"device_id": "desk"}));
+}
+
+#[tokio::test]
+async fn structured_errors_reach_the_caller() {
+    let hub = MockHub::start().await;
+    let (c, _) = client(&hub, "alice").await;
+    let e = c.read_feed(FeedReadRequest::new("nothing-here")).await.unwrap_err();
+    let f = feed_refusal(&e);
+    assert_eq!((f.status, f.code.as_str(), f.kind), (404, "feed_not_found", FeedErrorKind::NotFound));
+
+    hub.inject_http_status(401, json!({"code":"identity_required","detail":"no valid org credentials"}), None);
+    let e = c.read_feed(FeedReadRequest::new("build")).await.unwrap_err();
+    assert!(matches!(e, Error::Unauthorized { .. }), "auth loss is never empty history: {e:?}");
+
+    hub.inject_http_status(429, json!({"detail":"slow down","retry_after":3}), Some("3"));
+    let e = c
+        .react_feed(FeedReactionRequest::new("build", "p1", FeedReactionAction::Add, "👍"))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::RateLimited { .. }), "{e:?}");
+
+    hub.inject_http_status(403, json!({"code":"hub_token_revoked","detail":"revoked"}), None);
+    let e = c.list_feeds(FeedListRequest::new()).await.unwrap_err();
+    assert!(matches!(e, Error::HubToken(_)), "{e:?}");
+}
