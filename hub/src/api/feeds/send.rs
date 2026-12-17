@@ -23,7 +23,11 @@ use crate::feeds::admission;
 use crate::feeds::changes::{self, Change, Slot};
 use crate::feeds::error::FeedError;
 use crate::feeds::files::{self, INLINE_BODY_MAX};
+use crate::feeds::limits;
+use crate::feeds::marks::{self, Mark};
+use crate::feeds::news;
 use crate::feeds::ops;
+use crate::feeds::page::{self, Ask as PageAsk};
 use crate::feeds::store;
 use crate::feeds::visibility::View;
 
@@ -128,6 +132,9 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if ask.body.len() as u64 > limit {
         return Err(too_large(limit).into());
     }
+    let Ok(cap) = limits::max_feed_history(&hub.cfg) else {
+        return Err(FeedError::unavailable("the hub's max_feed_history setting is invalid").into());
+    };
     let args = ops::digest(ROUTE, &canonical(&ask));
     let mut c = hub.db.get().await?;
     // a long body is read (body_part) or written (a long inline text) before
@@ -148,10 +155,24 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     } else {
         (store::live(&tx, &ask.feed, true).await?, false)
     };
-    // the same request again: its first answer
+    // the same request again: its first answer, with the caller's own
+    // fields fresh (contract A1) and a return_unread selection replayed
     if let Some(mut receipt) = ops::prior(&tx, &me, &ask.op, ROUTE, &args).await? {
-        drop(tx);
+        let selection = receipt.as_object_mut().and_then(|m| m.remove("_page"));
         receipt["duplicate"] = json!(true);
+        let seq: i64 = receipt["seq"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let state = store::account_state(&tx, feed.n, &me).await?;
+        if receipt.get("unread").is_some() {
+            receipt["unread"] = json!(marks::unread_outside(&tx, feed.n, &me, &view, state.read_through, seq, i64::MAX).await?.0);
+        }
+        if let Some(sel) = selection {
+            if let Some(p) = page::replay(&tx, &feed, &me, &view, &state, &sel).await? {
+                receipt["posts"] = json!(p.posts);
+                receipt["more_unread"] = json!(p.more_unread);
+                receipt["more"] = json!(p.more);
+            }
+        }
+        drop(tx);
         admission::seen(hub, &me).await?;
         return ok(receipt);
     }
@@ -168,6 +189,26 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     };
     let seq = feed.head + 1;
     let at = feed.last_post_at.map_or(now, |last| last.max(now));
+    // contract A3 "Send": an inspecting sender learns what it missed before
+    // this post (its own posts and removed ones excluded); a subscribed one
+    // gets none of it. Lock step 3, before the files and the post.
+    let state = store::account_state(&tx, feed.n, &me).await?;
+    let mut extra = Map::new();
+    let mut selection = Value::Null;
+    let mut marked = false;
+    if !state.subscribed {
+        if ask.return_unread {
+            let p = page::select(&tx, &feed, &me, &view, &state, PageAsk { boundary: Some(seq), limit: cap, unread_only: true, read_extras: false }).await?;
+            let seqs = p.seqs();
+            marked = marks::mark(&tx, &feed, &me, &view, Mark { seqs: &seqs, ..Default::default() }, now).await?.changed;
+            extra.insert("posts".into(), json!(p.posts));
+            extra.insert("more_unread".into(), json!(p.more_unread));
+            extra.insert("more".into(), json!(p.more));
+            selection = p.receipt();
+        } else {
+            extra.insert("unread".into(), json!(marks::unread_outside(&tx, feed.n, &me, &view, state.read_through, seq, i64::MAX).await?.0));
+        }
+    }
     // lock step 4: the files (piece A3)
     let bound = files::bind(&tx, &me.slug, &me.fp, &feed.slug, seq, &ask.files).await?;
     let long = match (&part, staged.as_mut()) {
@@ -194,7 +235,7 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     .await?;
     db::execute(&tx, "UPDATE feeds SET head_seq = $2, last_post_at = $3, empty_since = NULL WHERE n = $1", &[&feed.n, &seq, &at]).await?;
     changes::record(&tx, feed.n, Change { slot: Slot::Post, post: Some((seq, post_id.as_str())), removed: false, author: Some((me.slug.as_str(), me.fp.as_str())) }, at).await?;
-    let receipt = json!({
+    let mut receipt = json!({
         "feed_id": feed.slug,
         "post_id": post_id,
         "seq": seq.to_string(),
@@ -202,8 +243,23 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         "created": created,
         "duplicate": false,
     });
-    ops::keep(&tx, &me, &ask.op, ROUTE, &feed.slug, &args, &receipt, now).await?;
+    for (k, v) in extra {
+        receipt[k] = v;
+    }
+    // the receipt kept for a retry also holds the selection (internal)
+    let mut kept = receipt.clone();
+    if !selection.is_null() {
+        kept["_page"] = selection;
+    }
+    ops::keep(&tx, &me, &ask.op, ROUTE, &feed.slug, &args, &kept, now).await?;
+    // lock step 7, last: the sender's own `state` hint for its new marks
+    if marked {
+        news::log_state(&tx, &me.slug, &me.fp, feed.n).await?;
+    }
     tx.commit().await?;
+    if marked {
+        news::wake(hub, [me.slug.as_str()]);
+    }
     if let Some(s) = staged {
         s.keep();
     }

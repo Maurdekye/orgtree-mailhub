@@ -12,6 +12,11 @@
     `mailbox_heads` LAST (address order, `feed_seq`). One feed per
     transaction; `read`/`mark_read` take no head lock and start at
     `feed_accounts`.
+  - `read` is one REPEATABLE READ transaction (one snapshot per answer):
+    its account-row lock is a no-op UPDATE, so an overlapping read of the
+    same account fails 40001 and is retried (at most 5 tries); the retry
+    finds a committed twin's receipt and replays it. Every read mark goes
+    through `feeds::marks::mark` (also the position, K35).
   - `hub/src/feeds/` holds the shared rules (admission, the A7 envelope,
     limits, the per-reader `View`, cursors, receipts, the change log, the
     removals Fenwick tree, the post renderer, the read core); `api/feeds/`

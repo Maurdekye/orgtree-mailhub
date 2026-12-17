@@ -111,6 +111,31 @@ pub fn changes_cursor(hub_id: &str, me: &Account, feed: &str, epoch: i64, change
     encode('M', &json!({ "v": 1, "o": owner(hub_id, me), "f": feed, "e": epoch, "c": change_seq }))
 }
 
+/// A `read_state` continuation: after the run ending at `after_hi`, for the
+/// marks at revision `rev` (clarification P7).
+pub fn read_state_cursor(hub_id: &str, me: &Account, feed: &str, view: &View, rev: i64, after_hi: i64) -> String {
+    encode('R', &json!({ "v": 1, "o": owner(hub_id, me), "f": feed, "s": view.scope(), "r": rev, "k": after_hi }))
+}
+
+/// A `read_state` continuation's revision and position, checked against
+/// its scope (409 `scope`); the caller compares the revision (409 `revision`).
+pub fn read_state_after(raw: &str, hub_id: &str, me: &Account, feed: &str, view: &View) -> Result<(i64, i64), FeedError> {
+    let (_, m) = decode(raw, &['R'])?;
+    let (Some(o), Some(f), Some(s), Some(r), Some(k)) = (
+        m.get("o").and_then(Value::as_str),
+        m.get("f").and_then(Value::as_str),
+        m.get("s").and_then(Value::as_str),
+        m.get("r").and_then(Value::as_i64),
+        m.get("k").and_then(Value::as_i64),
+    ) else {
+        return Err(FeedError::invalid("malformed cursor"));
+    };
+    if o != owner(hub_id, me) || f != feed || s != view.scope() {
+        return Err(scope_error());
+    }
+    Ok((r, k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

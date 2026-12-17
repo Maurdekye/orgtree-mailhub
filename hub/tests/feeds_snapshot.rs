@@ -39,11 +39,12 @@ async fn a_post_committed_during_a_read_is_in_none_of_its_counts() {
     assert_eq!(r.code(), 200, "{}", r.text());
     let p = r.json();
     assert_eq!(seqs(&p), vec![1, 2, 3]);
-    // the newer posts as of one snapshot: 4, 5, 6 (unread), and 7 in neither count
-    assert_eq!((p["newer"].clone(), p["newer_unread"].clone()), (json!(3), json!(3)), "one snapshot: {p}");
+    // the newer posts as of one snapshot: 4, 5, 6 (read by the first page),
+    // and 7 in neither count
+    assert_eq!((p["newer"].clone(), p["newer_unread"].clone()), (json!(3), json!(0)), "one snapshot: {p}");
     // the next read sees it in both
     let again = feed_read(&hub, &b, &op(), json!({ "feed_id": "snap", "cursor": p1["before_cursor"], "limit": 3 })).await.json();
-    assert_eq!((again["newer"].clone(), again["newer_unread"].clone()), (json!(4), json!(4)), "{again}");
+    assert_eq!((again["newer"].clone(), again["newer_unread"].clone()), (json!(4), json!(1)), "{again}");
 }
 
 /// Two reads of one account that overlap: the first is held after its

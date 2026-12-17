@@ -335,7 +335,8 @@ async fn a_previous_owners_posts_are_not_the_new_owners_own() {
     post_text(&hub, &new, "own", "by the new owner").await;
     let p = read_page(&hub, &new, "own", None, Some(1)).await;
     assert_eq!(p["posts"][0]["read"], json!(true), "{p}");
-    assert_eq!(p["more_unread"], json!(2), "{p}");
+    // the first read marked the old owner's second post: only the first is unread below
+    assert_eq!(p["more_unread"], json!(1), "{p}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

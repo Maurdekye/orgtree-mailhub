@@ -1,24 +1,42 @@
-//! `POST /api/feeds/read`: a page of posts (contract A3 "Read"; A8). Beyond
-//! the selector, only `cursor`, `unread_only` and `limit` (1 to the hub's
-//! `max_feed_history`, 32 by default or the cap when lower); anything else
-//! is 422. The `Idempotency-Key` header is required (clarification K16).
-//! Piece A1.
+//! `POST /api/feeds/read`: a page of posts, marked read (contract A3
+//! "Read"; A8; clarifications K16, K35, P5). Beyond the selector, only
+//! `cursor`, `unread_only` and `limit` (1 to the hub's `max_feed_history`,
+//! 32 by default or the cap when lower); anything else is 422. The
+//! `Idempotency-Key` header is required (K16). Piece A1.
+//!
+//! One REPEATABLE READ transaction is the answer's snapshot (contract A2).
+//! It reads the feed and the caller's state, takes the caller's account row
+//! (lock step 3; it writes the row, so an overlapping call on the same
+//! account fails with a serialization error), looks the key up, selects,
+//! marks exactly the returned posts (`marks::mark`, which also moves the
+//! position, K35), keeps the receipt and logs the `state` hint last. A
+//! serialization failure retries the whole transaction a bounded number of
+//! times; a retry of a call that committed meanwhile finds its receipt and
+//! replays it (the original selection still visible, its pre-read flags,
+//! fresh counts, no second batch).
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{json, Value};
+use tokio_postgres::error::SqlState;
 
-use crate::api::{ok, ApiResult, Hub, Req};
-use crate::feeds::admission;
+use crate::api::{ok, ApiError, ApiResult, Hub, Req};
+use crate::clock;
+use crate::feeds::admission::{self, Account};
 use crate::feeds::cursor;
-use crate::feeds::error::FeedError;
+use crate::feeds::error::{Conflict, FeedError};
 use crate::feeds::limits;
+use crate::feeds::marks::{self, Mark};
+use crate::feeds::news;
 use crate::feeds::ops;
 use crate::feeds::page::{self, Ask};
 use crate::feeds::store;
 use crate::feeds::visibility::View;
 
+const ROUTE: &str = "read";
 const FIELDS: &[&str] = &["feed_id", "cursor", "unread_only", "limit"];
+/// How often an overlapping read of one account is tried in all.
+const ATTEMPTS: u32 = 5;
 
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn read(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
@@ -26,7 +44,7 @@ pub async fn read(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if let Some(k) = body.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(FeedError::invalid(format!("read takes only feed_id, cursor, unread_only and limit, not {k}")).into());
     }
-    let _key = ops::idempotency_key(&req.headers)?;
+    let key = ops::idempotency_key(&req.headers)?;
     let slug = match body.get("feed_id") {
         Some(Value::String(s)) if store::valid_slug(s) => s.clone(),
         _ => return Err(FeedError::invalid(store::SLUG_RULE).into()),
@@ -52,25 +70,67 @@ pub async fn read(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Some(Value::String(c)) => Some(c.clone()),
         Some(_) => return Err(FeedError::invalid("malformed cursor").into()),
     };
-    if unread_only {
-        return Err(FeedError::not_implemented("unread_only", "A1 hand-in 2").into());
-    }
     let view = View::of(hub, &me.slug);
     let boundary = match &raw_cursor {
         None => None,
         Some(c) => Some(cursor::read_boundary(c, &hub.hub_id, &me, &slug, &view)?.1),
     };
-    let mut c = hub.db.get().await?;
-    // contract A2: one answer is one snapshot, so the head, the page, its
-    // flags and every count agree (a post committing meanwhile is in none)
-    let tx = c.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await?;
-    let (feed, state) = store::live_with_state(&tx, &slug, &me).await?;
-    #[cfg(feature = "test-clock")]
-    page::test_hook::pause(&feed.slug).await;
-    let p = page::select(&tx, &feed, &me, &view, &state, Ask { boundary, limit, unread_only }).await?;
-    let answer = p.json(&hub.hub_id, &me, &feed.slug, &view);
-    tx.commit().await?;
-    drop(c);
+    let args = ops::digest(ROUTE, &json!([slug, raw_cursor, unread_only, limit]));
+    let ask = Ask { boundary, limit, unread_only, read_extras: true };
+    let mut tries = 0;
+    let (answer, logged) = loop {
+        tries += 1;
+        match attempt(hub, &me, &view, &slug, &key, &args, ask).await {
+            Err(e) if tries < ATTEMPTS && serialization_failure(&e) => continue,
+            other => break other?,
+        }
+    };
+    if logged {
+        news::wake(hub, [me.slug.as_str()]);
+    }
     admission::seen(hub, &me).await?;
     ok(answer)
+}
+
+/// One try of the whole transaction: the answer, and whether it logged a
+/// `state` hint (so the caller wakes the address after the commit).
+async fn attempt(hub: &Arc<Hub>, me: &Account, view: &View, slug: &str, key: &str, args: &[u8], ask: Ask) -> Result<(Value, bool), ApiError> {
+    let mut c = hub.db.get().await?;
+    let tx = c.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).start().await?;
+    let (feed, _) = store::live_with_state(&tx, slug, me).await?;
+    #[cfg(feature = "test-clock")]
+    page::test_hook::pause(&feed.slug).await;
+    // lock step 3, then the receipt
+    marks::lock_account(&tx, feed.n, me).await?;
+    let state = store::account_state(&tx, feed.n, me).await?;
+    if let Some(receipt) = ops::prior(&tx, me, key, ROUTE, args).await? {
+        let Some(p) = page::replay(&tx, &feed, me, view, &state, &receipt).await? else {
+            return Err(FeedError::conflict(Conflict::Operation, "this Idempotency-Key was already used for a different request").into());
+        };
+        let answer = p.json(&hub.hub_id, me, &feed.slug, view);
+        tx.commit().await?;
+        return Ok((answer, false));
+    }
+    let p = page::select(&tx, &feed, me, view, &state, ask).await?;
+    let seqs = p.seqs();
+    let marked = marks::mark(&tx, &feed, me, view, Mark { seqs: &seqs, through: None, inspected: false }, clock::now()).await?;
+    let answer = p.json(&hub.hub_id, me, &feed.slug, view);
+    // the same key kept for another feed at the same moment: 409 operation
+    if !ops::keep_raw(&tx, me, key, ROUTE, &feed.slug, args, &p.receipt(), clock::now()).await? {
+        return Err(FeedError::conflict(Conflict::Operation, "this Idempotency-Key was already used for a different request").into());
+    }
+    // lock step 7, last
+    if marked.changed {
+        news::log_state(&tx, &me.slug, &me.fp, feed.n).await?;
+    }
+    tx.commit().await?;
+    Ok((answer, marked.changed))
+}
+
+/// A REPEATABLE READ conflict with an overlapping call (SQLSTATE 40001).
+fn serialization_failure(e: &ApiError) -> bool {
+    match e {
+        ApiError::Internal(a) => a.downcast_ref::<tokio_postgres::Error>().and_then(|e| e.code()) == Some(&SqlState::T_R_SERIALIZATION_FAILURE),
+        _ => false,
+    }
 }

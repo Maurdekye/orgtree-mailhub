@@ -73,18 +73,25 @@ pub async fn prior(c: &impl GenericClient, me: &Account, op: &str, route: &str, 
 /// same key used at the same moment for another feed passed `prior` under
 /// that feed's head lock: whichever keeps second answers 409 `operation`.
 pub async fn keep(tx: &impl GenericClient, me: &Account, op: &str, route: &str, feed: &str, args: &[u8], receipt: &Value, at: DateTime<Utc>) -> Result<(), FeedError> {
+    if !keep_raw(tx, me, op, route, feed, args, receipt, at).await.map_err(super::store::internal)? {
+        return Err(FeedError::conflict(Conflict::Operation, "this op was already used for a different request"));
+    }
+    Ok(())
+}
+
+/// `keep` for a REPEATABLE READ caller (`read`): false when the key was
+/// kept meanwhile; a database error (a serialization failure among them)
+/// is passed on so the caller can retry.
+#[allow(clippy::too_many_arguments)]
+pub async fn keep_raw(tx: &impl GenericClient, me: &Account, op: &str, route: &str, feed: &str, args: &[u8], receipt: &Value, at: DateTime<Utc>) -> Result<bool, tokio_postgres::Error> {
     let n = db::execute(
         tx,
         "INSERT INTO feed_ops (slug, owner_fp, op, route, feed, args, receipt, at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (slug, owner_fp, op) DO NOTHING",
         &[&me.slug, &me.fp, &op, &route, &feed, &args, receipt, &at],
     )
-    .await
-    .map_err(super::store::internal)?;
-    if n == 0 {
-        return Err(FeedError::conflict(Conflict::Operation, "this op was already used for a different request"));
-    }
-    Ok(())
+    .await?;
+    Ok(n == 1)
 }
 
 /// The sweep: receipts older than `KEEP_DAYS`, in batches.
