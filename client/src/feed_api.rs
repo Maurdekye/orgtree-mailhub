@@ -7,6 +7,7 @@
 //! mismatch) when the caller supplies it, so a URL that now reaches a different hub fails
 //! with [`Error::HubIdMismatch`] instead of acting there.
 
+#[cfg(not(target_arch = "wasm32"))]
 use bytes::Bytes;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -14,7 +15,9 @@ use serde_json::{Map, Value};
 use crate::capabilities::Capabilities;
 use crate::client::HubClient;
 use crate::error::{Error, Result};
-use crate::transfers::{encode_seg, UploadSource};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::transfers::encode_seg;
+use crate::transfers::UploadSource;
 use crate::types::*;
 
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
