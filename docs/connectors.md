@@ -35,8 +35,8 @@ orgtree-mailhub-client = { path = "../mailhub/client" }
 
 | Use Case | Recommended API | Why |
 |---|---|---|
-| Command bots, bridges, cloud-agent adapters, single-identity apps (Hubchat) | **`SyncSession`** or **`ConnectorRunner`** | Cursor-based resume, receives messages + receipts + deletes/unsends + threads + presence + roster diffs over `/api/stream` (auto HTTP fallback). |
-| Multi-identity gateways multiplexing many mailboxes in one connection (Orgtree engine), or legacy v1 hubs | **`PollSession` + `ack()`** with **`Auth::Multiplex`** | One WebSocket/HTTP long-poll serves all authenticated slugs (`X-Org-Auth: a:sec1 b:sec2`); explicit `poll.ack(&ids)` transfers custody after durable local save. |
+| Command bots, bridges, cloud-agent adapters, single-identity apps (Hubchat) | **`SyncSession`** or **`ConnectorRunner`** | Cursor-based resume, receives messages + receipts + deletes/unsends + threads + feed news + presence + roster diffs over `/api/stream` (auto HTTP fallback). |
+| Multi-identity gateways multiplexing many mailboxes in one connection (Orgtree engine), or legacy v1 hubs | **`PollSession` + `ack()`** with **`Auth::Multiplex`** | One WebSocket/HTTP long-poll serves all authenticated slugs (`X-Org-Auth: a:sec1 b:sec2`), feed news per slug included; explicit `poll.ack(&ids)` transfers custody after durable local save. |
 
 ---
 
@@ -102,7 +102,8 @@ loop {
 | **2.0–2.4** | `SyncSession` runs over HTTP long-poll; `register` maps legacy `person`/`chat`/`org` kinds; newer endpoints return `Error::UnsupportedFeature`. |
 | **2.5–2.7** | `/api/stream` WebSocket active; `threads` active on 2.7+; `seen` receipts are omitted gracefully when `!caps.private_read`. |
 | **2.8** | Full `client_kinds` (`system/*`, `agent/*`, custom kinds) and `private_read`; `cancel_send` and `thread_pictures` return `Error::UnsupportedFeature`. |
-| **2.9.0+** | Full surface including `cancel_send` and `thread_pictures`; additive fields use `#[serde(default)]` and `#[non_exhaustive]` for forward compatibility. |
+| **2.9.0–2.10** | Full surface including `cancel_send` and `thread_pictures`; additive fields use `#[serde(default)]` and `#[non_exhaustive]` for forward compatibility. Feed methods return `Error::UnsupportedFeature("feeds")` before sending; a session's feed cursor is left out quietly. |
+| **2.11.0+** | Feeds (`feeds`): the feed methods, feed news on `SyncSession`/`PollSession`, and `register_push(... .feeds(true))`. |
 
 ---
 

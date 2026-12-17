@@ -125,9 +125,10 @@
   `client/tests/feeds_real_hub.rs` runs the crate against the real hub
   in-process (the hub's own `tests/support`, a throwaway PostgreSQL from
   `HUB_TEST_PG` or `HUB_TEST_DATABASE_URL`): every feed operation but push. Hub
-  rules the mock is laxer about show up only there (a picture must be a
-  square PNG). [decided: user via the feeds lead
-  2026-12-17 (clarifications K1-K29, K49, P1-P8); verified: client/src/{types/feeds,
+  rules the mock is laxer about show up only there; the mock checks a feed
+  picture with the crate's own exact rule (`PictureRecord::from_png`, so
+  `mock-hub` enables `pictures`; K51). [decided: user via the feeds lead
+  2026-12-17 (clarifications K1-K29, K49, K51, P1-P8); verified: client/src/{types/feeds,
   feed_api,error,capabilities,sync,poll,mock,mock/feeds}.rs;
   client/tests/{feeds_wire,unit_feeds,feeds_stall,feeds_real_hub}.rs]
 
@@ -180,13 +181,24 @@
   and ignores the answer: a 404 skips nothing under K46, and a failed call
   leaves them unread on the hub, so the digest's closing `read` may show them
   again. Every feed table is keyed by identity and hub; `drophub` leaves the
-  rows in place, as it leaves `seen_ids`. Tests: unit tests in the modules,
-  and `hubtool/tests/feed_cli.rs`, the built binary in a temporary home
-  against the client crate's `MockHub` (a dev-dependency with `mock-hub`,
-  which is why `Cargo.lock` lists axum). [decided: user via the feeds lead
-  2026-12-17 (K22, P8, K18, K40, K46); verified: hubtool/src/{feeds,
-  feed_listen,delivery,cli,main}.rs, hubtool/src/{schema.sql,tools.json};
-  hubtool/tests/feed_cli.rs]
+  rows in place, as it leaves `seen_ids`. `set_picture` re-encodes the file
+  (`feeds::normalize_picture`, its own `png` dependency): the same pixels as
+  8-bit RGB or RGBA with IHDR/IDAT/IEND only; it refuses locally, naming the
+  rule, a picture that isn't square, is over 512 on a side or is still over
+  262,144 bytes, and never crops or scales (K51). Tests: unit tests in the
+  modules, and the CLI scenarios in `hubtool/tests/support/feed_scenarios.rs`
+  (send/read/react/list, a refusal, the listener's digest, a picture), run
+  by `hubtool/tests/feed_cli.rs` against the client crate's `MockHub` (a
+  dev-dependency with `mock-hub`, which is why `Cargo.lock` lists axum) and
+  by `client/tests/hubtool_real_hub.rs` against the REAL hub. That one
+  needs a built hubtool in `HUBTOOL_BIN` (missing: it fails) and a
+  PostgreSQL (`HUB_TEST_PG` or `HUB_TEST_DATABASE_URL`); hubtool's own build
+  and lock file never depend on the hub crate:
+  `cargo build --locked --manifest-path hubtool/Cargo.toml && HUBTOOL_BIN=$PWD/hubtool/target/debug/hubtool cargo test -p orgtree-mailhub-client --test hubtool_real_hub`.
+  [decided: user via the feeds lead 2026-12-17 (K22, P8, K18, K40, K46,
+  K51); verified: hubtool/src/{feeds,feed_listen,delivery,cli,main}.rs,
+  hubtool/src/{schema.sql,tools.json}; hubtool/tests/{feed_cli.rs,
+  support/feed_scenarios.rs}; client/tests/hubtool_real_hub.rs]
 
 - 2026-12-15: Shareable `.mailhub-invite` files (2.10.1, zero wire/schema change;
   docs/v2-additions.md "Secure hubs", docs/OPERATIONS.md). `orgtree-mailhub

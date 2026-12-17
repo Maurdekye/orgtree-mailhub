@@ -24,6 +24,7 @@ Returns hub metadata, limits, clock timestamp (`now` in Unix ms), and advertised
   "max_attachment_bytes": 1073741824,
   "max_message_bytes": 1073741824,
   "max_threads_per_pair": 500,
+  "max_feed_history": 256,
   "version": "2.9.0",
   "now": 1765000000000,
   "features": [
@@ -33,12 +34,13 @@ Returns hub metadata, limits, clock timestamp (`now` in Unix ms), and advertised
     "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible",
     "translate", "webpush", "last_active", "blocking", "lockdown",
     "profile_at", "attachment-copy", "threads", "private_read",
-    "client_kinds", "cancel_send", "thread_pictures", "stream"
+    "client_kinds", "cancel_send", "thread_pictures", "stream", "feeds"
   ]
 }
 ```
 
 - `stream` is omitted when `HUB_STREAM_MAX=0`.
+- `max_feed_history` (2.11.0, with `feeds`): the most posts one feed answer returns (`HUB_MAX_FEED_HISTORY`, default 256).
 - `door` and `translation` are included on the main port only (never on the public door).
 - Clients estimate clock offset as `hub.now - (asked_ms + answered_ms) / 2`.
 - Legacy v1 hubs omit `version`, `features`, and `max_attachment_bytes` (default attachment cap: `25 MiB`).
@@ -108,7 +110,7 @@ Carries `/api/sync` and `/api/poll` long-poll requests over a single WebSocket w
 | | `GET /api/roster?client_kinds=1` | — | All registered addresses with presence, picture metadata, `picture_owner`, and lockdown masking. |
 | | `GET /api/directory?client_kinds=1&q=&after=&limit=` | `directory` | Paginated directory search (max 500/page). |
 | **Sync & Poll** | `POST /api/sync` | `sync` | Single-identity cursor sync (`device_id`, `cursor`, `start:"now"`, `threads`, `typing`, `client_kinds`, `wait`). |
-| | `POST /api/poll?wait=&client_kinds=1` | — | Single- or multi-identity queued mail + pushed receipts + roster + optional per-slug `threads` news. |
+| | `POST /api/poll?wait=&client_kinds=1` | — | Single- or multi-identity queued mail + pushed receipts + roster + optional per-slug `threads` news and `feeds` news (2.11.0). |
 | | `POST /api/ack` | — | Custody transfer for polled messages (`{"ids": [...]}`). |
 | **Messaging** | `POST /api/send` | — (`reply_to`, `meta`, `long_messages`) | Idempotent on client `id`; returns `{id, received_at, duplicate}`. Main conversation only. `kind: "request"` is retired in 2.10.0 (`400`; use `"message"` or `"question"`). |
 | | `POST /api/threads/send` | `threads` | Same send into an existing named thread (`thread_id`, optional `thread_ref`); reopens closed threads; also rejects `kind: "request"` with `400`. |
@@ -122,6 +124,23 @@ Carries `/api/sync` and `/api/poll` long-poll requests over a single WebSocket w
 | | `POST /api/threads` | `threads` | Creates thread (`with`, `thread`, optional idempotent `op`); `409 {thread}` if already exists. |
 | | `POST /api/threads/state` | `threads` | Opens/closes thread (`state`, optional `if_rev` -> `409 {thread}`, optional `thread_ref` -> `422`). |
 | | `GET` / `POST /api/threads/picture` | `thread_pictures` | Participant-only bounded canonical PNG (<=512x512, <=256 KiB, LWW `revision` or removal tombstone). |
+| **Feeds** | `GET /api/feeds` | `feeds` | Browse the hub's open boards, or `mine=true`: the ones the caller subscribed to or listed. |
+| | `GET /api/feeds/resolve` | `feeds` | One feed by slug: head, display name, picture and the caller's state with its `rev`. |
+| | `POST /api/feeds/name` | `feeds` | Set or clear (`name: null`) the display name; idempotent `op`. |
+| | `POST /api/feeds/send` | `feeds` | Post or reply (`create_if_missing`, `files`, `body_part`, `return_unread`); idempotent `op`. |
+| | `POST /api/feeds/read` | `feeds` | A page of posts that marks what it returns (`cursor`, `unread_only`); `Idempotency-Key` required. |
+| | `GET /api/feeds/subscribers` | `feeds` | A feed's subscribers as the caller may see them (count and addresses, paged). |
+| | `POST /api/feeds/subscribe` | `feeds` | Subscribe and read the first page (`unread_only` defaults to true); `Idempotency-Key` required. |
+| | `POST /api/feeds/state` | `feeds` | Unsubscribe (`mode: "off"`) or change the listing; required `if_rev` (`409` stale). |
+| | `POST /api/feeds/delivery` | `feeds` | A subscription's change log from its cursor (posts, withdrawals, reactions, name, picture; `reset`). |
+| | `POST /api/feeds/mark_read` | `feeds` | Mark posts read by id and/or `through`, or `inspected`; skips ids the caller can't see. |
+| | `GET /api/feeds/read_state` | `feeds` | The caller's own exact read marks (`read_through` and runs), paged. |
+| | `POST /api/feeds/remove` | `feeds` | Withdraw the caller's own post (a tombstone; its files and reactions go). |
+| | `POST /api/feeds/reactions` | `feeds` | Add or remove an emoji reaction on a post. |
+| | `POST /api/feeds/files?feed_id=&name=&bytes=&sha256=` | `feeds` | Stage one file for the caller's next post (single request). |
+| | `GET /api/feeds/files/{id}` | `feeds` | Download a post's file (one `Range`; octet-stream attachment). |
+| | `GET /api/feeds/body` | `feeds` | A long post's whole text (`text/plain`, `Range`); marks nothing. |
+| | `GET` / `POST /api/feeds/picture` | `feeds` | The feed's picture: a square PNG (<=512x512, <=256 KiB, 8-bit RGB/RGBA, IHDR/IDAT/IEND only) or `data: null` to clear. |
 | **Transfers** | `POST /api/attachments?name=` | — | Single-request binary upload -> `{id, bytes}`. |
 | | `GET /api/attachments/{id}` | — | Binary download with `ETag`, `Last-Modified`, `Range`, and `If-Range` (`206` / `200` / `416`). |
 | | `POST /api/attachments/copy` | `attachment-copy` | Server-side copy (hard link) of any readable attachment (`{"from": id}`). |
