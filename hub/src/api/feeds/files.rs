@@ -57,6 +57,9 @@ fn query_bool(req: &Req, key: &str) -> Result<bool, FeedError> {
 /// A MIME type as a client declares it: printable ASCII, no spaces at the
 /// ends, at most 255 characters. Kept for the file list only: every
 /// download is served as octet-stream whatever it says.
+/// The type of an upload that names none (clarification K39).
+const OCTET_STREAM: &str = "application/octet-stream";
+
 fn valid_mime(m: &str) -> bool {
     !m.is_empty() && m.len() <= 255 && m.trim() == m && m.bytes().all(|b| (0x20..0x7f).contains(&b)) && m.contains('/')
 }
@@ -93,6 +96,8 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let declared = py_prefix(py_basename(&raw_name), 255);
     let name = pg_text(if declared.trim().is_empty() { "file".to_string() } else { declared.to_string() });
     let args = ops::digest(ROUTE, &json!([feed_id, name, declared_bytes.to_string(), declared_sha, mime, create]));
+    // K39: no named type is octet-stream, so FeedFile.mime is always present
+    let mime = Some(mime.unwrap_or_else(|| OCTET_STREAM.to_string()));
 
     // the feed: retired is 410; absent is 404 unless staged for a first post
     {
