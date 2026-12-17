@@ -148,12 +148,23 @@ impl App {
         let verb = &a[0];
         let set = verb == "set-token";
         let drop = verb == "drophub";
+        if !drop && a.iter().skip(2).any(|x| x == "--invite-file") {
+            return match (a.len(), arg(a, 2), arg(a, 3)) {
+                (4, "--invite-file", p) if !set => self.invite_file(a, None, p).await,
+                (5, h, "--invite-file") => self.invite_file(a, Some(h), &a[4]).await,
+                _ => Ok(usage(if set {
+                    "set-token <name> <address> --invite-file PATH"
+                } else {
+                    "addhub <name> [<address>] --invite-file PATH"
+                })),
+            };
+        }
         if !(3..=4).contains(&a.len()) || drop && a.len() > 3 {
             return Ok(usage(match verb.as_str() {
                 "set-token" => {
-                    "set-token <name> <address> [--token-stdin | --invite-stdin | --clear]"
+                    "set-token <name> <address> [--invite-file PATH | --token-stdin | --invite-stdin | --clear]"
                 }
-                "addhub" => "addhub <name> <address> [--token-stdin | --invite-stdin]",
+                "addhub" => "addhub <name> <address> [--invite-file PATH | --token-stdin | --invite-stdin]",
                 _ => "drophub <name> <address>",
             }));
         }
@@ -182,7 +193,7 @@ impl App {
                 }
                 "" if set => {
                     println!(
-                        "non-interactive stdin: pass --token-stdin, --invite-stdin, or --clear"
+                        "non-interactive stdin: pass --invite-file PATH, --token-stdin, --invite-stdin, or --clear"
                     );
                     return Ok(2);
                 }
@@ -190,9 +201,9 @@ impl App {
                     println!(
                         "refusing raw token/argument on command line; use {}",
                         if set {
-                            "--token-stdin, --invite-stdin, --clear, or interactive prompt"
+                            "--invite-file PATH, --token-stdin, --invite-stdin, --clear, or interactive prompt"
                         } else {
-                            "--token-stdin or --invite-stdin"
+                            "--invite-file PATH, --token-stdin, or --invite-stdin"
                         }
                     );
                     return Ok(2);
@@ -250,6 +261,107 @@ impl App {
             )
             .await?,
         ))
+    }
+    /// `addhub <name> [<address>] --invite-file PATH` and
+    /// `set-token <name> <address> --invite-file PATH`: read a `.mailhub-invite`
+    /// (or legacy 2.10.0 admin JSON), pick the first healthy hub (the explicit
+    /// address, else the file's list), refuse a hub_id mismatch or a hub without
+    /// secure_hubs before spending the invite, redeem it and store the token.
+    /// Neither the invite code nor the token is ever printed.
+    async fn invite_file(&self, a: &[String], addr: Option<&str>, path: &str) -> Result<u8> {
+        let set = a[0] == "set-token";
+        let n = name(&a[1]);
+        let profile = if set {
+            None
+        } else {
+            match self.store.identity(&n, false)? {
+                Some(p) => Some(p),
+                None => return Ok(output(error(format!("no identity named '{n}' — register first")))),
+            }
+        };
+        let file = match read_invite_file(path) {
+            Ok(f) => f,
+            Err(e) => return Ok(invalid(&format!("invalid invite file: {e}"))),
+        };
+        let candidates = match addr {
+            Some(raw) => {
+                let h = norm(raw);
+                if let Err(e) = store::validate(&h) {
+                    return Ok(invalid(&format!("bad hub address '{raw}': {e}")));
+                }
+                vec![h]
+            }
+            None if file.hubs.is_empty() => {
+                return Ok(invalid(
+                    "invite file has no hub address; pass <address> explicitly",
+                ))
+            }
+            None => file.hubs.iter().map(|h| norm(h)).collect(),
+        };
+        let mut chosen = None;
+        let mut last = String::from("no hub reachable");
+        for h in candidates {
+            let client = match HubClient::builder(&h).and_then(|b| b.request_timeout(Duration::from_secs(15)).build()) {
+                Ok(c) => c,
+                Err(e) => {
+                    last = format!("{h}: {e}");
+                    continue;
+                }
+            };
+            let caps = match client.refresh_capabilities().await {
+                Ok(c) if c.health.ok => c,
+                Ok(_) => {
+                    last = format!("{h}: not a healthy Mail hub");
+                    continue;
+                }
+                Err(e) => {
+                    last = format!("{h}: {e}");
+                    continue;
+                }
+            };
+            if !caps.secure_hubs {
+                return Ok(output(error(format!(
+                    "{h} does not support secure-hub invites (needs Mail hub 2.10.0+)"
+                ))));
+            }
+            let actual = caps.health.hub_id.as_deref().map(str::trim).unwrap_or("");
+            if let Some(want) = file.hub_id.as_deref() {
+                if !actual.is_empty() && actual != want {
+                    return Ok(output(json!({
+                        "error": format!("{h} is a different hub (hub_id mismatch); invite was not spent"),
+                        "code": "hub_id_mismatch",
+                    })));
+                }
+            }
+            chosen = Some((h, client));
+            break;
+        }
+        let Some((h, client)) = chosen else {
+            return Ok(output(error(format!("could not reach hub: {last}"))));
+        };
+        let v = match client
+            .redeem_invite(file.invite.expose_secret(), Some(&format!("hubtool:{n}")))
+            .await
+        {
+            Ok(v) => v,
+            Err(mailhub_client::Error::HubToken(e)) => {
+                return Ok(output(json!({"error":e.detail,"code":e.code})))
+            }
+            Err(e) => return Ok(output(error(e))),
+        };
+        let raw = v.token.expose_secret();
+        if raw.is_empty() {
+            return Ok(output(error("hub did not return a token")));
+        }
+        self.store.set_token(&n, &h, Some(raw))?;
+        let hint: String = raw.chars().take(9.min(raw.len().saturating_sub(1))).collect();
+        let Some(p) = profile else {
+            return Ok(output(json!({
+                "stored": true, "name": n, "hub": h, "id": v.id, "kind": v.kind,
+                "expires_at": v.expires_at, "token_hint": hint,
+            })));
+        };
+        Ok(output(self.edit(&p, &h, "").await?))
     }
     pub async fn cli(&mut self, a: &[String]) -> Result<u8> {
         let verb = &a[0];
@@ -356,4 +468,15 @@ impl App {
             Ok(output(out))
         }
     }
+}
+
+/// Read at most one byte past the size cap, so a huge file is refused unread.
+fn read_invite_file(path: &str) -> Result<mailhub_client::InviteFile> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("cannot open {path}: {e}"))?
+        .take(mailhub_client::INVITE_FILE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(mailhub_client::InviteFile::parse_bytes(&bytes)?)
 }
