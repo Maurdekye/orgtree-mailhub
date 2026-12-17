@@ -785,3 +785,49 @@ async fn feed_news_over_the_stream() {
     hub.shutdown.cancel();
     let _ = srv.await;
 }
+
+/// K29: the delivery `picture` change is the same for every reader: the real
+/// `revision` and `at` also when the reader filters the setter (the picture
+/// route masks the record itself). Live and from an empty cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_picture_change_keeps_its_revision_for_a_filtered_setter() {
+    let (_pg, url, hub, hid) = fresh_hub("fdpicrev", &[]).await;
+    let sql = sql_client(&url).await;
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+    board(&hub, &hid, &alice, "build", 1).await;
+    assert_eq!(subscribe(&hub, &hid, &bob, "build", json!({ "limit": 0 })).await.code(), 200);
+    let rev = s(&resolve(&hub, &hid, &bob, "build").await["feed"]["state"]["rev"]);
+    let c0 = s(&delivery(&hub, &hid, &bob, "build", &rev, "", None).await.json()["cursor"]);
+
+    // alice's picture, written as the picture route writes it (A3's route is
+    // not on this branch): the row and its change, under the head lock
+    let revision = "00000000000000000001-0123456789abcdef0123456789abcdef";
+    sql.execute(
+        "WITH f AS (SELECT n FROM feeds WHERE slug = 'build' FOR UPDATE),
+              s AS (UPDATE feeds SET change_seq = change_seq + 1 WHERE n = (SELECT n FROM f) RETURNING n, change_seq),
+              p AS (INSERT INTO feed_pictures (feed_n, revision, sha256, width, height, bytes, data, at, by_slug, by_fp)
+                    SELECT n, $1, repeat('a', 64), 1, 1, 1, decode('00', 'hex'), now(), $2, 'fp-alice' FROM s)
+         INSERT INTO feed_changes (feed_n, seq, slot, at) SELECT n, change_seq, 'picture', now() FROM s",
+        &[&revision, &alice.0],
+    )
+    .await
+    .unwrap();
+    assert_eq!(post(&hub, &bob, "/api/blocks", json!({ "address": alice.0, "blocked": true })).await.code(), 200);
+
+    let pictures = |page: &Value| -> Vec<Value> {
+        page["changes"].as_array().expect("changes").iter().filter(|c| c["type"] == json!("picture")).cloned().collect()
+    };
+    let live = delivery(&hub, &hid, &bob, "build", &rev, &c0, None).await;
+    assert_eq!(live.code(), 200, "{}", live.text());
+    let p = pictures(&live.json());
+    assert_eq!(p.len(), 1, "{}", live.text());
+    assert_eq!(p[0]["revision"], json!(revision), "the real revision for a filtered setter: {}", live.text());
+    assert!(p[0]["at"].is_string(), "{}", live.text());
+
+    let fresh = delivery(&hub, &hid, &bob, "build", &rev, "", None).await;
+    assert_eq!(fresh.code(), 200, "{}", fresh.text());
+    for p in pictures(&fresh.json()) {
+        assert_eq!(p["revision"], json!(revision), "from an empty cursor too: {}", fresh.text());
+    }
+}
