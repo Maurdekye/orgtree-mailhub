@@ -658,3 +658,28 @@ async fn a_wrong_method_is_405_with_allow() {
     assert!(text.contains("\r\nallow: post\r\n"), "{text}");
     assert!(text.contains("\"code\":\"method_not_allowed\""), "{text}");
 }
+
+/// K46: `mark_read` skips the ids the caller can't see; 404 only when ids alone mark nothing.
+#[tokio::test]
+async fn k46_mark_read_skips_a_withdrawn_id_and_marks_the_others() {
+    let hub = MockHub::start().await;
+    let (alice, bob) = ten_posts(&hub).await;
+    alice.remove_feed_post(FeedRemoveRequest::new("build", "p5")).await.unwrap();
+    bob.mark_feed_read(FeedMarkReadRequest::ids("build", ["p3", "p5", "p7", "p99"]))
+        .await
+        .expect("one withdrawn id and one unknown id don't refuse the batch");
+    let unread = bob
+        .read_feed(FeedReadRequest::new("build").unread_only(true).limit(50))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&unread), vec![1, 2, 4, 6, 8, 9, 10], "p3 and p7 are marked; p5 is gone");
+
+    for alone in [vec!["p5"], vec!["p99"], vec!["p5", "p99"]] {
+        let e = bob.mark_feed_read(FeedMarkReadRequest::ids("build", alone.clone())).await.unwrap_err();
+        let f = feed_refusal(&e);
+        assert_eq!((f.status, f.code.as_str()), (404, "feed_not_found"), "{alone:?}");
+    }
+    bob.mark_feed_read(FeedMarkReadRequest::ids("build", ["p5"]).inspected(true))
+        .await
+        .expect("with inspected it isn't ids alone");
+}
