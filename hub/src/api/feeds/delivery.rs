@@ -21,7 +21,8 @@
 //!   during the rebuild comes exactly once (live).
 //!
 //! `reset: true` only when a live cursor of the current subscription points
-//! below the compacted part of the log: start again with `""`.
+//! below the compacted part of the log: start again with `""` at once. The
+//! reset page says `more: true` (K40), so a loop that follows `more` goes on.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -190,7 +191,7 @@ pub async fn delivery(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     };
     let answer = match pos {
         Pos::Live { c: after } if after < feed.changes_floor => {
-            json!({ "changes": [], "cursor": "", "more": false, "reset": true, "truncated": false })
+            json!({ "changes": [], "cursor": "", "more": true, "reset": true, "truncated": false })
         }
         Pos::Live { c: after } => live_page(&c, hub, &me, &feed, &view, &state, after, limit).await?,
         Pos::Rebuild { p, t, h } => rebuild_page(&c, hub, &me, &feed, &view, &state, start_seq, p, t, h, limit).await?,
