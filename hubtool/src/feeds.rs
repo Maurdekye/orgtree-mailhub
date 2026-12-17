@@ -547,8 +547,7 @@ impl App {
                 let key = self.feed_key(p, &h, &action, a, "op")?;
                 let r = match path {
                     Some(path) => {
-                        let png = fs::read(&path)?;
-                        ensure!(png.len() <= 262_144, "the picture is {} bytes; at most 262,144", png.len());
+                        let png = normalize_picture(&fs::read(&path)?)?;
                         FeedPictureWrite::png(&feed, &png)
                     }
                     None => FeedPictureWrite::clear(&feed),
@@ -805,6 +804,54 @@ fn to<T: serde::Serialize>(r: mh::Result<T>) -> V {
         Ok(v) => serde_json::to_value(v).unwrap_or_else(|e| json!({"error": e.to_string()})),
         Err(e) => failure(&e),
     }
+}
+
+/// The largest side of a feed picture, and its largest size once re-encoded (the hub's
+/// picture validator, K51).
+const PICTURE_SIDE: u32 = 512;
+const PICTURE_BYTES: usize = 262_144;
+
+/// K51: re-encode a PNG to what the hub's picture validator accepts: the same pixels as
+/// 8-bit RGB or RGBA, with the IHDR, IDAT and IEND chunks only. A palette, grey levels,
+/// 16-bit depth, transparency and any other chunk (text, gamma, colour profile,
+/// resolution) are fine on input. Refused here, naming the rule: not a PNG, not square,
+/// larger than 512 on a side, or over 262,144 bytes afterwards. It never crops or scales.
+/// An animated PNG keeps its still image (the one viewers without animation show).
+fn normalize_picture(input: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(input));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|e| anyhow::anyhow!("the picture is not a PNG the tool can read: {e}"))?;
+    let (w, h) = (reader.info().width, reader.info().height);
+    ensure!(w == h, "the picture is {w}x{h}: a feed picture must be square (crop it first)");
+    ensure!(w <= PICTURE_SIDE, "the picture is {w}x{h}: at most {PICTURE_SIDE}x{PICTURE_SIDE} (scale it first)");
+    let mut pixels = vec![0u8; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels).map_err(|e| anyhow::anyhow!("the picture could not be decoded: {e}"))?;
+    pixels.truncate(frame.buffer_size());
+    let (color, pixels) = match frame.color_type {
+        png::ColorType::Rgb | png::ColorType::Rgba => (frame.color_type, pixels),
+        png::ColorType::Grayscale => (png::ColorType::Rgb, pixels.iter().flat_map(|&g| [g, g, g]).collect()),
+        png::ColorType::GrayscaleAlpha => {
+            (png::ColorType::Rgba, pixels.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect())
+        }
+        png::ColorType::Indexed => anyhow::bail!("the picture's palette could not be expanded"),
+    };
+    ensure!(frame.bit_depth == png::BitDepth::Eight, "the picture could not be reduced to 8 bits per channel");
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Best);
+        let mut writer = enc.write_header()?;
+        writer.write_image_data(&pixels)?;
+        writer.finish()?;
+    }
+    ensure!(
+        out.len() <= PICTURE_BYTES,
+        "the picture is {} bytes as the hub stores it: at most {PICTURE_BYTES} (use fewer colours or a smaller size)",
+        out.len()
+    );
+    Ok(out)
 }
 
 #[cfg(test)]
