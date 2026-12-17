@@ -1,0 +1,235 @@
+//! Feeds, part A2 (Mail hub 2.11.0): push for feed-aware devices (contract
+//! A6). A real HTTP delivery to a local receiver. Run with --features
+//! push-test.
+//!
+//! - `POST /api/push` takes `feeds` (default false) for both registration
+//!   kinds; resending the registration without it turns it off.
+//! - Only visible new incoming posts above H, to subscribed accounts, on
+//!   devices registered with `feeds: true`, are pushed. Never backlog, own
+//!   posts, reactions, withdrawals, names, or an account that only inspects,
+//!   unsubscribed, in Do not disturb or blocking the author.
+#![cfg(feature = "push-test")]
+mod support;
+
+use axum::{
+    body::{Body, Bytes},
+    extract::{Request, State},
+    Router,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use http::{HeaderMap, Response};
+use http_body_util::BodyExt;
+use mailhub::Hub;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use support::*;
+use tokio::sync::mpsc;
+use web_push_native::p256::{elliptic_curve::sec1::ToEncodedPoint, SecretKey};
+
+type Id = (String, String);
+
+#[derive(Clone)]
+struct Receiver {
+    received: mpsc::UnboundedSender<(String, Bytes)>,
+}
+
+async fn receive(State(state): State<Receiver>, req: Request) -> Response<Body> {
+    let (parts, body) = req.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    state.received.send((parts.uri.path().to_string(), bytes)).unwrap();
+    Response::builder().status(201).body(Body::empty()).unwrap()
+}
+
+async fn register(hub: &Arc<Hub>, name: &str) -> Id {
+    let slug = format!("{name}.fp.{}", token_hex3());
+    let secret = token_hex16();
+    let r = Call::new("POST", "/api/register")
+        .auth(pair(&slug, &secret))
+        .json(json!({ "slug": slug, "org_name": name, "username": "fp", "kind": "person" }))
+        .send(hub)
+        .await;
+    assert_eq!(r.code(), 200, "register {slug}: {}", r.text());
+    (slug, secret)
+}
+
+async fn post(hub: &Arc<Hub>, who: &Id, path: &str, body: Value) -> Resp {
+    Call::new("POST", path).auth(pair(&who.0, &who.1)).json(body).send(hub).await
+}
+
+async fn feed_post(hub: &Arc<Hub>, hub_id: &str, who: &Id, feed: &str, op: &str, body: &str) -> String {
+    let r = post(hub, who, "/api/feeds/send", json!({ "hub_id": hub_id, "feed_id": feed, "op": op, "body": body, "create_if_missing": true })).await;
+    assert_eq!(r.code(), 200, "send {op}: {}", r.text());
+    r.json()["post_id"].as_str().unwrap().to_string()
+}
+
+async fn subscribe(hub: &Arc<Hub>, hub_id: &str, who: &Id, feed: &str, limit: u64) {
+    let r = Call::new("POST", "/api/feeds/subscribe")
+        .auth(pair(&who.0, &who.1))
+        .header("idempotency-key", format!("k{}", token_hex16()))
+        .json(json!({ "hub_id": hub_id, "feed_id": feed, "limit": limit }))
+        .send(hub)
+        .await;
+    assert_eq!(r.code(), 200, "subscribe: {}", r.text());
+}
+
+/// Wait until the fan-out worker has handled every committed feed change.
+async fn fanned(sql: &tokio_postgres::Client) {
+    for _ in 0..200 {
+        let left: i64 = sql.query_one("SELECT count(*) FROM feeds WHERE fanned_through < change_seq", &[]).await.unwrap().get(0);
+        if left == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the fan-out worker did not catch up within 5 s");
+}
+
+async fn pending(sql: &tokio_postgres::Client, slug: &str) -> i64 {
+    sql.query_one("SELECT COALESCE(sum(pending), 0)::bigint FROM device_push WHERE slug = $1", &[&slug]).await.unwrap().get(0)
+}
+
+async fn dispatch(h: &Arc<Hub>, c: &tokio_postgres::Client) -> usize {
+    c.batch_execute("UPDATE device_push SET next_attempt = now() - interval '1 second' WHERE next_attempt IS NOT NULL").await.unwrap();
+    mailhub::push::dispatch_due(h).await.unwrap()
+}
+
+fn keys() -> (String, String) {
+    let private = SecretKey::from_slice(&[7u8; 32]).unwrap();
+    (URL_SAFE_NO_PAD.encode(private.public_key().to_encoded_point(false).as_bytes()), URL_SAFE_NO_PAD.encode([9u8; 16]))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_registration_takes_feeds_default_false() {
+    let pg = TestPg::start();
+    let database = pg.fresh_db("fpreg").await;
+    let data = std::env::temp_dir().join(format!("fpreg-{}", token_hex16()));
+    let hub = hub(&database, &data, &[]).await;
+    let sql = sql_client(&database).await;
+    let bob = register(&hub, "bob").await;
+    assert_eq!(post(&hub, &bob, "/api/sync", json!({ "device_id": "phone", "wait": 0 })).await.code(), 200);
+    let (p256dh, auth) = keys();
+    // a loopback endpoint the hub's endpoint policy admits under push-test
+    // (a name that does not resolve is refused before any feed code runs)
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/id", listener.local_addr().unwrap());
+    let base = json!({ "device_id": "phone", "endpoint": endpoint, "p256dh": p256dh, "auth": auth });
+    let feeds_of = || async { sql.query_one("SELECT feeds FROM device_push WHERE device_id = 'phone'", &[]).await.unwrap().get::<_, bool>(0) };
+
+    let r = post(&hub, &bob, "/api/push", base.clone()).await;
+    assert_eq!(r.json(), json!({ "registered": true }), "{}", r.text());
+    assert!(!feeds_of().await, "default false");
+    let mut on = base.clone();
+    on["feeds"] = json!(true);
+    assert_eq!(post(&hub, &bob, "/api/push", on.clone()).await.json(), json!({ "registered": true }));
+    assert!(feeds_of().await);
+    // the complete registration again, without feeds: off
+    assert_eq!(post(&hub, &bob, "/api/push", base.clone()).await.code(), 200);
+    assert!(!feeds_of().await, "resending without feeds turns it off");
+    for bad in [json!("yes"), json!(1), Value::Null] {
+        let mut b = base.clone();
+        b["feeds"] = bad.clone();
+        let r = post(&hub, &bob, "/api/push", b).await;
+        assert_eq!(r.code(), 422, "{bad}: {}", r.text());
+    }
+    // webpush takes it too
+    let mut web = on.clone();
+    web["kind"] = json!("webpush");
+    web["vapid"] = json!(URL_SAFE_NO_PAD.encode([11u8; 32]));
+    web["navigate"] = json!("http://localhost:8080");
+    assert_eq!(post(&hub, &bob, "/api/push", web).await.json(), json!({ "registered": true }));
+    assert!(feeds_of().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unifiedpush_wakes_only_for_new_visible_incoming_posts_of_subscribed_feeds() {
+    let pg = TestPg::start();
+    let database = pg.fresh_db("fpup").await;
+    let data = std::env::temp_dir().join(format!("fpup-{}", token_hex16()));
+    let hub = hub(&database, &data, &[]).await;
+    let sql = sql_client(&database).await;
+    let hid = Call::new("GET", "/healthz").send(&hub).await.json()["hub_id"].as_str().unwrap().to_string();
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+    let carol = register(&hub, "carol").await;
+    let dave = register(&hub, "dave").await;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(receive).with_state(Receiver { received: tx });
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let (p256dh, auth) = keys();
+    for (who, feeds) in [(&bob, true), (&carol, true), (&dave, false)] {
+        assert_eq!(post(&hub, who, "/api/sync", json!({ "device_id": "phone", "wait": 0 })).await.code(), 200);
+        let reg = json!({ "device_id": "phone", "endpoint": format!("{base}/{}", who.0), "p256dh": p256dh, "auth": auth, "feeds": feeds });
+        assert_eq!(post(&hub, who, "/api/push", reg).await.json(), json!({ "registered": true }));
+    }
+
+    // backlog, then subscriptions: bob and dave subscribe, carol only reads
+    let p1 = feed_post(&hub, &hid, &alice, "build", "m1", "backlog").await;
+    subscribe(&hub, &hid, &bob, "build", 32).await;
+    subscribe(&hub, &hid, &dave, "build", 0).await;
+    let r = Call::new("POST", "/api/feeds/read")
+        .auth(pair(&carol.0, &carol.1))
+        .header("idempotency-key", "c-read")
+        .json(json!({ "hub_id": hid, "feed_id": "build" }))
+        .send(&hub)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    fanned(&sql).await;
+    assert_eq!(pending(&sql, &bob.0).await, 0, "subscription history is quiet");
+
+    // a new post by alice: bob (subscribed, feeds:true) is woken; carol
+    // (inspector) and dave (feeds:false) are not
+    feed_post(&hub, &hid, &alice, "build", "m2", "new").await;
+    fanned(&sql).await;
+    assert!(pending(&sql, &bob.0).await > 0, "bob is queued");
+    assert_eq!(pending(&sql, &carol.0).await, 0, "an inspector is never pushed");
+    assert_eq!(pending(&sql, &dave.0).await, 0, "a device without feeds is not woken for feeds");
+    assert!(dispatch(&hub, &sql).await >= 1);
+    let (path, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(path, format!("/{}", bob.0));
+    assert_eq!(&body[..], b"wake", "content-free signal");
+    while let Ok(Some(extra)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+        panic!("one push only, got another to {}", extra.0);
+    }
+
+    // never: bob's own post, a reaction, a withdrawal, a name change
+    let own = feed_post(&hub, &hid, &bob, "build", "b1", "mine").await;
+    let r = post(&hub, &alice, "/api/feeds/reactions", json!({ "hub_id": hid, "feed_id": "build", "post_id": own, "action": "add", "emoji": "👍", "op": "e1" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let r = post(&hub, &alice, "/api/feeds/remove", json!({ "hub_id": hid, "feed_id": "build", "post_id": p1, "op": "d1" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let r = post(&hub, &alice, "/api/feeds/name", json!({ "hub_id": hid, "feed_id": "build", "name": "Build", "op": "n1" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    fanned(&sql).await;
+    assert_eq!(pending(&sql, &bob.0).await, 0, "own posts, reactions, withdrawals and names never push");
+
+    // a blocked author is not eligible
+    assert_eq!(post(&hub, &bob, "/api/blocks", json!({ "address": alice.0, "blocked": true })).await.code(), 200);
+    feed_post(&hub, &hid, &alice, "build", "m3", "from a blocked author").await;
+    fanned(&sql).await;
+    dispatch(&hub, &sql).await;
+    assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "nothing for a blocked author");
+    assert_eq!(post(&hub, &bob, "/api/blocks", json!({ "address": alice.0, "blocked": false })).await.code(), 200);
+
+    // Do not disturb holds it at dispatch
+    assert_eq!(post(&hub, &bob, "/api/status", json!({ "status": "dnd" })).await.code(), 200);
+    feed_post(&hub, &hid, &alice, "build", "m4", "during dnd").await;
+    fanned(&sql).await;
+    dispatch(&hub, &sql).await;
+    assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "nothing during DND");
+    assert_eq!(post(&hub, &bob, "/api/status", json!({ "status": "auto" })).await.code(), 200);
+
+    // unsubscribed: nothing, also for a post queued before the unsubscribe
+    feed_post(&hub, &hid, &alice, "build", "m5", "queued").await;
+    let st = Call::new("GET", &format!("/api/feeds/resolve?hub_id={hid}&feed_id=build")).auth(pair(&bob.0, &bob.1)).send(&hub).await.json();
+    let r = post(&hub, &bob, "/api/feeds/state", json!({ "hub_id": hid, "feed_id": "build", "op": "off", "if_rev": st["feed"]["state"]["rev"], "mode": "off" })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    fanned(&sql).await;
+    dispatch(&hub, &sql).await;
+    assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "unsubscribing stops pending alerts");
+}
