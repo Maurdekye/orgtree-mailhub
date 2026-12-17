@@ -28,6 +28,10 @@ pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let Ok(limit) = blobs::attachment_limit(&hub.cfg) else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "attachment limit configuration is invalid");
     };
+    // v2.11.0: the one cap on posts a feed answer returns (contract A1)
+    let Ok(max_feed_history) = crate::feeds::limits::max_feed_history(&hub.cfg) else {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "max_feed_history configuration is invalid");
+    };
     let (admitted, token_info) = match crate::tokens::header_token(&req.headers) {
         Some(raw) => {
             let (tok, info) = hub.tokens.probe_health_token(&hub.db, raw, req.peer_ip).await;
@@ -51,6 +55,8 @@ pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         "features": features(hub),
         // v2.7.0: how many threads two addresses keep between them
         "max_threads_per_pair": hub.cfg.threads_per_pair,
+        // v2.11.0: feeds (contract A1)
+        "max_feed_history": max_feed_history,
         // the hub's clock in unix milliseconds, so a client on several hubs
         // can estimate each one's offset (lazy history orders by hub times)
         "now": clock::now().timestamp_millis(),
@@ -122,7 +128,7 @@ fn features(hub: &Hub) -> Vec<&'static str> {
 /// The protocol additions this hub serves (docs/v2-additions.md), so a
 /// client can tell what a hub supports without probing routes.
 pub const FEATURES: &[&str] =
-    &["person", "profile", "profile_pictures", "reply_to", "sync", "devices", "history", "delete", "long_messages", "message_limit", "directory", "uploads", "link", "device_keys", "active", "lazy_history", "door", "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible", "translate", "webpush", "last_active", "blocking", "lockdown", "profile_at", "attachment-copy", "threads", "private_read", "client_kinds", "cancel_send", "thread_pictures", "reactions", "client_kind_system", "secure_hubs", "offline"];
+    &["person", "profile", "profile_pictures", "reply_to", "sync", "devices", "history", "delete", "long_messages", "message_limit", "directory", "uploads", "link", "device_keys", "active", "lazy_history", "door", "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible", "translate", "webpush", "last_active", "blocking", "lockdown", "profile_at", "attachment-copy", "threads", "private_read", "client_kinds", "cancel_send", "thread_pictures", "reactions", "client_kind_system", "secure_hubs", "offline", "feeds"];
 
 /// v1 read the page in text mode, so line endings reached the browser as
 /// `\n` whatever the checkout's were; the embedded copy is served the same.
