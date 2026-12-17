@@ -7,6 +7,7 @@
 //! differs by its trailing slash.
 
 pub mod blocks;
+pub mod feeds;
 pub mod lockdown;
 pub mod files;
 pub mod history;
@@ -90,6 +91,9 @@ pub struct Hub {
     pub tokens: crate::tokens::Tokens,
     /// stops `tokens::watch_loop` when this `Hub` drops
     pub(crate) _watch_stop: CancelOnDrop,
+    /// wakes the feed fan-out worker after a commit that recorded a feed
+    /// change (v2.11.0; `crate::feeds::fanout`)
+    pub feed_fanout: Arc<tokio::sync::Notify>,
 }
 
 pub type Resp = Response<Body>;
@@ -356,12 +360,17 @@ enum Route {
     Index,
     UiData,
     UiMessages,
+    /// v2.11.0: every `/api/feeds` path; the method is checked by `api::feeds`
+    Feeds(feeds::FeedPath),
 }
 
 /// Starlette's route table: `Some(Ok(route))` on a full match,
 /// `Some(Err(allowed))` when only the method differs, `None` otherwise.
 fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
     use Route::*;
+    if let Some(p) = feeds::path(path) {
+        return Some(Ok(Feeds(p)));
+    }
     if path == "/api/profile-picture" {
         return Some(if matches!(*method, Method::GET | Method::POST) { Ok(Picture) } else { Err("GET, POST") });
     }
@@ -710,6 +719,7 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         Route::Index => Ok(ops::index()),
         Route::UiData => ops::ui_data(hub).await,
         Route::UiMessages => ops::ui_messages(hub, req).await,
+        Route::Feeds(p) => feeds::handle(hub, p, req).await,
     }
 }
 
@@ -748,5 +758,9 @@ mod tests {
         assert_eq!(route(&Method::DELETE, "/api/messages/abc/cancel"), Some(Ok(Route::DeleteMessage)));
         assert_eq!(route(&Method::POST, "/api/reactions"), Some(Ok(Route::Reactions)));
         assert_eq!(route(&Method::GET, "/api/reactions"), Some(Err("POST")));
+        // v2.11.0: feed paths take every method; api::feeds answers a wrong one
+        assert_eq!(route(&Method::GET, "/api/feeds"), Some(Ok(Route::Feeds(feeds::FeedPath::List))));
+        assert_eq!(route(&Method::DELETE, "/api/feeds/send"), Some(Ok(Route::Feeds(feeds::FeedPath::Send))));
+        assert_eq!(route(&Method::GET, "/api/feeds/nothing"), None);
     }
 }

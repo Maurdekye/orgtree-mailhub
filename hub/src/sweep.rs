@@ -118,6 +118,8 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
     }
     // v2.7.0: closed threads without mail that stayed closed long enough
     let threads = crate::threads::sweep(hub, cutoff(hub.cfg.retention_days.unwrap_or(crate::threads::CLOSED_DAYS_WITHOUT_RETENTION))?).await?;
+    // v2.11.0: feed retention, staged feed uploads, empty feeds, old receipts
+    crate::feeds::sweep(hub).await?;
     let Some(org_days) = hub.cfg.org_retention_days else {
         return Ok(Swept { messages, attachments, pruned: Vec::new(), threads });
     };

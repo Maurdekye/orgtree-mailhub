@@ -9,6 +9,7 @@
 //!                                             manage hub access tokens (v2.10.0)
 //!     orgtree-mailhub invite <create|list|revoke> ...
 //!                                             manage hub access invites (v2.10.0)
+//!     orgtree-mailhub feed <command> ...       the operator's feed commands (v2.11.0)
 //!     orgtree-mailhub healthcheck             exit 0 when the local hub answers /healthz
 //!     orgtree-mailhub version
 
@@ -18,7 +19,7 @@ use std::process::ExitCode;
 use mailhub::{import, server, Config, VERSION};
 
 const USAGE: &str =
-    "usage: orgtree-mailhub [serve | migrate | import-sqlite [PATH] [--merge] | remove-address SLUG... | token <create|list|revoke> | invite <create|list|revoke> | healthcheck | version]";
+    "usage: orgtree-mailhub [serve | migrate | import-sqlite [PATH] [--merge] | remove-address SLUG... | token <create|list|revoke> | invite <create|list|revoke> | feed <command> | healthcheck | version]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -103,6 +104,12 @@ fn main() -> ExitCode {
                 let db = mailhub::db::Db::new(&cfg)?;
                 db.migrate().await?;
                 mailhub::tokens::cli_invite(&db, &cfg, &args[1..]).await
+            }
+            "feed" => {
+                mailhub::log::init_tracing(cfg.verbose);
+                let db = mailhub::db::Db::new(&cfg)?;
+                db.migrate().await?;
+                mailhub::feeds::admin::cli(&db, &cfg, &args[1..]).await
             }
             other => Err(anyhow::anyhow!("unknown command {other:?}\n{USAGE}")),
         }

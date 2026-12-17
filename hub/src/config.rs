@@ -79,6 +79,11 @@ pub struct Config {
     /// Reconciliation cadence in milliseconds for `tokens::watch_loop` (5000 ms
     /// default; overridable in debug/test builds via `HUB_TOKEN_RECONCILE_MS`).
     pub token_reconcile_ms: u64,
+    /// `HUB_MAX_FEED_HISTORY`: the startup cap on the posts one feed read,
+    /// subscribe or send-with-unread returns (v2.11.0, 256 unless the
+    /// operator changes it). The runtime file's `max_feed_history` wins: read
+    /// the cap through `crate::feeds::limits::max_feed_history`.
+    pub max_feed_history: u32,
 }
 
 /// The WebSocket stream's timers (spec section 7.1).
@@ -130,6 +135,7 @@ impl std::fmt::Debug for Config {
             .field("stream_max", &self.stream_max)
             .field("threads_per_pair", &self.threads_per_pair)
             .field("secure", &self.secure)
+            .field("max_feed_history", &self.max_feed_history)
             .finish()
     }
 }
@@ -201,6 +207,17 @@ impl Config {
             Some(v) => anyhow::bail!("HUB_SECURE must be 0, 1, false, or true, got {v:?}"),
         };
         let token_reconcile_ms = token_reconcile_ms(get("HUB_TOKEN_RECONCILE_MS"));
+        // v2.11.0: a positive whole number; anything else stops the start
+        let max_feed_history = match get("HUB_MAX_FEED_HISTORY").map(py_strip) {
+            None | Some("") => crate::feeds::limits::DEFAULT_MAX_FEED_HISTORY,
+            Some(_) => {
+                let n = int("HUB_MAX_FEED_HISTORY", 0)?;
+                if n < 1 || n > u32::MAX as i128 {
+                    anyhow::bail!("HUB_MAX_FEED_HISTORY must be a positive whole number, got {n}");
+                }
+                n as u32
+            }
+        };
         let raw_hub_name = py_strip(get("HUB_NAME").unwrap_or("")).to_string();
         let hub_name_explicit = !raw_hub_name.is_empty();
         Ok(Config {
@@ -247,6 +264,7 @@ impl Config {
             threads_per_pair,
             secure,
             token_reconcile_ms,
+            max_feed_history,
         })
     }
 

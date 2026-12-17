@@ -54,6 +54,7 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
         reactions_rate: Default::default(),
         tokens: Default::default(),
         _watch_stop: api::CancelOnDrop(watch_stop.clone()),
+        feed_fanout: Arc::new(tokio::sync::Notify::new()),
     });
     // v2.10.0 (`secure_hubs`): load access tokens and start LISTEN before returning
     hub.tokens.load_initial(&hub.cfg, &hub.db).await.context("could not load access tokens")?;
@@ -124,6 +125,8 @@ pub async fn serve(cfg: Config) -> Result<()> {
     tokio::spawn(api::sync::presence_loop(hub.clone()));
     let push_task = tokio::spawn(crate::push::run(hub.clone()));
     tokio::spawn(crate::translate::run(hub.clone()));
+    // v2.11.0: spreads feed changes to subscribers' news and push
+    tokio::spawn(crate::feeds::fanout::run(hub.clone()));
     {
         let hub = hub.clone();
         tokio::spawn(async move {

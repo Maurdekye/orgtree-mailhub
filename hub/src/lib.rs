@@ -26,6 +26,7 @@ pub mod lockdown;
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod feeds;
 pub mod import;
 pub mod kinds;
 pub mod log;

@@ -422,14 +422,23 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             // v2.7.0 / v2.9.0: threads and reaction logs belong to their owners.
             // A previous owner's go with this claim, in the same transaction, and
             // the other side of each thread is told; this owner's are kept.
+            // v2.11.0: so does its feed state; its staged feed uploads' bytes
+            // go after the commit
+            let mut feed_files: Vec<String> = Vec::new();
             let removed = if inserted == 1 {
                 crate::reactions::owner_changed(&tx, &slug, &fp).await?;
+                feed_files = crate::feeds::owner_changed(&tx, &slug, &fp).await?;
                 crate::threads::owner_changed(&tx, &slug, &fp).await?
             } else {
                 Default::default()
             };
             tx.commit().await?;
             removed.done(hub);
+            for id in &feed_files {
+                if let Some(p) = crate::blobs::blob_path(&hub.cfg.blob_dir(), id) {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+            }
             if !reg_lock_wake.is_empty() {
                 hub.presence.wake(reg_lock_wake.iter().map(String::as_str));
             }
