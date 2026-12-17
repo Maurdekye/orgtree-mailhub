@@ -4,7 +4,7 @@ Structured, zero-app-state Rust client library for the **Orgtree Mail hub** prot
 
 - **Cross-target:** Windows, macOS, Linux, Android (`aarch64-linux-android`), and browsers (`wasm32-unknown-unknown` via browser `fetch` + `WebSocket`).
 - **Client features:** `/healthz` capability cache + clock offset, secure hub tokens and invite redemption, symmetric `ClientKind` (`person`, `agent/*`, `agent/org/*`, `system/*`, custom), WebSocket `/api/stream` carrier with automatic HTTP long-poll fallback, `SyncSession`, first-class multiplexed `PollSession` + `ack`, `ConnectorRunner` with crash-safe cursor checkpointing, `cancel_send`, threads + `thread_pictures`, 8 MiB resumable uploads, `Range`/`If-Range` resumable downloads with EOF rewind protection, receipts (`delivered`/`read`/`seen`), presence/status/typing, profile LWW + pictures, blocks/lockdown, and structured typed `Refusal` errors.
-- **Zero central infrastructure:** consume via pinned Cargo Git tag (`v2.10.0`) or workspace path dependency.
+- **Zero central infrastructure:** consume via pinned Cargo Git tag (`v2.10.1`) or workspace path dependency.
 
 ## Documentation
 

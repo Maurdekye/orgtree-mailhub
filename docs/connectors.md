@@ -10,7 +10,7 @@ The crate lives in `client/` inside the `orgtree-mailhub` repository (package ve
 
 ```toml
 [dependencies]
-orgtree-mailhub-client = { git = "https://github.com/maurdekye/orgtree-mailhub", tag = "v2.10.0" }
+orgtree-mailhub-client = { git = "https://github.com/maurdekye/orgtree-mailhub", tag = "v2.10.1" }
 ```
 
 Or inside a local workspace / submodule:
