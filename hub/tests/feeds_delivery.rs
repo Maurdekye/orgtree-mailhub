@@ -726,3 +726,62 @@ async fn feed_news_refresh_on_blocks_and_lockdown() {
     let b2 = sync_feeds(&hub, &bob, "desk", &b1c, 2.0).await;
     assert_eq!(news_of(&b2, "build"), vec!["refresh"], "{b2}");
 }
+
+/// A6 "Stream transport": the same `feeds` cursors on the stream's sync and
+/// poll frames, and a parked stream poll answers when a feed changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feed_news_over_the_stream() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message;
+    let (_pg, _url, hub, hid) = fresh_hub("fdstream", &[]).await;
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+    board(&hub, &hid, &alice, "build", 1).await;
+    assert_eq!(subscribe(&hub, &hid, &bob, "build", json!({ "limit": 0 })).await.code(), 200);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = hub.shutdown.clone();
+    let hub_ws = hub.clone();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mailhub::server::full_app(hub_ws)).with_graceful_shutdown(stop.cancelled_owned()).await;
+    });
+    let mut req = format!("ws://{addr}/api/stream").into_client_request().unwrap();
+    req.headers_mut().insert("Sec-WebSocket-Protocol", "orgtree-hub-stream.1".parse().unwrap());
+    req.headers_mut().insert("X-Org-Auth", pair(&bob.0, &bob.1).parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws.send(Message::Text(json!({ "type": "hello", "v": 1 }).to_string().into())).await.unwrap();
+    let _welcome = ws.next().await.unwrap().unwrap();
+    type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+    async fn answer(ws: &mut Ws, frame: Value) -> Value {
+        ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+        loop {
+            let m = tokio::time::timeout(std::time::Duration::from_secs(15), ws.next()).await.expect("an answer frame").unwrap().unwrap();
+            let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+            if v["type"] == json!("answer") {
+                return v;
+            }
+        }
+    }
+    let a = answer(&mut ws, json!({ "type": "sync", "id": 1, "body": { "device_id": "desk", "wait": 0, "feeds": "" } })).await;
+    assert_eq!(a["status"], json!(200), "{a}");
+    assert_eq!(news_of(&a["body"]["feeds"], "build"), vec!["state"], "{a}");
+    let a = answer(&mut ws, json!({ "type": "poll", "id": 2, "body": { "wait": 0, "feeds": { bob.0.clone(): "" } } })).await;
+    assert_eq!(a["status"], json!(200), "{a}");
+    let cur = s(&a["body"]["feeds"][&bob.0]["cursor"]);
+    assert_eq!(news_of(&a["body"]["feeds"][&bob.0], "build"), vec!["state"], "{a}");
+    let poster = {
+        let (hub, alice, hid) = (hub.clone(), alice.clone(), hid.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            feed_post(&hub, &hid, &alice, "build", "m1", "over the stream").await
+        })
+    };
+    let a = answer(&mut ws, json!({ "type": "poll", "id": 3, "body": { "wait": 10, "feeds": { bob.0.clone(): cur } } })).await;
+    assert_eq!(news_of(&a["body"]["feeds"][&bob.0], "build"), vec!["dirty"], "{a}");
+    poster.await.unwrap();
+    let _ = ws.close(None).await;
+    hub.shutdown.cancel();
+    let _ = srv.await;
+}
