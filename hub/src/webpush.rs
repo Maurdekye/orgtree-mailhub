@@ -387,9 +387,9 @@ fn post_says(n: &Note) -> String {
     }
 }
 
-/// The feed notification of one wake (P3, K26), its own push beside the
-/// mail one. Preview on, one feed: "<name or #slug> · <sender>", the post's
-/// text or "N new posts", opening `#/feed/<hub_id>/<slug>` with tag
+/// The feed notification of one wake (P3, K26, K33), its own push beside
+/// the mail one. Preview on, one feed: one post "<name or #slug> · <sender>"
+/// and its text, several "<name or #slug>" and "N new posts", opening `#/feed/<hub_id>/<slug>` with tag
 /// `hf-<slug>`; several feeds: "N new posts", "In A and B" (as the mail
 /// wording for several senders), the bare app address, `hf-many`. Preview
 /// off: "Hubchat", "New post" or "N new posts", the bare app address,
@@ -401,9 +401,10 @@ pub fn feed_payload(feeds: &[FeedNote], navigate: &str, hub_id: &str, preview: b
     }
     if let [one] = feeds {
         let feed = one.shown();
-        let title = match &one.newest {
-            Some(n) => format!("{feed} · {}", cut(n.who(), TITLE_MAX.saturating_sub(feed.chars().count() + 3).max(1))),
-            None => feed,
+        // one post: "<feed> · <sender>"; several: the feed alone (K33, P3)
+        let title = match (&one.newest, one.count) {
+            (Some(n), 1) => format!("{feed} · {}", cut(n.who(), TITLE_MAX.saturating_sub(feed.chars().count() + 3).max(1))),
+            _ => feed,
         };
         let body = match (&one.newest, one.count) {
             (Some(n), 1) => post_says(n),
