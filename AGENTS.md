@@ -13,9 +13,12 @@
     transaction; `read`/`mark_read` take no head lock and start at
     `feed_accounts`.
   - `read` is one REPEATABLE READ transaction (one snapshot per answer):
-    its account-row lock is a no-op UPDATE, so an overlapping read of the
+    it takes its account row FOR UPDATE, so an overlapping read of the
     same account fails 40001 and is retried (at most 5 tries); the retry
-    finds a committed twin's receipt and replays it. Every read mark goes
+    finds a committed twin's receipt and replays it. Never write a row
+    twice in that transaction: the second UPDATE of a row the transaction
+    already wrote runs its foreign-key check, whose KEY SHARE on the
+    `feeds` row fails 40001 whenever someone posted since the snapshot. Every read mark goes
     through `feeds::marks::mark` (also the position, K35).
   - `hub/src/feeds/` holds the shared rules (admission, the A7 envelope,
     limits, the per-reader `View`, cursors, receipts, the change log, the

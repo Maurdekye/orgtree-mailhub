@@ -236,8 +236,7 @@ struct AccountRow {
     last_seen_seq: Option<i64>,
 }
 
-/// Take the caller's account row (by a no-op UPDATE), creating it when
-/// missing. A
+/// Take the caller's account row FOR UPDATE, creating it when missing. A
 /// row a previous owner of the address left is replaced (register removes
 /// those already; this is the guard).
 async fn account_row(tx: &impl GenericClient, feed_n: i64, me: &Account) -> Result<AccountRow, tokio_postgres::Error> {
@@ -248,12 +247,15 @@ async fn account_row(tx: &impl GenericClient, feed_n: i64, me: &Account) -> Resu
         &[&feed_n, &me.slug, &me.fp],
     )
     .await?;
-    // a write, not only a lock: at REPEATABLE READ (`read`) a call whose
-    // snapshot predates another call's commit on this row then fails with a
-    // serialization error and is retried, and its retry sees that receipt
+    // a lock, not a write: at REPEATABLE READ (`read`) FOR UPDATE on a row
+    // another call changed after this snapshot fails with a serialization
+    // error (40001), so the call is retried and its retry sees that receipt.
+    // NOT a no-op UPDATE: a second UPDATE of a row this transaction already
+    // wrote runs the foreign-key check, whose KEY SHARE on the `feeds` row
+    // fails 40001 whenever anyone posted since the snapshot.
     let r = db::query_one(
         tx,
-        "UPDATE feed_accounts SET read_rev = read_rev WHERE feed_n = $1 AND slug = $2 RETURNING read_through, last_seen_seq",
+        "SELECT read_through, last_seen_seq FROM feed_accounts WHERE feed_n = $1 AND slug = $2 FOR UPDATE",
         &[&feed_n, &me.slug],
     )
     .await?;

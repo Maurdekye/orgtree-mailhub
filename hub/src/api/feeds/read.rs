@@ -6,8 +6,9 @@
 //!
 //! One REPEATABLE READ transaction is the answer's snapshot (contract A2).
 //! It reads the feed and the caller's state, takes the caller's account row
-//! (lock step 3; it writes the row, so an overlapping call on the same
-//! account fails with a serialization error), looks the key up, selects,
+//! FOR UPDATE (lock step 3; a row an overlapping call of the same account
+//! changed since the snapshot fails with a serialization error), looks the
+//! key up, selects,
 //! marks exactly the returned posts (`marks::mark`, which also moves the
 //! position, K35), keeps the receipt and logs the `state` hint last. A
 //! serialization failure retries the whole transaction a bounded number of
