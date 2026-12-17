@@ -423,12 +423,11 @@ impl FeedsState {
         let newer = newer_list.len() as u64;
         let newer_unread = newer_list.iter().filter(|p| self.is_unread(slug, feed, p)).count() as u64;
         let unread_cursor = if allow_unread_cursor && !unread_only && more_unread > 0 {
-            let nearest = visible.iter().filter(|p| p.seq < lo).next_back();
+            let nearest = visible.iter().rfind(|p| p.seq < lo);
             match nearest {
                 Some(p) if !self.is_unread(slug, feed, p) => visible
                     .iter()
-                    .filter(|p| p.seq < lo && self.is_unread(slug, feed, p))
-                    .next_back()
+                    .rfind(|p| p.seq < lo && self.is_unread(slug, feed, p))
                     .map(|p| format!("U{}", p.seq)),
                 _ => None,
             }

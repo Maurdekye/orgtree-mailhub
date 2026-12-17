@@ -35,7 +35,7 @@ async fn client(hub: &MockHub, label: &str) -> (HubClient, Identity) {
 
 fn feed_refusal(e: &Error) -> &mailhub_client::FeedRefusal {
     match e {
-        Error::Refused(Refusal::Feed(f)) => &**f,
+        Error::Refused(Refusal::Feed(f)) => f,
         other => panic!("expected a feed refusal, got {other:?}"),
     }
 }
