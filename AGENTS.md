@@ -64,9 +64,13 @@
   silently drops the key). `FeedStateRequest` takes the required `if_rev` in its
   constructor and sends `listed: false` alone: the hub judges it (K28). A
   delivery `picture` change reads `revision` as optional (K29). A feed upload
-  is ONE request, so its time limit grows with the size (`upload_timeout`);
-  downloads and long bodies have no total limit but an idle bound (the
-  request timeout per answer and per chunk, failing as `Io(TimedOut)`). The mock (`client/src/mock/feeds.rs`) lists its
+  is ONE request: natively it streams and has no total limit but an idle
+  bound (no chunk handed over and no answer for 120 s or the request timeout,
+  if longer: `Io(TimedOut)`, the hub keeps nothing, send the whole file
+  again); wasm32 cannot stream and keeps a size limit at the mail floor
+  (`wasm_upload_timeout`, 120 s per 8 MiB). Downloads and long bodies have no
+  total limit but an idle bound (the request timeout per answer and per
+  chunk, failing as `Io(TimedOut)`). The mock (`client/src/mock/feeds.rs`) lists its
   simplifications in its header. [decided: user via the feeds lead
   2026-12-17 (clarifications K1-K29, P1-P8); verified: client/src/{types/feeds,
   feed_api,error,capabilities,sync,poll,mock,mock/feeds}.rs;
