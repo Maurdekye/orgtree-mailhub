@@ -936,16 +936,18 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
     if mode.is_none() && listed.is_none() {
         return Err(invalid("mode or listed is required"));
     }
-    let if_rev = dec(p, "if_rev")?;
+    let Some(if_rev) = dec(p, "if_rev")? else {
+        return Err(invalid("if_rev is required (K28)"));
+    };
     let a = st.account(me, &feed);
-    if if_rev.is_some_and(|r| r != a.rev) {
+    if if_rev != a.rev {
         return Err((
             StatusCode::CONFLICT,
             json!({"code": "feed_conflict", "reason": "revision", "rev": a.rev.to_string(), "detail": "stale revision"}),
         ));
     }
-    if listed == Some(false) && mode != Some("off") {
-        return Err(invalid("only off permits listed false"));
+    if listed == Some(false) && mode != Some("off") && a.subscribed {
+        return Err(invalid("listed false only for an account that ends up off (K28)"));
     }
     if mode == Some("off") {
         a.subscribed = false;

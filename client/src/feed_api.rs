@@ -304,9 +304,6 @@ impl HubClient {
                 if req.mode.is_none() && req.listed.is_none() {
                     return Err(invalid("set_feed_state needs mode off and/or listed"));
                 }
-                if req.listed == Some(false) && req.mode != Some(FeedMode::Off) {
-                    return Err(invalid("listed false is allowed only together with mode off"));
-                }
                 self.feed_hub(&mut req.hub_id).await?;
                 self.feed_post("/api/feeds/state", &to_object(&req)?, None).await
             })

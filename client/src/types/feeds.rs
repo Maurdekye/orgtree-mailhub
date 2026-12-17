@@ -734,9 +734,13 @@ pub struct FeedStateRequest {
     pub slug: Option<String>,
     pub feed_id: String,
     pub op: String,
-    #[serde(with = "dec_opt", skip_serializing_if = "Option::is_none")]
-    pub if_rev: Option<u64>,
+    /// REQUIRED (K28): the `Feed.state.rev` last seen, `0` for an account with no state
+    /// on the feed yet. A stale one is 409 reason `revision`.
+    #[serde(with = "dec")]
+    pub if_rev: u64,
     /// Only [`FeedMode::Off`] is accepted here; subscribing is `subscribe_feed`.
+    /// `listed: false` is the hub's to judge (K28: accepted only when the account ends
+    /// up off), so the client sends it as given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<FeedMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -744,20 +748,21 @@ pub struct FeedStateRequest {
 }
 
 impl FeedStateRequest {
-    pub fn new(feed_id: impl Into<String>) -> Self {
+    /// `if_rev` is the `Feed.state.rev` the caller last saw (`0` for no state yet; K28).
+    pub fn new(feed_id: impl Into<String>, if_rev: u64) -> Self {
         Self {
             hub_id: None,
             slug: None,
             feed_id: feed_id.into(),
             op: new_feed_op(),
-            if_rev: None,
+            if_rev,
             mode: None,
             listed: None,
         }
     }
     /// Unsubscribe (`mode: "off"`).
-    pub fn unsubscribe(feed_id: impl Into<String>) -> Self {
-        let mut r = Self::new(feed_id);
+    pub fn unsubscribe(feed_id: impl Into<String>, if_rev: u64) -> Self {
+        let mut r = Self::new(feed_id, if_rev);
         r.mode = Some(FeedMode::Off);
         r
     }
@@ -771,10 +776,6 @@ impl FeedStateRequest {
     }
     pub fn op(mut self, op: impl Into<String>) -> Self {
         self.op = op.into();
-        self
-    }
-    pub fn if_rev(mut self, rev: u64) -> Self {
-        self.if_rev = Some(rev);
         self
     }
     pub fn mode(mut self, mode: FeedMode) -> Self {
