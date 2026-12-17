@@ -344,8 +344,118 @@ pub fn parsed(payload: &str) -> Value {
     serde_json::from_str(payload).unwrap_or(Value::Null)
 }
 
+/// One subscribed feed with new posts a browser has not announced (v2.11.0,
+/// clarification P3).
+pub struct FeedNote {
+    pub slug: String,
+    /// The display name as this reader sees it (None when unset or masked:
+    /// the feed shows as `#slug`).
+    pub name: Option<String>,
+    /// Its new eligible posts.
+    pub count: i64,
+    /// Its newest post, when the notification is about this feed alone.
+    pub newest: Option<Note>,
+}
+
+impl FeedNote {
+    fn shown(&self) -> String {
+        match self.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(n) => n.to_string(),
+            None => format!("#{}", self.slug),
+        }
+    }
+}
+
+fn posts(count: i64) -> String {
+    if count == 1 {
+        "New post".to_string()
+    } else {
+        format!("{count} new posts")
+    }
+}
+
+/// A feed post as one line: its text, or what it carries.
+fn post_says(n: &Note) -> String {
+    let text = n.text.trim();
+    if !text.is_empty() {
+        return text.to_string();
+    }
+    match n.files.as_slice() {
+        [] => "New post".to_string(),
+        [one] => format!("Sent a file: {one}"),
+        many => format!("Sent {} files", many.len()),
+    }
+}
+
+/// The feed notification of one wake (P3, K26), its own push beside the
+/// mail one. Preview on, one feed: "<name or #slug> · <sender>", the post's
+/// text or "N new posts", opening `#/feed/<hub_id>/<slug>` with tag
+/// `hf-<slug>`; several feeds: "N new posts", "In A and B" (as the mail
+/// wording for several senders), the bare app address, `hf-many`. Preview
+/// off: "Hubchat", "New post" or "N new posts", the bare app address,
+/// `hc-new`, nothing of the feed. `app_badge` counts direct mail only.
+pub fn feed_payload(feeds: &[FeedNote], navigate: &str, hub_id: &str, preview: bool, unread: i64) -> String {
+    let total: i64 = feeds.iter().map(|f| f.count).sum();
+    if !preview || feeds.is_empty() {
+        return finish_payload("Hubchat", &posts(total), navigate, "hc-new", unread, false);
+    }
+    if let [one] = feeds {
+        let feed = one.shown();
+        let title = match &one.newest {
+            Some(n) => format!("{feed} · {}", cut(n.who(), TITLE_MAX.saturating_sub(feed.chars().count() + 3).max(1))),
+            None => feed,
+        };
+        let body = match (&one.newest, one.count) {
+            (Some(n), 1) => post_says(n),
+            _ => posts(one.count),
+        };
+        let to = format!("{navigate}#/feed/{hub_id}/{}", one.slug);
+        return finish_payload(&title, &body, &to, &format!("hf-{}", one.slug), unread, false);
+    }
+    let names: Vec<String> = feeds.iter().take(2).map(FeedNote::shown).collect();
+    let body = match feeds.len() - names.len() {
+        0 => format!("In {}", names.join(" and ")),
+        1 => format!("In {} and 1 other", names.join(", ")),
+        k => format!("In {} and {k} others", names.join(", ")),
+    };
+    finish_payload(&format!("{total} new posts"), &body, navigate, "hf-many", unread, false)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn feed_notifications() {
+        let post = |text: &str| Note { from: "alice.x".into(), name: "alice".into(), text: text.into(), files: vec![], thread: None };
+        let one = |count, name: Option<&str>| FeedNote { slug: "build".into(), name: name.map(str::to_string), count, newest: Some(post("Ready to ship")) };
+        let v = parsed(&feed_payload(&[one(1, None)], "https://app.example/", "H1", true, 3));
+        assert_eq!(v["notification"]["title"], "#build · alice");
+        assert_eq!(v["notification"]["body"], "Ready to ship");
+        assert_eq!(v["notification"]["navigate"], "https://app.example/#/feed/H1/build");
+        assert_eq!(v["notification"]["tag"], "hf-build");
+        assert_eq!(v["app_badge"], 3);
+        let v = parsed(&feed_payload(&[one(2, Some("Build updates"))], "https://app.example/", "H1", true, 0));
+        assert_eq!(v["notification"]["title"], "Build updates · alice");
+        assert_eq!(v["notification"]["body"], "2 new posts");
+        let f = |slug: &str, count| FeedNote { slug: slug.into(), name: None, count, newest: None };
+        let v = parsed(&feed_payload(&[f("a", 1), f("b", 2)], "https://app.example/", "H1", true, 0));
+        assert_eq!(v["notification"]["title"], "3 new posts");
+        assert_eq!(v["notification"]["body"], "In #a and #b");
+        assert_eq!(v["notification"]["tag"], "hf-many");
+        assert_eq!(v["notification"]["navigate"], "https://app.example/");
+        let v = parsed(&feed_payload(&[f("a", 1), f("b", 1), f("c", 1)], "https://app.example/", "H1", true, 0));
+        assert_eq!(v["notification"]["body"], "In #a, #b and 1 other");
+        let v = parsed(&feed_payload(&[f("a", 1), f("b", 1), f("c", 1), f("d", 1)], "https://app.example/", "H1", true, 0));
+        assert_eq!(v["notification"]["body"], "In #a, #b and 2 others");
+        // preview off: nothing of the feed
+        let v = parsed(&feed_payload(&[one(1, Some("Build updates"))], "https://app.example/", "H1", false, 0));
+        assert_eq!(v["notification"]["title"], "Hubchat");
+        assert_eq!(v["notification"]["body"], "New post");
+        assert_eq!(v["notification"]["tag"], "hc-new");
+        assert_eq!(v["notification"]["navigate"], "https://app.example/");
+        let text = v.to_string();
+        assert!(!text.contains("build") && !text.contains("Build") && !text.contains("alice") && !text.contains("Ready"), "{text}");
+    }
+
     use super::*;
     use p256::ecdsa::{signature::Verifier, VerifyingKey};
 

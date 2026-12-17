@@ -97,6 +97,9 @@ struct Subscription {
     auth: Vec<u8>,
     /// Opt-in per-device flag: queue push wakes on added peer reactions (v2.9.0).
     reactions: bool,
+    /// The device understands feeds (`feeds: true`, v2.11.0, both kinds):
+    /// only then is it pushed for new posts of its subscribed feeds.
+    feeds: bool,
     /// A browser's subscription (`kind` `webpush`); None is UnifiedPush.
     web: Option<Web>,
 }
@@ -295,6 +298,13 @@ fn subscription(body: &serde_json::Map<String, Value>) -> Result<Subscription, &
         Some(Value::Bool(on)) => *on,
         Some(_) => return Err("reactions must be true or false"),
     };
+    // v2.11.0: default false for both kinds; resending the registration
+    // without it turns it off
+    let feeds = match body.get("feeds") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("feeds must be true or false"),
+    };
     // No `kind`, or `unifiedpush`: as before, whatever else the body holds.
     let web = match body.get("kind") {
         None => None,
@@ -329,6 +339,7 @@ fn subscription(body: &serde_json::Map<String, Value>) -> Result<Subscription, &
         p256dh: key,
         auth,
         reactions,
+        feeds,
         web,
     })
 }
@@ -462,6 +473,16 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
             );
         }
         let admitted_token_id: Option<&str> = req.hub_token.as_ref().map(|t| t.id.as_str());
+        // v2.11.0: a device whose feeds were off (or that is new) starts its
+        // feed alerts at the next post: what it announced before is forgotten
+        // (feed_push_marks, K17); one that keeps feeds on keeps its marks
+        db::execute(
+            &tx,
+            "DELETE FROM feed_push_marks m WHERE m.slug = $1 AND m.device_id = $2
+               AND NOT ($3 AND EXISTS (SELECT 1 FROM device_push p WHERE p.slug = $1 AND p.device_id = $2 AND p.feeds))",
+            &[&slug, &device, &s.feeds],
+        )
+        .await?;
         db::execute(
             &tx,
             // A browser's row starts at the newest message (and newest reaction
@@ -471,10 +492,10 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
             // v2.10.0 (`secure_hubs`): record admitting token id when presented
             // (including while `secure=false` for pre-enablement staging, P1).
             "INSERT INTO device_push (slug, device_id, registration, endpoint, p256dh, auth, next_attempt, destination,
-                                      kind, vapid, navigate, preview, notified_until, threads, cancel_send, push_reactions, reaction_notified_until, admitted_by_token_id)
+                                      kind, vapid, navigate, preview, notified_until, threads, cancel_send, push_reactions, reaction_notified_until, admitted_by_token_id, feeds)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
                      CASE WHEN $9 = 'webpush' THEN (SELECT COALESCE(max(n), 0) FROM messages) END, $13, $14, $15,
-                     CASE WHEN $9 = 'webpush' AND $15 THEN (SELECT COALESCE(max(n), 0) FROM message_reactions) END, $16)
+                     CASE WHEN $9 = 'webpush' AND $15 THEN (SELECT COALESCE(max(n), 0) FROM message_reactions) END, $16, $17)
              ON CONFLICT (slug, device_id) DO UPDATE SET
                registration = CASE WHEN (device_push.endpoint, device_push.p256dh, device_push.auth, device_push.kind, device_push.vapid)
                  IS DISTINCT FROM (EXCLUDED.endpoint, EXCLUDED.p256dh, EXCLUDED.auth, EXCLUDED.kind, EXCLUDED.vapid)
@@ -494,6 +515,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                endpoint = EXCLUDED.endpoint, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth,
                kind = EXCLUDED.kind, vapid = EXCLUDED.vapid, navigate = EXCLUDED.navigate, preview = EXCLUDED.preview,
                threads = EXCLUDED.threads, cancel_send = EXCLUDED.cancel_send,
+               feeds = EXCLUDED.feeds,
                destination = EXCLUDED.destination, attempts = 0",
             &[
                 &slug,
@@ -512,6 +534,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
                 &s.web.as_ref().is_some_and(|w| w.cancel_send),
                 &s.reactions,
                 &admitted_token_id,
+                &s.feeds,
             ],
         )
         .await?;
@@ -658,7 +681,7 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
            FROM due WHERE p.slug = due.slug AND p.device_id = due.device_id
          RETURNING p.slug, p.device_id, p.registration, p.pending, p.attempts, p.endpoint, p.p256dh, p.auth, p.destination,
                    p.vapid, p.navigate, p.preview, p.notified_until, p.threads, p.cancel_send, p.retract_pending, p.retract_seq,
-                   p.push_reactions, p.reaction_notified_until, p.admitted_by_token_id",
+                   p.push_reactions, p.reaction_notified_until, p.admitted_by_token_id, p.feeds",
         &[&clock::now(), &(slots as i64), &busy],
     )
     .await?;
@@ -678,6 +701,7 @@ async fn claim(hub: &Hub, slots: usize, busy: &[String]) -> anyhow::Result<Vec<W
                     p256dh: r.get(6),
                     auth: r.get(7),
                     reactions,
+                    feeds: r.get(20),
                     web: match (r.get::<_, Option<Vec<u8>>>(9), r.get::<_, Option<String>>(10)) {
                         (Some(vapid), Some(navigate)) => Some(Web {
                             vapid,
@@ -1042,7 +1066,145 @@ async fn handle(hub: &Hub, wake: &Wake) -> anyhow::Result<()> {
             }
         }
     };
-    finish(hub, wake, result, announced, retracted).await
+    // v2.11.0 (P3, K17): the feed part of a browser's wake goes as its own
+    // push right after the mail one, never held back by it
+    let feed = match (&wake.subscription.web, wake.subscription.feeds, result) {
+        (_, _, Delivery::Gone) | (None, _, _) | (_, false, _) => None,
+        (Some(web), true, _) => match feed_notification(hub, wake, web).await? {
+            Some((payload, marks)) => Some((deliver(&wake.subscription, hub, Some(&payload)).await, marks)),
+            None => None,
+        },
+    };
+    match feed {
+        None => finish(hub, wake, result, announced, retracted).await,
+        Some((fed, marks)) => {
+            let first = if matches!(result, Delivery::Nothing) { fed } else { result };
+            finish(hub, wake, first, announced, retracted).await?;
+            finish_feed(hub, wake, fed, &marks).await
+        }
+    }
+}
+
+/// What one accepted feed push announced: per feed, the newest eligible post
+/// it covered, under the subscription epoch the mark belongs to.
+struct FeedMark {
+    feed_n: i64,
+    through: i64,
+    epoch: i64,
+}
+
+/// A browser's feed notification (v2.11.0, P3): the new eligible posts of
+/// its subscribed feeds above what it announced (`feed_push_marks`), checked
+/// now: still subscribed in the same epoch, above the boundary, not the
+/// reader's own, not withdrawn, the author visible to the reader, and the
+/// reader not in Do not disturb. None: nothing to say.
+async fn feed_notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<(String, Vec<FeedMark>)>> {
+    let c = hub.db.get().await?;
+    let dnd = db::query_opt(&c, "SELECT 1 FROM identities WHERE slug = $1 AND status = 'dnd'", &[&wake.slug]).await?.is_some();
+    if dnd {
+        return Ok(None);
+    }
+    let view = crate::feeds::visibility::View::of(hub, &wake.slug);
+    let seen = crate::feeds::visibility::View::sql("p.from_slug", 1, 3, 4);
+    let rows = db::query(
+        &c,
+        &format!(
+            "SELECT m.feed_n, m.sub_epoch, f.slug, f.name, f.name_by, x.k, x.top
+               FROM feed_push_marks m
+               JOIN feed_accounts a ON a.feed_n = m.feed_n AND a.slug = m.slug AND a.subscribed AND a.sub_epoch = m.sub_epoch
+               JOIN feeds f ON f.n = m.feed_n AND f.state = 'live'
+               CROSS JOIN LATERAL (
+                 SELECT count(*)::bigint AS k, max(q.seq) AS top FROM (
+                   SELECT p.seq FROM feed_posts p
+                    WHERE p.feed_n = m.feed_n AND p.seq > GREATEST(m.notified_seq, a.start_seq)
+                      AND p.removed_at IS NULL AND p.from_slug <> $1 AND {seen}
+                    ORDER BY p.seq DESC LIMIT 1000) q) x
+              WHERE m.slug = $1 AND m.device_id = $2 AND x.k > 0
+              ORDER BY x.top DESC, f.slug LIMIT 50"
+        ),
+        &[&wake.slug, &wake.device, view.hidden(), &view.allow()],
+    )
+    .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut feeds = Vec::with_capacity(rows.len());
+    let mut marks = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let name: Option<String> = r.get(3);
+        let name_by: Option<String> = r.get(4);
+        // K15: a name set by someone the reader filters is masked
+        let name = name.filter(|_| name_by.as_deref().is_none_or(|by| view.sees(by)));
+        feeds.push(webpush::FeedNote { slug: r.get(2), name, count: r.get(5), newest: None });
+        marks.push(FeedMark { feed_n: r.get(0), through: r.get(6), epoch: r.get(1) });
+    }
+    // one feed: its newest post names the sender (and is the text of a lone post)
+    if feeds.len() == 1 {
+        let newest = db::query_opt(
+            &c,
+            "SELECT p.from_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), p.body,
+                    COALESCE((SELECT array_agg(ff.name ORDER BY ff.position) FROM feed_files ff
+                               WHERE ff.feed = $3 AND ff.post_seq = p.seq AND ff.role = 'file'), '{}')
+               FROM feed_posts p LEFT JOIN identities i ON i.slug = p.from_slug
+              WHERE p.feed_n = $1 AND p.seq = $2",
+            &[&marks[0].feed_n, &marks[0].through, &feeds[0].slug],
+        )
+        .await?;
+        feeds[0].newest = newest.map(|r| webpush::Note { from: r.get(0), name: r.get(1), text: r.get(2), files: r.get(3), thread: None });
+    }
+    let unread: i64 = db::query_one(
+        &c,
+        "SELECT count(*) FROM (SELECT 1 FROM messages WHERE to_slug = $1 AND from_slug <> $1
+            AND read_at IS NULL AND seen_at IS NULL AND recipient_deleted_at IS NULL LIMIT 1000) unread",
+        &[&wake.slug],
+    )
+    .await?
+    .get(0);
+    Ok(Some((webpush::feed_payload(&feeds, &web.navigate, &hub.hub_id, web.preview, unread), marks)))
+}
+
+/// After the feed part's push (v2.11.0): an accepted one moves each feed's
+/// mark forward, only within the epoch it was made for (K17); a refused
+/// subscription goes; one to try again keeps the wake due.
+async fn finish_feed(hub: &Hub, wake: &Wake, result: Delivery, marks: &[FeedMark]) -> anyhow::Result<()> {
+    let c = hub.db.get().await?;
+    let now = clock::now();
+    match result {
+        Delivery::Accepted => {
+            let ns: Vec<i64> = marks.iter().map(|m| m.feed_n).collect();
+            let throughs: Vec<i64> = marks.iter().map(|m| m.through).collect();
+            let epochs: Vec<i64> = marks.iter().map(|m| m.epoch).collect();
+            db::execute(
+                &c,
+                "UPDATE feed_push_marks m SET notified_seq = GREATEST(m.notified_seq, u.through)
+                   FROM unnest($3::bigint[], $4::bigint[], $5::bigint[]) AS u(n, through, epoch)
+                  WHERE m.slug = $1 AND m.device_id = $2 AND m.feed_n = u.n AND m.sub_epoch = u.epoch",
+                &[&wake.slug, &wake.device, &ns, &throughs, &epochs],
+            )
+            .await?;
+        }
+        Delivery::Gone => {
+            db::execute(
+                &c,
+                "DELETE FROM device_push WHERE slug = $1 AND device_id = $2 AND registration = $3",
+                &[&wake.slug, &wake.device, &wake.registration],
+            )
+            .await?;
+        }
+        Delivery::Retry | Delivery::Deferred => {
+            let attempts = (wake.attempts + 1).min(10);
+            let retry_at = now + chrono::Duration::seconds((5i64 << attempts).min(3600));
+            db::execute(
+                &c,
+                "UPDATE device_push SET next_attempt = LEAST(COALESCE(next_attempt, $4), $4)
+                  WHERE slug = $1 AND device_id = $2 AND registration = $3",
+                &[&wake.slug, &wake.device, &wake.registration, &retry_at],
+            )
+            .await?;
+        }
+        Delivery::Nothing | Delivery::Suppressed => {}
+    }
+    Ok(())
 }
 
 /// `announced`: the newest message / reaction a browser's accepted push told of.
