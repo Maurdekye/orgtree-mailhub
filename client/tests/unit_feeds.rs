@@ -95,9 +95,8 @@ async fn local_validation_sends_nothing() {
         c.read_feed(FeedReadRequest::new("build").limit(0)).await.unwrap_err(),
         c.mark_feed_read(FeedMarkReadRequest::new("build")).await.unwrap_err(),
         c.mark_feed_read(FeedMarkReadRequest::ids("build", (0..101).map(|i| format!("p{i}")))).await.unwrap_err(),
-        c.set_feed_state(FeedStateRequest::new("build").mode(FeedMode::Subscribe)).await.unwrap_err(),
-        c.set_feed_state(FeedStateRequest::new("build").listed(false)).await.unwrap_err(),
-        c.set_feed_state(FeedStateRequest::new("build")).await.unwrap_err(),
+        c.set_feed_state(FeedStateRequest::new("build", 0).mode(FeedMode::Subscribe)).await.unwrap_err(),
+        c.set_feed_state(FeedStateRequest::new("build", 0)).await.unwrap_err(),
     ];
     for e in &bad {
         assert!(matches!(e, Error::InvalidInput(_)), "{e:?}");
@@ -371,7 +370,13 @@ async fn subscribe_delivery_reactions_state_and_news() {
     let after = bob.read_feed(FeedReadRequest::new("build").limit(1)).await.unwrap();
     assert_eq!(after.posts[0].read, Some(false), "delivery marks nothing read");
 
-    let listed = bob.set_feed_state(FeedStateRequest::new("build").listed(true)).await.unwrap();
+    let unlist = bob.set_feed_state(FeedStateRequest::new("build", rev).listed(false)).await.unwrap_err();
+    assert_eq!(
+        feed_refusal(&unlist).status,
+        422,
+        "K28: listed false while subscribed is the hub's refusal, not a local one"
+    );
+    let listed = bob.set_feed_state(FeedStateRequest::new("build", rev).listed(true)).await.unwrap();
     bob.feed_delivery(FeedDeliveryRequest::new("build", listed.rev, page.cursor.clone()))
         .await
         .expect("a listing change alone never makes the consumer stale (K4)");
@@ -379,12 +384,14 @@ async fn subscribe_delivery_reactions_state_and_news() {
     let subs = alice.feed_subscribers(FeedSubscribersRequest::new("build")).await.unwrap();
     assert_eq!(subs.count, 1);
 
-    let stale = bob.set_feed_state(FeedStateRequest::unsubscribe("build").if_rev(rev)).await.unwrap_err();
+    let stale = bob.set_feed_state(FeedStateRequest::unsubscribe("build", rev)).await.unwrap_err();
     let f = feed_refusal(&stale);
     assert_eq!((f.kind, f.reason.as_deref()), (FeedErrorKind::Conflict, Some("revision")));
     assert_eq!(f.rev.as_deref(), Some(listed.rev.to_string().as_str()));
-    let off = bob.set_feed_state(FeedStateRequest::unsubscribe("build").if_rev(listed.rev)).await.unwrap();
+    let off = bob.set_feed_state(FeedStateRequest::unsubscribe("build", listed.rev)).await.unwrap();
     assert_eq!(off.mode, FeedMode::Off);
+    let unlisted = bob.set_feed_state(FeedStateRequest::new("build", off.rev).listed(false)).await.unwrap();
+    assert!(!unlisted.listed && unlisted.mode == FeedMode::Off, "K28: listed false alone is accepted while off");
     let gone = bob.feed_delivery(FeedDeliveryRequest::new("build", off.rev, "")).await.unwrap_err();
     assert_eq!(feed_refusal(&gone).kind, FeedErrorKind::Conflict);
 

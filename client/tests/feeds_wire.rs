@@ -208,8 +208,12 @@ fn a4_subscribe_state_delivery_mark_read() {
     assert_eq!(ser(&FeedSubscribeRequest::new("build")), json!({"feed_id":"build"}), "hub defaults apply");
     assert_eq!(ser(&FeedSubscribeRequest::new("build").unread_only(false))["unread_only"], json!(false), "false is sent explicitly on subscribe");
 
-    let state = FeedStateRequest::unsubscribe("build").op("s1").if_rev(5).listed(true);
+    let state = FeedStateRequest::unsubscribe("build", 5).op("s1").listed(true);
     assert_eq!(ser(&state), json!({"feed_id":"build","op":"s1","if_rev":"5","mode":"off","listed":true}));
+    // K28: if_rev is always sent ("0" for an account with no state yet), and
+    // `listed: false` alone goes to the hub, which knows the mode.
+    let unlist = FeedStateRequest::new("build", 0).op("s2").listed(false);
+    assert_eq!(ser(&unlist), json!({"feed_id":"build","op":"s2","if_rev":"0","listed":false}));
     let changed: FeedStateChanged = round(json!({"feed_id":"build","mode":"off","listed":true,"rev":"6","duplicate":false}));
     assert_eq!(changed.rev, 6);
 
@@ -397,4 +401,22 @@ fn feed_ids_and_ops() {
     assert!(valid_feed_op("m1") && valid_feed_op("A-z_9") && !valid_feed_op("") && !valid_feed_op("a b") && !valid_feed_op(&"x".repeat(65)));
     let (a, b) = (new_feed_op(), new_feed_op());
     assert!(valid_feed_op(&a) && a != b);
+}
+
+/// K29: a delivery `picture` change reads `revision` as optional (a hub that leaves it
+/// out, or sends null, must not fail the whole page).
+#[test]
+fn a4_picture_change_revision_is_optional() {
+    let at = "2026-12-17T11:13:00Z";
+    for v in [json!({"type":"picture","revision":null,"at":at}), json!({"type":"picture","at":at})] {
+        let c: FeedDeliveryChange = serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{v}: {e}"));
+        assert_eq!(c, FeedDeliveryChange::Picture { revision: None, at: at.into() }, "{v}");
+    }
+    let page: FeedDeliveryPage = serde_json::from_value(json!({"changes":[
+        {"type":"picture","revision":null,"at":at},
+        {"type":"post","post":post_json("p9","9",false)}
+    ],"cursor":"M3","more":false,"reset":false,"truncated":false})).unwrap();
+    assert_eq!(page.changes.len(), 2, "one picture change without a revision keeps the page");
+    let set: FeedDeliveryChange = round(json!({"type":"picture","revision":"r1","at":at}));
+    assert_eq!(set, FeedDeliveryChange::Picture { revision: Some("r1".into()), at: at.into() });
 }

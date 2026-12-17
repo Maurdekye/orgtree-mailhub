@@ -732,3 +732,24 @@ mod tests {
         assert_eq!(pairs, ["bytes=1040", "create_if_missing=true"]);
     }
 }
+
+#[cfg(test)]
+mod upload_time_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The whole-file upload's time limit grows with the size (review m3eb4d185228c):
+    /// at least 120 s or the request timeout, plus one second per UPLOAD_MIN_RATE bytes.
+    #[test]
+    fn upload_limit_grows_with_the_file() {
+        let base = Duration::from_secs(60);
+        assert_eq!(upload_timeout(0, base), Duration::from_secs(120));
+        assert_eq!(upload_timeout(0, Duration::from_secs(300)), Duration::from_secs(300));
+        let gib = 1u64 << 30;
+        let one_gib = upload_timeout(gib, base);
+        assert_eq!(one_gib, Duration::from_secs(120 + gib / UPLOAD_MIN_RATE));
+        assert!(one_gib >= Duration::from_secs(3600), "1 GiB must be possible near 2 Mbit/s: {one_gib:?}");
+        assert!(upload_timeout(gib / 2, base) < one_gib);
+        assert_eq!(upload_timeout(u64::MAX, base), upload_timeout(u64::MAX, base), "no overflow panic");
+    }
+}
