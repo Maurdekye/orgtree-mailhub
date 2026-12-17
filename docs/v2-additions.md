@@ -2545,8 +2545,9 @@ for new visible incoming posts above H of subscribed feeds.
   at fan-out and the reader is not in Do not disturb; a wake already queued
   may still go out after an unsubscribe, and the app then finds no feed news
   (K25). Web Push gets its own encrypted notification beside the mail one,
-  rechecked at dispatch. Previews on, one feed: "<name or #slug> · <sender>"
-  and the post's text (or "N new posts"), opening the feed; several feeds:
+  rechecked at dispatch. Previews on, one feed: one post "<name or #slug> ·
+  <sender>" and its text, several "<name or #slug>" and "N new posts" (K33),
+  opening the feed; several feeds:
   "N new posts" and "In A and B" / "In A, B and 1 other" / "In A, B and k
   others" (K26). Previews off: "Hubchat" and "New post" or "N new posts",
   nothing of the feed.
