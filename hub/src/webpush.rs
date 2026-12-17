@@ -434,8 +434,11 @@ mod tests {
         assert_eq!(v["notification"]["tag"], "hf-build");
         assert_eq!(v["app_badge"], 3);
         let v = parsed(&feed_payload(&[one(2, Some("Build updates"))], "https://app.example/", "H1", true, 0));
-        assert_eq!(v["notification"]["title"], "Build updates · alice");
+        // several posts of one feed: the feed's name alone (K33, P3), no
+        // sender that would name one of several
+        assert_eq!(v["notification"]["title"], "Build updates");
         assert_eq!(v["notification"]["body"], "2 new posts");
+        assert_eq!(v["notification"]["tag"], "hf-build");
         let f = |slug: &str, count| FeedNote { slug: slug.into(), name: None, count, newest: None };
         let v = parsed(&feed_payload(&[f("a", 1), f("b", 2)], "https://app.example/", "H1", true, 0));
         assert_eq!(v["notification"]["title"], "3 new posts");
