@@ -386,6 +386,7 @@ impl FeedsState {
     }
 
     /// The A3 page selection, counts and marks. `boundary` is exclusive (posts below it).
+    #[allow(clippy::too_many_arguments)]
     fn page(
         &mut self,
         slug: &str,
@@ -422,12 +423,12 @@ impl FeedsState {
         let newer = newer_list.len() as u64;
         let newer_unread = newer_list.iter().filter(|p| self.is_unread(slug, feed, p)).count() as u64;
         let unread_cursor = if allow_unread_cursor && !unread_only && more_unread > 0 {
-            let nearest = visible.iter().filter(|p| p.seq < lo).last();
+            let nearest = visible.iter().filter(|p| p.seq < lo).next_back();
             match nearest {
                 Some(p) if !self.is_unread(slug, feed, p) => visible
                     .iter()
                     .filter(|p| p.seq < lo && self.is_unread(slug, feed, p))
-                    .last()
+                    .next_back()
                     .map(|p| format!("U{}", p.seq)),
                 _ => None,
             }
@@ -516,6 +517,7 @@ fn args_without_op(p: &Map<String, Value>) -> Value {
 }
 
 /// Dispatch one `/api/feeds*` or `/api/push` request.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle(
     st: &mut FeedsState,
     feeds_on: bool,
@@ -1345,7 +1347,7 @@ fn download(
         return Err(not_found("no such file on this post"));
     }
     let f = st.files.get(id).ok_or_else(|| not_found("no such file"))?;
-    Ok(ranged(&f.data, &f.sha256, headers, "application/octet-stream")?)
+    ranged(&f.data, &f.sha256, headers, "application/octet-stream")
 }
 
 fn body_download(st: &FeedsState, p: &Map<String, Value>, headers: &HeaderMap) -> Result<Response<Body>, Refusal> {
@@ -1469,7 +1471,7 @@ fn set_picture(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<
 
 fn push(st: &mut FeedsState, slugs: &[String], method: &Method, p: &Map<String, Value>) -> Result<Value, Refusal> {
     let _me = caller(slugs, s(p, "slug"))?;
-    if s(p, "device_id").map_or(true, str::is_empty) {
+    if s(p, "device_id").is_none_or(str::is_empty) {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, json!({"detail": "device_id is required (1-64 printable ASCII characters)"})));
     }
     if *method == Method::DELETE {
