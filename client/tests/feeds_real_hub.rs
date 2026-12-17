@@ -5,8 +5,7 @@
 //! what only the mock can see (recorded requests). Post ids and cursors are the hub's own
 //! opaque strings here, so the tests take them from answers and never spell them.
 //!
-//! Routes still to come with the hub's extras (files, body, name, picture, reactions,
-//! remove) are not here yet.
+//! The extras (files, long bodies, name, picture, reactions, withdrawal) are at the end.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -17,13 +16,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mailhub::server;
+use bytes::Bytes;
 use mailhub_client::{
-    Auth, Error, FeedDeliveryChange, FeedDeliveryRequest, FeedErrorKind, FeedListRequest,
-    FeedMarkReadRequest, FeedMode, FeedNewsKind, FeedReadPage, FeedReadRequest, FeedReadRun,
-    FeedReadStateRequest, FeedResolveRequest, FeedSendRequest, FeedStateRequest,
-    FeedSubscribeRequest, FeedSubscribersRequest, HubClient, Identity, PollConfig, Refusal,
-    RegisterRequest, StreamConfig, SyncConfig,
+    Auth, Error, FeedBodyRequest, FeedDeliveryChange, FeedDeliveryRequest, FeedDownloadRequest,
+    FeedErrorKind, FeedListRequest, FeedMarkReadRequest, FeedMode, FeedNameRequest,
+    FeedNewsKind, FeedPictureRequest, FeedPictureWrite, FeedReactionAction, FeedReactionRequest,
+    FeedReadPage, FeedReadRequest, FeedReadRun, FeedReadStateRequest, FeedRemoveRequest,
+    FeedResolveRequest, FeedSendRequest, FeedStateRequest, FeedSubscribeRequest,
+    FeedSubscribersRequest, FeedUploadRequest, HubClient, Identity, PollConfig, Refusal,
+    RegisterRequest, StreamConfig, SyncConfig, UploadSource,
 };
+use sha2::{Digest, Sha256};
 
 /// A real hub served on loopback; dropping it stops the server (the database goes with
 /// the `TestPg`).
@@ -361,4 +364,155 @@ async fn a_wrong_hub_id_is_refused_and_an_unknown_feed_is_not_found() {
         .await
         .unwrap_err();
     assert!(matches!(e, Error::HubIdMismatch { .. }), "{e:?}");
+}
+
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut bytes, width, height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![200u8; (width * height * 4) as usize]).unwrap();
+    }
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_send_download_and_long_body() {
+    let hub = real_hub("fc_files").await;
+    let (alice, _) = client(&hub, "alice").await;
+    let (bob, _) = client(&hub, "bob").await;
+    let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    let sha = hex::encode(Sha256::digest(&data));
+
+    let up = alice
+        .upload_feed_file(
+            FeedUploadRequest::new("build", "plan.bin").mime("application/octet-stream").create_if_missing(true),
+            UploadSource::Bytes(Bytes::from(data.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!((up.file.bytes, up.file.sha256.as_str()), (5000, sha.as_str()));
+    assert_eq!(up.file.mime, "application/octet-stream");
+
+    let long = "\u{e9}".repeat(40_000); // 80,000 bytes
+    let part = alice
+        .upload_feed_file(FeedUploadRequest::new("build", "body.txt").create_if_missing(true), UploadSource::Bytes(Bytes::from(long.clone())))
+        .await
+        .unwrap();
+    let sent = alice
+        .send_feed(FeedSendRequest::empty("build").body_part(part.file.id.clone()).file(up.file.id.clone()).create_if_missing(None))
+        .await
+        .unwrap();
+
+    let page = bob.read_feed(FeedReadRequest::new("build")).await.unwrap();
+    let post = page.posts.iter().find(|p| p.id == sent.post_id).expect("the post");
+    assert_eq!(post.body_bytes, Some(80_000), "a long text comes cut, with its size (P1)");
+    assert!(post.body.as_ref().unwrap().len() < 80_000, "the inline text is cut");
+    assert_eq!(post.files.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), [up.file.id.as_str()]);
+
+    let mut text = Vec::new();
+    let got = bob.feed_body(FeedBodyRequest::new("build", sent.post_id.clone()), &mut text).await.unwrap();
+    assert_eq!(String::from_utf8(text).unwrap(), long);
+    assert_eq!((got.size, got.streamed, got.status), (80_000, 80_000, 200));
+
+    let mut full = Vec::new();
+    let d = bob
+        .download_feed_file(FeedDownloadRequest::new("build", sent.post_id.clone(), up.file.id.clone()), &mut full)
+        .await
+        .unwrap();
+    assert_eq!(full, data);
+    assert_eq!((d.status, d.streamed, d.size, d.sha256.as_str()), (200, 5000, 5000, sha.as_str()));
+
+    let mut tail = data[..1000].to_vec();
+    let r = bob
+        .download_feed_file(FeedDownloadRequest::new("build", sent.post_id.clone(), up.file.id.clone()).offset(1000), &mut tail)
+        .await
+        .unwrap();
+    assert_eq!((r.status, r.streamed, r.size), (206, 4000, 5000));
+    assert_eq!(tail, data, "a resumed download completes the file");
+
+    let range = bob
+        .download_feed_file(FeedDownloadRequest::new("build", sent.post_id.clone(), up.file.id.clone()).offset(5000), &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(feed_refusal(&range).kind, FeedErrorKind::Range);
+    let wrong = bob
+        .download_feed_file(FeedDownloadRequest::new("build", "pnosuchpost", up.file.id.clone()), &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert_eq!(feed_refusal(&wrong).kind, FeedErrorKind::NotFound);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn name_and_picture_set_get_clear() {
+    let hub = real_hub("fc_pic").await;
+    let (alice, _) = client(&hub, "alice").await;
+    alice.send_feed(FeedSendRequest::new("build", "x").create_if_missing(Some("Build updates".into()))).await.unwrap();
+
+    let named = alice.set_feed_name(FeedNameRequest::clear("build")).await.unwrap();
+    assert_eq!(named.name, None);
+    let head = alice.resolve_feed(FeedResolveRequest::new("build")).await.unwrap();
+    assert_eq!(head.feed.name, None, "the clear went as an explicit null");
+
+    let none = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
+    assert!(none.data.is_none() && none.revision.is_none(), "a feed that never had a picture");
+
+    let pic = png(128, 64);
+    let set = alice.set_feed_picture(FeedPictureWrite::png("build", &pic)).await.unwrap();
+    let got = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
+    assert_eq!(got.revision, set.revision);
+    assert_eq!((got.width, got.height), (128, 64));
+    assert!(got.data.is_some());
+
+    let clear = alice.set_feed_picture(FeedPictureWrite::clear("build")).await.unwrap();
+    let cleared = alice.feed_picture(FeedPictureRequest::new("build")).await.unwrap();
+    assert!(cleared.data.is_none());
+    assert!(cleared.at.is_some(), "a clear keeps its time (K29)");
+    assert_eq!(cleared.revision, clear.revision, "a clear has its own revision (K29)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reactions_and_a_withdrawal_reach_delivery() {
+    let hub = real_hub("fc_react").await;
+    let (alice, bob, ids) = ten_posts(&hub).await;
+    bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(0)).await.unwrap();
+    let rev = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap().feed.state.rev;
+    let p11 = alice.send_feed(FeedSendRequest::new("build", "eleven")).await.unwrap();
+    let p12 = alice.send_feed(FeedSendRequest::new("build", "twelve")).await.unwrap();
+    let r = bob
+        .react_feed(FeedReactionRequest::new("build", p12.post_id.clone(), FeedReactionAction::Add, "\u{1f44d}"))
+        .await
+        .unwrap();
+    assert!(r.changed);
+    let rm = alice.remove_feed_post(FeedRemoveRequest::new("build", p11.post_id.clone())).await.unwrap();
+    assert!(rm.removed);
+    let not_mine = bob.remove_feed_post(FeedRemoveRequest::new("build", ids[0].clone())).await.unwrap_err();
+    assert_eq!(feed_refusal(&not_mine).kind, FeedErrorKind::NotFound, "only the poster withdraws");
+
+    let page = bob.feed_delivery(FeedDeliveryRequest::new("build", rev, "")).await.unwrap();
+    assert!(
+        page.changes.iter().any(|c| matches!(c, FeedDeliveryChange::Removed { post } if post.id == p11.post_id)),
+        "the withdrawal reaches the subscriber as a tombstone: {:?}",
+        page.changes
+    );
+    assert!(
+        !page.changes.iter().any(|c| matches!(c, FeedDeliveryChange::Post { post } if post.id == p11.post_id)),
+        "only the tombstone of a withdrawn post: {:?}",
+        page.changes
+    );
+    assert!(
+        page.changes.iter().any(|c| matches!(c, FeedDeliveryChange::Reactions { post_id, .. } if *post_id == p12.post_id)
+            || matches!(c, FeedDeliveryChange::Post { post } if post.id == p12.post_id && !post.reactions.is_empty())),
+        "the reaction reaches the subscriber: {:?}",
+        page.changes
+    );
+
+    // K46: the withdrawn post is skipped among others.
+    bob.mark_feed_read(FeedMarkReadRequest::ids("build", [p11.post_id.clone(), p12.post_id.clone()]))
+        .await
+        .expect("a withdrawn id doesn't refuse the batch (K46)");
+    let alone = bob.mark_feed_read(FeedMarkReadRequest::ids("build", [p11.post_id.clone()])).await.unwrap_err();
+    assert_eq!(feed_refusal(&alone).code, "feed_not_found");
 }
