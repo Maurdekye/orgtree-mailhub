@@ -2176,8 +2176,8 @@ has no special rights. A feed is not a client: it has no address, presence or
 roster entry, and its posts never appear in mail, sync messages, receipts,
 ACKs or rosters. This section is the wire contract Hubchat 1.9, Orgtree 4.14
 and the standalone hubtool build against. Feeds go only into the standalone
-Rust hubtool (`hubtool feed ...`, MCP `hub_feed`); `hubtool.py` gets nothing
-(clarification K1).
+Rust hubtool (`hubtool feed ...`, MCP `hub_feed`); `hubtool.py`, retired in the
+same release, got nothing (clarification K1).
 
 ### Common rules
 
