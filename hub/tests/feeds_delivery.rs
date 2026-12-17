@@ -206,6 +206,9 @@ async fn subscribe_options_limit_zero_and_refusals() {
         assert_eq!(r.code(), 422, "{bad}: {}", r.text());
         assert_eq!(r.json()["code"], json!("feed_invalid"), "{bad}: {}", r.text());
     }
+    // K16: the Idempotency-Key is required
+    let r = post(&hub, &bob, "/api/feeds/subscribe", json!({ "hub_id": hid, "feed_id": "build" })).await;
+    assert_eq!(r.code(), 422, "no Idempotency-Key: {}", r.text());
     assert_eq!(resolve(&hub, &hid, &bob, "build").await["feed"]["state"]["mode"], json!("off"));
     let missing = subscribe(&hub, &hid, &bob, "nope", json!({})).await;
     assert_eq!(missing.code(), 404, "{}", missing.text());
@@ -426,6 +429,8 @@ async fn delivery_carries_changes_from_the_boundary_and_marks_nothing() {
     assert_eq!(ch[1], json!({ "type": "reactions", "post_id": p3, "reactions": [{ "emoji": "👍", "count": 1, "actors": [alice.0.clone()] }] }));
     // P5: a delivered post carries `read` as it is now
     assert_eq!(ch[0]["post"]["read"], json!(false));
+    // P5: and its reactions as they are now, with all visible actors
+    assert_eq!(ch[0]["post"]["reactions"], json!([{ "emoji": "👍", "count": 1, "actors": [alice.0.clone()] }]));
     assert_eq!(ch[2]["type"], json!("removed"));
     assert_eq!(ch[2]["post"], json!({ "id": posts[0], "feed_id": "build", "seq": "1", "removed": true }));
     assert_eq!(ch[3]["type"], json!("name"));
@@ -628,4 +633,60 @@ async fn not_asking_for_feed_news_is_the_old_answer() {
     assert_eq!(keys(&poll1), keys(&poll0), "{poll1}");
     assert!(poll1.get("feeds").is_none());
     assert_eq!(poll1["messages"], json!([]), "no feed post in a poll: {poll1}");
+}
+
+/// K5: `reset` only for history compacted below the cursor on the same,
+/// valid subscription; the empty cursor then rebuilds from the retained posts
+/// above the boundary and continues live from a continuation captured before
+/// the rebuild, so a post committed during the rebuild comes exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_reset_rebuilds_from_retained_posts() {
+    let (_pg, url, hub, hid) = fresh_hub("fdreset", &[]).await;
+    let sql = sql_client(&url).await;
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+    board(&hub, &hid, &alice, "build", 1).await;
+    assert_eq!(subscribe(&hub, &hid, &bob, "build", json!({ "limit": 0 })).await.code(), 200);
+    let rev = s(&resolve(&hub, &hid, &bob, "build").await["feed"]["state"]["rev"]);
+    let p2 = feed_post(&hub, &hid, &alice, "build", "m2", "two").await;
+    let p3 = feed_post(&hub, &hid, &alice, "build", "m3", "three").await;
+    let c = s(&delivery(&hub, &hid, &bob, "build", &rev, "", None).await.json()["cursor"]);
+    let p4 = feed_post(&hub, &hid, &alice, "build", "m4", "four").await;
+
+    // compact the whole change log of the feed
+    sql.batch_execute(
+        "DELETE FROM feed_changes WHERE feed_n = (SELECT n FROM feeds WHERE slug = 'build');
+         UPDATE feeds SET changes_floor = change_seq WHERE slug = 'build';",
+    )
+    .await
+    .unwrap();
+    let d = delivery(&hub, &hid, &bob, "build", &rev, &c, None).await;
+    assert_eq!(d.code(), 200, "{}", d.text());
+    assert_eq!(d.json()["reset"], json!(true), "{}", d.text());
+    assert_eq!(d.json()["changes"], json!([]));
+
+    // rebuild page by page; a post committed in the middle comes once
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = String::new();
+    let mut p5 = None;
+    for round in 0..20 {
+        let d = delivery(&hub, &hid, &bob, "build", &rev, &cursor, Some(1)).await;
+        assert_eq!(d.code(), 200, "{}", d.text());
+        let page = d.json();
+        assert_eq!(page["reset"], json!(false), "the rebuild never resets again: {page}");
+        for ch in page["changes"].as_array().unwrap() {
+            if ch["type"] == json!("post") {
+                seen.push(s(&ch["post"]["id"]));
+            }
+        }
+        cursor = s(&page["cursor"]);
+        if round == 0 {
+            p5 = Some(feed_post(&hub, &hid, &alice, "build", "m5", "during the rebuild").await);
+        }
+        if page["more"] == json!(false) && round > 0 {
+            break;
+        }
+    }
+    let p5 = p5.unwrap();
+    assert_eq!(seen, vec![p2, p3, p4, p5], "every retained post above the boundary, then the live one, each once");
 }
