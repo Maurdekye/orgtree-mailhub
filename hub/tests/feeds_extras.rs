@@ -1161,3 +1161,95 @@ async fn the_hub_records_its_admission_and_warns_when_it_goes_open_after_secure(
     assert_eq!(last_secure(&db).await, Some(json!(false)));
     let _ = std::fs::remove_file(&runtime);
 }
+
+// ------------------------------------------------------------------ upload retries and hang-ups
+
+fn blob_entries(dir: &std::path::Path) -> Vec<String> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The upload can't hold the feed lock, so two identical tries of one `op`
+/// can both pass the receipt lookup; the one that keeps second must still
+/// answer the first one's receipt, not 409 `operation`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_identical_upload_retry_at_the_same_moment_gets_the_receipt() {
+    let fx = fresh("fxuprace", &[]).await;
+    let ann = register(&fx.hub, "ann").await;
+    let feed = feed_slug("build");
+    fx.send(&ann, &feed, "start", true).await;
+    let body = vec![7u8; 256 * 1024];
+    let len = body.len().to_string();
+    let digest = sha_hex(&body);
+    const ROUNDS: usize = 8;
+    for round in 0..ROUNDS {
+        let o = op();
+        let q = [("feed_id", feed.as_str()), ("op", o.as_str()), ("name", "same.bin"), ("bytes", len.as_str()), ("sha256", digest.as_str())];
+        let (a, b) = tokio::join!(fx.upload_raw(&ann, &q, body.clone()), fx.upload_raw(&ann, &q, body.clone()));
+        assert_eq!(a.code(), 200, "round {round}, first: {}", a.text());
+        assert_eq!(b.code(), 200, "round {round}, second: {}", b.text());
+        let (a, b) = (a.json(), b.json());
+        assert_eq!(a["file"]["id"], b["file"]["id"], "round {round}: one upload, one id");
+        let dups = [&a, &b].iter().filter(|v| v["duplicate"] == json!(true)).count();
+        assert_eq!(dups, 1, "round {round}: exactly one answer is the duplicate: {a} {b}");
+    }
+    let db = fx.sql().await;
+    let rows: i64 = db.query_one("SELECT count(*) FROM feed_files", &[]).await.unwrap().get(0);
+    assert_eq!(rows, ROUNDS as i64, "one row per op");
+    let blobs = blob_entries(&fx.data.join("blobs"));
+    assert_eq!(blobs.len(), ROUNDS, "one blob per op, no stray copy or partial: {blobs:?}");
+}
+
+/// Contract A5, "clean partials on abort": a body that breaks off, and a
+/// client that goes away mid-body, leave no file and no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_up_upload_leaves_no_file_and_no_row() {
+    let fx = fresh("fxupabort", &[]).await;
+    let ann = register(&fx.hub, "ann").await;
+    let feed = feed_slug("build");
+    fx.send(&ann, &feed, "start", true).await;
+    let blobs = fx.data.join("blobs");
+    let digest = sha_hex(&[1u8; 2048]);
+    let path = |o: &str| format!("/api/feeds/files?hub_id={}&feed_id={feed}&op={o}&name=cut.bin&bytes=2048&sha256={digest}", fx.hub_id);
+    let upload = |p: String, body: axum::body::Body| {
+        let hub = fx.hub.clone();
+        let auth = pair(&ann.0, &ann.1);
+        async move {
+            Call::new("POST", &p).auth(auth).header("content-type", "application/octet-stream").content(body).send(&hub).await
+        }
+    };
+
+    // 1. the body breaks off with an error after its first half
+    let parts: Vec<Result<bytes::Bytes, std::io::Error>> =
+        vec![Ok(bytes::Bytes::from(vec![1u8; 1024])), Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "hung up"))];
+    let r = upload(path(&op()), axum::body::Body::from_stream(futures::stream::iter(parts))).await;
+    assert_err(&r, 400, "feed_malformed");
+    assert_eq!(blob_entries(&blobs), Vec::<String>::new(), "no partial after a broken body");
+
+    // 2. the client goes away mid-body: the request is dropped while the
+    //    partial file exists
+    use futures::StreamExt as _;
+    let first = futures::stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(vec![1u8; 1024]))]);
+    let stalled = first.chain(futures::stream::pending());
+    let mut call = Box::pin(upload(path(&op()), axum::body::Body::from_stream(stalled)));
+    let mut saw_partial = false;
+    for _ in 0..200 {
+        tokio::select! {
+            r = &mut call => panic!("the upload ended before its body did: {} {}", r.code(), r.text()),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+        }
+        if blob_entries(&blobs).iter().any(|n| n.ends_with(".part")) {
+            saw_partial = true;
+            break;
+        }
+    }
+    assert!(saw_partial, "the upload got as far as writing its partial file");
+    drop(call);
+    assert_eq!(blob_entries(&blobs), Vec::<String>::new(), "no partial after the client went away");
+
+    let db = fx.sql().await;
+    let rows: i64 = db.query_one("SELECT count(*) FROM feed_files", &[]).await.unwrap().get(0);
+    assert_eq!(rows, 0, "no row for either upload");
+}
