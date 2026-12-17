@@ -153,6 +153,33 @@
   subscribers,delivery}.rs, api/{sync,mail,stream,blocks,lockdown}.rs,
   push.rs, webpush.rs; tests/feeds_delivery.rs, tests/feeds_push.rs]
 
+- 2026-12-17: Feeds in the standalone Rust hubtool (2.11.0 `feeds`; K22, P8,
+  K18, K40, K46). `hubtool feed <name> <action> [--flag value]` and the MCP
+  tool `hub_feed` take the same argument object (`feeds::parse_cli` maps the
+  flags onto it); `sync`, `poll`, `push` and `unpush` are CLI-only. Mentions
+  `@feed:<hex>/<slug>` resolve by K18 (`feeds::resolve_prefix`: a prefix of
+  exactly one hub's id; one hub saved under two URLs is one hub), pinned by
+  `hubtool/tests/feed-mention-fixture.json` (a byte copy of the team's shared
+  fixture). Retry keys (`op`, `Idempotency-Key`) live in `feed_ops` until an
+  answer arrives; an uncertain failure (transport, stream, a timed-out upload)
+  keeps the key so the same call can be repeated, and a week-old key is
+  dropped. The listener (`feed_listen.rs`; tables `feed_news`, `feed_subs`,
+  `feed_digest`) turns subscribed posts into one digest per feed: outside
+  content, display names escaped so they can't close hubtool's brackets
+  (`[`/`]` as `\u005b`/`\u005d`). On a reset it starts again with the empty
+  cursor and, at the rebuild's end, drops waiting posts the rebuild didn't
+  show again (K40). After a hand-over it marks exactly the shown posts read
+  and ignores the answer: a 404 skips nothing under K46, and a failed call
+  leaves them unread on the hub, so the digest's closing `read` may show them
+  again. Every feed table is keyed by identity and hub; `drophub` leaves the
+  rows in place, as it leaves `seen_ids`. Tests: unit tests in the modules,
+  and `hubtool/tests/feed_cli.rs`, the built binary in a temporary home
+  against the client crate's `MockHub` (a dev-dependency with `mock-hub`,
+  which is why `Cargo.lock` lists axum). [decided: user via the feeds lead
+  2026-12-17 (K22, P8, K18, K40, K46); verified: hubtool/src/{feeds,
+  feed_listen,delivery,cli,main}.rs, hubtool/src/{schema.sql,tools.json};
+  hubtool/tests/feed_cli.rs]
+
 - 2026-12-15: Shareable `.mailhub-invite` files (2.10.1, zero wire/schema change;
   docs/v2-additions.md "Secure hubs", docs/OPERATIONS.md). `orgtree-mailhub
   invite create` writes a `.mailhub-invite` JSON file (`format:
