@@ -237,7 +237,7 @@ async fn live_page(
 ) -> Result<Value, tokio_postgres::Error> {
     let rows = db::query(
         c,
-        "SELECT g.seq, g.slot, g.post_seq, g.post_id, g.removed, g.author_slug, g.at, pic.revision, pic.by_slug
+        "SELECT g.seq, g.slot, g.post_seq, g.post_id, g.removed, g.author_slug, g.at, pic.revision
            FROM feed_changes g LEFT JOIN feed_pictures pic ON pic.feed_n = g.feed_n AND g.slot = 'picture'
           WHERE g.feed_n = $1 AND g.seq > $2 ORDER BY g.seq LIMIT $3",
         &[&feed.n, &after, &(limit + 1)],
@@ -282,12 +282,9 @@ async fn live_page(
                     "type": "reactions", "post_id": r.get::<_, Option<String>>(3), "reactions": rx.remove(&post_seq).unwrap_or_default() })),
                 "reactions" => None,
                 "name" => Some(json!({ "type": "name", "at": clock::iso(r.get(6)) })),
-                "picture" => {
-                    let by: Option<String> = r.get(8);
-                    let shown = by.as_deref().is_none_or(|b| view.sees(b));
-                    let revision: Option<String> = if shown { r.get(7) } else { None };
-                    Some(json!({ "type": "picture", "revision": revision, "at": clock::iso(r.get(6)) }))
-                }
+                // K29: the same for every reader; the picture route masks the
+                // record of a filtered setter
+                "picture" => Some(json!({ "type": "picture", "revision": r.get::<_, Option<String>>(7), "at": clock::iso(r.get(6)) })),
                 _ => None,
             }
         };
@@ -335,10 +332,9 @@ async fn rebuild_page(
             used += size(&item);
             changes.push(item);
         }
-        if let Some(pic) = db::query_opt(c, "SELECT revision, by_slug, at FROM feed_pictures WHERE feed_n = $1", &[&feed.n]).await? {
-            let by: String = pic.get(1);
-            let revision: Option<String> = if view.sees(&by) { pic.get(0) } else { None };
-            let item = json!({ "type": "picture", "revision": revision, "at": clock::iso(pic.get(2)) });
+        // K29: the real revision for every reader, as in the live change
+        if let Some(pic) = db::query_opt(c, "SELECT revision, at FROM feed_pictures WHERE feed_n = $1", &[&feed.n]).await? {
+            let item = json!({ "type": "picture", "revision": pic.get::<_, String>(0), "at": clock::iso(pic.get(1)) });
             used += size(&item);
             changes.push(item);
         }
