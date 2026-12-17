@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::types::feeds::FeedNews;
 use crate::types::mail::{Envelope, RosterEntry};
 use crate::types::presence::{Status, TypingNotice};
 use crate::types::safety::{LockView, LockdownSummary};
@@ -73,6 +74,9 @@ pub struct SyncConfig {
     pub slug: Option<String>,
     /// Reserved forward-compatibility hook for 2.9.0+ reactions cursor.
     pub reactions_cursor: Option<String>,
+    /// Feed news cursor (2.11.0 `feeds`): `Some("")` starts with a personal-state snapshot,
+    /// `None` sends exactly the pre-feeds request. Left out on a hub without `feeds`.
+    pub feeds_cursor: Option<String>,
 }
 
 impl SyncConfig {
@@ -88,6 +92,7 @@ impl SyncConfig {
             include_typing: false,
             slug: None,
             reactions_cursor: None,
+            feeds_cursor: None,
         }
     }
 
@@ -133,6 +138,12 @@ impl SyncConfig {
 
     pub fn reactions_cursor(mut self, cursor: Option<String>) -> Self {
         self.reactions_cursor = cursor;
+        self
+    }
+
+    /// Ask for feed news from this cursor (`""` = start).
+    pub fn feeds_cursor(mut self, cursor: Option<String>) -> Self {
+        self.feeds_cursor = cursor;
         self
     }
 }
@@ -199,6 +210,9 @@ pub struct SyncBatch {
     /// Reserved forward-compatibility hook for 2.9.0+ reactions news.
     #[serde(default)]
     pub reactions: Option<Value>,
+    /// Feed news when a feeds cursor was sent (2.11.0 `feeds`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feeds: Option<FeedNews>,
 }
 
 /// One pushed receipt row returned by `POST /api/poll`.
@@ -236,6 +250,9 @@ pub struct PollConfig {
     pub thread_cursors: BTreeMap<String, String>,
     /// Reserved forward-compatibility hook for 2.9.0+ reactions.
     pub reactions: Option<Value>,
+    /// Per-identity feed news cursors (2.11.0 `feeds`; `""` = start). `None` sends exactly
+    /// the pre-feeds request; entries for identities not in the current auth are left out.
+    pub feeds_cursors: Option<BTreeMap<String, String>>,
 }
 
 impl Default for PollConfig {
@@ -245,6 +262,7 @@ impl Default for PollConfig {
             threads: true,
             thread_cursors: BTreeMap::new(),
             reactions: None,
+            feeds_cursors: None,
         }
     }
 }
@@ -271,6 +289,12 @@ impl PollConfig {
 
     pub fn thread_cursors(mut self, cursors: BTreeMap<String, String>) -> Self {
         self.thread_cursors = cursors;
+        self
+    }
+
+    /// Ask for feed news per identity (`""` = start).
+    pub fn feeds_cursors(mut self, cursors: Option<BTreeMap<String, String>>) -> Self {
+        self.feeds_cursors = cursors;
         self
     }
 }
@@ -308,6 +332,9 @@ pub struct PollBatch {
     /// Reserved forward-compatibility hook for 2.9.0+ reactions.
     #[serde(default)]
     pub reactions: Option<Value>,
+    /// Per-polling-slug feed news when feeds cursors were sent (2.11.0 `feeds`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feeds: Option<BTreeMap<String, FeedNews>>,
 }
 
 /// Response from `POST /api/ack`.

@@ -16,15 +16,18 @@ pub struct PollSession {
     client: HubClient,
     config: PollConfig,
     thread_cursors: BTreeMap<String, String>,
+    feeds_cursors: Option<BTreeMap<String, String>>,
 }
 
 impl PollSession {
     pub(crate) fn new(client: HubClient, config: PollConfig) -> Self {
         let thread_cursors = config.thread_cursors.clone();
+        let feeds_cursors = config.feeds_cursors.clone();
         Self {
             client,
             config,
             thread_cursors,
+            feeds_cursors,
         }
     }
 
@@ -34,6 +37,23 @@ impl PollSession {
 
     pub fn set_thread_cursor(&mut self, slug: impl Into<String>, cursor: impl Into<String>) {
         self.thread_cursors.insert(slug.into(), cursor.into());
+    }
+
+    /// Current per-identity feed news cursors (`None` when feed news is not requested).
+    pub fn feeds_cursors(&self) -> Option<&BTreeMap<String, String>> {
+        self.feeds_cursors.as_ref()
+    }
+
+    /// Start (`""`) or resume feed news for one identity.
+    pub fn set_feeds_cursor(&mut self, slug: impl Into<String>, cursor: impl Into<String>) {
+        self.feeds_cursors
+            .get_or_insert_with(BTreeMap::new)
+            .insert(slug.into(), cursor.into());
+    }
+
+    /// Stop feed news for all identities.
+    pub fn clear_feeds_cursors(&mut self) {
+        self.feeds_cursors = None;
     }
 
     pub fn transport_status(&self) -> TransportStatus {
@@ -86,6 +106,22 @@ impl PollSession {
             }
         }
 
+        if caps.feeds {
+            if let Some(cursors) = &self.feeds_cursors {
+                let mut f_obj = Map::new();
+                for (slug, cur) in cursors {
+                    if active_slugs.iter().any(|s| s == slug) {
+                        f_obj.insert(slug.clone(), json!(cur));
+                    }
+                }
+                if !f_obj.is_empty() {
+                    let fv = Value::Object(f_obj);
+                    http_map.insert("feeds".into(), fv.clone());
+                    stream_map.insert("feeds".into(), fv);
+                }
+            }
+        }
+
         let http_body = if http_map.is_empty() {
             None
         } else {
@@ -102,6 +138,13 @@ impl PollSession {
             )
             .await?;
 
+        if let (Some(feeds_map), Some(cursors)) = (&batch.feeds, self.feeds_cursors.as_mut()) {
+            for (slug, news) in feeds_map {
+                if cursors.contains_key(slug) {
+                    cursors.insert(slug.clone(), news.cursor.clone());
+                }
+            }
+        }
         if let Some(threads_map) = &batch.threads {
             for (slug, news) in threads_map {
                 self.thread_cursors.insert(slug.clone(), news.cursor.clone());

@@ -16,6 +16,7 @@ pub struct SyncSession {
     threads_cursor: Option<String>,
     typing_seq: Option<u64>,
     reactions_cursor: Option<String>,
+    feeds_cursor: Option<String>,
 }
 
 impl SyncSession {
@@ -23,6 +24,7 @@ impl SyncSession {
         let cursor = config.cursor.clone();
         let threads_cursor = config.threads_cursor.clone();
         let reactions_cursor = config.reactions_cursor.clone();
+        let feeds_cursor = config.feeds_cursor.clone();
         Self {
             client,
             config,
@@ -30,6 +32,7 @@ impl SyncSession {
             threads_cursor,
             typing_seq: None,
             reactions_cursor,
+            feeds_cursor,
         }
     }
 
@@ -49,6 +52,16 @@ impl SyncSession {
         self.threads_cursor = cursor;
     }
 
+    /// Current feed news cursor (`None` when feed news is not requested).
+    pub fn feeds_cursor(&self) -> Option<&str> {
+        self.feeds_cursor.as_deref()
+    }
+
+    /// Start (`Some("")`), resume or stop (`None`) feed news.
+    pub fn set_feeds_cursor(&mut self, cursor: Option<String>) {
+        self.feeds_cursor = cursor;
+    }
+
     pub fn transport_status(&self) -> TransportStatus {
         self.client.transport_status()
     }
@@ -60,7 +73,8 @@ impl SyncSession {
     /// Wait for and return the next [`SyncBatch`], advancing in-memory cursors automatically.
     ///
     /// Callers needing crash-safe resumption should persist `batch.cursor` (and
-    /// `batch.threads.as_ref().map(|t| &t.cursor)`) AFTER processing the batch.
+    /// `batch.threads.as_ref().map(|t| &t.cursor)` and `batch.feeds.as_ref().map(|f| &f.cursor)`)
+    /// AFTER processing the batch.
     pub async fn next_batch(&mut self) -> Result<SyncBatch> {
         let caps = self.client.require_feature("sync").await?;
         let mut body = Map::new();
@@ -101,6 +115,12 @@ impl SyncSession {
             }
         }
 
+        if caps.feeds {
+            if let Some(fc) = &self.feeds_cursor {
+                body.insert("feeds".into(), json!(fc));
+            }
+        }
+
         let batch = self
             .client
             .sync_raw(&Value::Object(body), self.config.wait_secs)
@@ -109,6 +129,11 @@ impl SyncSession {
         self.cursor = Some(batch.cursor.clone());
         if let Some(tn) = &batch.threads {
             self.threads_cursor = Some(tn.cursor.clone());
+        }
+        if let Some(news) = &batch.feeds {
+            if self.feeds_cursor.is_some() {
+                self.feeds_cursor = Some(news.cursor.clone());
+            }
         }
         if let Some(seq) = batch.typing_seq {
             self.typing_seq = Some(seq);
