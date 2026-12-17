@@ -14,7 +14,8 @@
     `feed_accounts`.
   - `read` is one REPEATABLE READ transaction (one snapshot per answer):
     it takes its account row FOR UPDATE, so an overlapping read of the
-    same account fails 40001 and is retried (at most 5 tries); the retry
+    same account fails 40001 and is retried (at most 5 tries, then 503
+    `feed_unavailable`); the retry
     finds a committed twin's receipt and replays it. Never write a row
     twice in that transaction: the second UPDATE of a row the transaction
     already wrote runs its foreign-key check, whose KEY SHARE on the

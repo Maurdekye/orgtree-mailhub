@@ -169,15 +169,18 @@ pub async fn mark(tx: &impl GenericClient, feed: &FeedRow, me: &Account, view: &
     if feed.floor > prefix {
         (prefix, runs) = union(feed.floor, &runs, &[]);
     }
-    // fold the gaps that hold no live post (only removed or expired numbers)
+    // fold the gaps that hold no live unread post (only removed or expired
+    // numbers, or posts inside stored runs this call didn't load: a gap
+    // between two loaded runs can span runs that weren't read)
     let gaps = gaps_of(prefix, &runs);
     if !gaps.is_empty() {
         let (glo, ghi): (Vec<i64>, Vec<i64>) = gaps.iter().copied().unzip();
         let live: Vec<bool> = db::query(
             tx,
-            "SELECT EXISTS (SELECT 1 FROM feed_posts p WHERE p.feed_n = $1 AND p.seq > g.lo AND p.seq < g.hi AND p.seq > $4 AND p.removed_at IS NULL)
+            "SELECT EXISTS (SELECT 1 FROM feed_posts p WHERE p.feed_n = $1 AND p.seq > g.lo AND p.seq < g.hi AND p.seq > $4 AND p.removed_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM feed_read_ranges r WHERE r.feed_n = p.feed_n AND r.slug = $5 AND r.lo <= p.seq AND p.seq <= r.hi))
                FROM unnest($2::bigint[], $3::bigint[]) WITH ORDINALITY AS g(lo, hi, i) ORDER BY g.i",
-            &[&feed.n, &glo, &ghi, &feed.floor],
+            &[&feed.n, &glo, &ghi, &feed.floor, &me.slug],
         )
         .await?
         .iter()
@@ -186,10 +189,20 @@ pub async fn mark(tx: &impl GenericClient, feed: &FeedRow, me: &Account, view: &
         (prefix, runs) = fold(prefix, &runs, &live);
     }
     let marks_changed = prefix != acct.read_through || runs != stored;
-    if runs != stored {
+    if marks_changed {
+        // every stored run this call replaces: those it read, those now at or
+        // below the prefix and those inside a run it writes (a fold can cover
+        // runs it didn't load; P7 forbids overlapping runs)
         let old_lo: Vec<i64> = stored.iter().map(|r| r.0).collect();
-        db::execute(tx, "DELETE FROM feed_read_ranges WHERE feed_n = $1 AND slug = $2 AND lo = ANY($3)", &[&feed.n, &me.slug, &old_lo]).await?;
         let (lo, hi): (Vec<i64>, Vec<i64>) = runs.iter().copied().unzip();
+        db::execute(
+            tx,
+            "DELETE FROM feed_read_ranges r WHERE r.feed_n = $1 AND r.slug = $2 AND (
+                 r.lo = ANY($3) OR r.hi <= $4
+              OR EXISTS (SELECT 1 FROM unnest($5::bigint[], $6::bigint[]) AS u(lo, hi) WHERE r.lo >= u.lo AND r.hi <= u.hi))",
+            &[&feed.n, &me.slug, &old_lo, &prefix, &lo, &hi],
+        )
+        .await?;
         db::execute(
             tx,
             "INSERT INTO feed_read_ranges (feed_n, slug, lo, hi) SELECT $1, $2, u.lo, u.hi FROM unnest($3::bigint[], $4::bigint[]) AS u(lo, hi)",

@@ -12,9 +12,10 @@
 //! marks exactly the returned posts (`marks::mark`, which also moves the
 //! position, K35), keeps the receipt and logs the `state` hint last. A
 //! serialization failure retries the whole transaction a bounded number of
-//! times; a retry of a call that committed meanwhile finds its receipt and
-//! replays it (the original selection still visible, its pre-read flags,
-//! fresh counts, no second batch).
+//! times (then 503 `feed_unavailable`, the same key may be sent again); a
+//! retry of a call that committed meanwhile finds its receipt and replays it
+//! (the original selection still visible, its pre-read flags, fresh counts,
+//! no second batch).
 
 use std::sync::Arc;
 
@@ -82,7 +83,13 @@ pub async fn read(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let (answer, logged) = loop {
         tries += 1;
         match attempt(hub, &me, &view, &slug, &key, &args, ask).await {
-            Err(e) if tries < ATTEMPTS && serialization_failure(&e) => continue,
+            Err(e) if serialization_failure(&e) => {
+                if tries < ATTEMPTS {
+                    continue;
+                }
+                // the request is fine and can be sent again with its key
+                return Err(FeedError::unavailable("the feed is busy; send the read again with the same Idempotency-Key").into());
+            }
             other => break other?,
         }
     };

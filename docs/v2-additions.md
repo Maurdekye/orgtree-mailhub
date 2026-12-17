@@ -2423,13 +2423,16 @@ POST /api/feeds/mark_read {"hub_id", "slug"?, "feed_id", "op", "ids"?: [post id]
 → 200 {"feed_id", "read_rev", "last_inspected_at", "last_seen_post", "duplicate"}
 ```
 
-At least one of the three (K9). `ids`: 1 to 100 exact visible posts;
-`through`: every post up to an observed seq at or below H; both together are a
-union. A hole the reader could not be shown is never bridged, by neither form
-(K13). `inspected` records the visit and moves the last seen post to the
-highest post marked in this call, never backwards; an empty feed allows it
-alone. Marks commute and never regress. Works in every mode. 404 an invisible
-id, 422 malformed or a future `through`.
+At least one of the three (K9). `ids`: 1 to 100 post ids, of which the hub
+marks those the caller sees now and skips the rest (withdrawn, expired, hidden
+or unknown; K46); `through`: every post up to an observed seq at or below H
+that the caller sees now; both together are a union. A post hidden by a block
+or lockdown is never marked, by neither form (K13). Every call that marks
+moves the last seen post up to the highest post it marked, never backwards
+(K35). `inspected` records the visit (`last_inspected_at`) and may come alone
+on any feed. Marks commute and never regress. Works in every mode. 404 only
+when `ids` come alone and the caller sees none of them; 422 malformed or a
+future `through`.
 
 #### Subscribe, state, subscribers
 

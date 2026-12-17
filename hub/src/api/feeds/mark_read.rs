@@ -1,7 +1,8 @@
 //! `POST /api/feeds/mark_read`: mark exact posts or through a post
-//! (contract A4 "Mark read"; clarifications K9, K13, K35). Beyond the
-//! selector: `op` (required), and at least one of `ids` (1 to 100 visible
-//! live post ids), `through` (a decimal seq string, 1 to the head) and
+//! (contract A4 "Mark read"; clarifications K9, K13, K35, K46). Beyond the
+//! selector: `op` (required), and at least one of `ids` (1 to 100 post ids;
+//! those the caller can't see are skipped, K46), `through` (a decimal seq
+//! string, 1 to the head) and
 //! `inspected: true`. `ids` and `through` together are a union. It takes no
 //! feed head lock: lock step 3 (the caller's account row) first, then the
 //! receipt. Works in every mode. Piece A1, hand-in 2.
@@ -107,7 +108,8 @@ pub async fn mark_read(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if ask.through.is_some_and(|t| t > feed.head) {
         return Err(FeedError::invalid("through names a post after the feed's newest").into());
     }
-    // the ids: each a live post of this feed the caller sees (404 otherwise)
+    // the ids: the live posts of this feed the caller sees; the others are
+    // skipped (K46)
     let seqs: Vec<i64> = if ask.ids.is_empty() {
         Vec::new()
     } else {
@@ -121,8 +123,9 @@ pub async fn mark_read(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             &[&feed.n, &ask.ids, &feed.floor, &me.slug, view.hidden(), &allow],
         )
         .await?;
-        if rows.len() != ask.ids.len() {
-            return Err(FeedError::not_found("ids names a post of this feed you can't see").into());
+        // K46: 404 only when ids alone could mark nothing
+        if rows.is_empty() && ask.through.is_none() && !ask.inspected {
+            return Err(FeedError::not_found("ids names no post of this feed you can see").into());
         }
         rows.iter().map(|r| r.get(0)).collect()
     };
