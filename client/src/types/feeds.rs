@@ -941,6 +941,11 @@ pub struct FeedDeliveryPage {
     pub cursor: String,
     #[serde(default)]
     pub more: bool,
+    /// The cursor fell behind a compacted log (K40): the page is empty, `cursor` is `""`
+    /// and the hub sends `more: true`. Start again at once with the empty cursor, whatever
+    /// `more` says, and follow the rebuild to its end. Then reconcile: a cached post above
+    /// the subscription boundary that the rebuild did not show again is no longer shown
+    /// (withdrawn, expired or hidden from this reader).
     #[serde(default)]
     pub reset: bool,
     #[serde(default)]
