@@ -481,6 +481,9 @@ struct Batch {
     /// the reaction news after the caller's reaction cursor (v2.9.0), for a
     /// caller that asked
     reactions: Option<crate::reactions::News>,
+    /// the feed news after the caller's feed news cursor (v2.11.0), for a
+    /// caller that asked
+    feeds: Option<crate::feeds::news::News>,
 }
 
 impl Batch {
@@ -492,6 +495,7 @@ impl Batch {
             || self.more
             || self.threads.as_ref().is_some_and(|t| t.any())
             || self.reactions.as_ref().is_some_and(|r| r.any())
+            || self.feeds.as_ref().is_some_and(|f| f.any())
     }
 }
 
@@ -507,6 +511,7 @@ async fn sync_check(
     cur: Cursor,
     threads_after: Option<i64>,
     reactions_after: Option<i64>,
+    feeds_after: Option<&crate::feeds::news::Cursor>,
     client_kinds: bool,
 ) -> ApiResult<Batch> {
     let c = hub.db.get().await?;
@@ -643,7 +648,12 @@ async fn sync_check(
         Some(after) => Some(crate::reactions::news(&c, slug, viewer_fp, after).await?),
         None => None,
     };
-    Ok(Batch { changes, roster, removed, to, more: more_mail || more_roster, reset, key_version, threads, reactions })
+    // v2.11.0: and the feed news last, for a caller that asked
+    let feeds = match feeds_after {
+        Some(after) => Some(crate::feeds::news::news(&c, slug, viewer_fp, after).await?),
+        None => None,
+    };
+    Ok(Batch { changes, roster, removed, to, more: more_mail || more_roster, reset, key_version, threads, reactions, feeds })
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -706,6 +716,10 @@ async fn sync_answer(hub: &Hub, slug: &str, viewer_fp: &str, device: &str, cur: 
     if let Some(news) = &b.reactions {
         out["reactions"] = news.json();
     }
+    // v2.11.0: the feed news it asked for
+    if let Some(news) = &b.feeds {
+        out["feeds"] = news.json();
+    }
     if let Some(seen) = typing {
         typing_rows(hub, slug, seen, &mut out, asked);
     }
@@ -751,6 +765,7 @@ fn typing_answer(
     seen: u64,
     threads_after: Option<i64>,
     reactions_after: Option<i64>,
+    feeds_after: Option<&crate::feeds::news::Cursor>,
 ) -> ApiResult {
     let sets = hub.presence.now_sets();
     let status = hub.presence.status(slug);
@@ -777,6 +792,9 @@ fn typing_answer(
     }
     if let Some(after) = reactions_after {
         out["reactions"] = json!({ "cursor": after.to_string(), "changes": [], "more": false });
+    }
+    if let Some(after) = feeds_after {
+        out["feeds"] = crate::feeds::news::News::unchanged(after);
     }
     typing_rows(hub, slug, seen, &mut out, asked);
     ok(out)
@@ -855,6 +873,12 @@ pub(crate) async fn sync_core(
         None | Some(Value::Null) => None,
         Some(v) => Some(crate::reactions::parse_cursor(v)?),
     };
+    // v2.11.0: feed news, for a caller that asks (`""` starts with the
+    // snapshot of its personal state)
+    let feeds_after = match body.get("feeds") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(crate::feeds::news::parse_cursor(v)?),
+    };
     let client_kinds = super::mail::parse_client_kinds(body.get("client_kinds"))?;
     let wait = match body.get("wait") {
         None | Some(Value::Null) => wait_query,
@@ -913,7 +937,7 @@ pub(crate) async fn sync_core(
             let mut listener = hub.presence.sync_listener(&slot);
             // v2.6.0: soft roster changes so far (read before the check)
             let soft = hub.presence.soft_roster();
-            let batch = sync_check(hub, &slug, &viewer_fp, cur, threads_after, reactions_after, client_kinds).await?;
+            let batch = sync_check(hub, &slug, &viewer_fp, cur, threads_after, reactions_after, feeds_after.as_ref(), client_kinds).await?;
             let in_use = {
                 let c = hub.db.get().await?;
                 // signed out while parked: refused from now on
@@ -955,7 +979,7 @@ pub(crate) async fn sync_core(
                 if let Some(g) = &guard {
                     g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
                 }
-                return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after, reactions_after);
+                return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after, reactions_after, feeds_after.as_ref());
             }
             loop {
                 let woke = tokio::select! {
@@ -987,7 +1011,7 @@ pub(crate) async fn sync_core(
                     if let Some(g) = &guard {
                         g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
                     }
-                    return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after, reactions_after);
+                    return typing_answer(hub, &slug, &viewer_fp, cur, batch.key_version, seen, threads_after, reactions_after, feeds_after.as_ref());
                 }
             }
         }

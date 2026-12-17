@@ -596,21 +596,22 @@ pub async fn poll(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // cancel news, or canonical client kinds says so in a JSON body. A poll never
     // read its body before: no body, or one that is not a JSON object, is the poll
     // it always was.
-    let (threads, reactions, cancels, body_ck) = {
+    // (v2.11.0: or feed news, `feeds`)
+    let (threads, reactions, cancels, feeds, body_ck) = {
         let body = std::mem::take(&mut req.body);
         match super::read_limited(body, POLL_BODY_MAX).await {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(mut o)) => {
                     let ck = parse_client_kinds(o.get("client_kinds"))?;
-                    (o.remove("threads"), o.remove("reactions"), o.remove("cancels"), ck)
+                    (o.remove("threads"), o.remove("reactions"), o.remove("cancels"), o.remove("feeds"), ck)
                 }
-                _ => (None, None, None, false),
+                _ => (None, None, None, None, false),
             },
-            Err(_) => (None, None, None, false),
+            Err(_) => (None, None, None, None, false),
         }
     };
     let guard = Some(hub.tokens.guard(req.hub_token.as_ref()));
-    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, cancels, query_ck || body_ck, guard).await
+    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, cancels, feeds, query_ck || body_ck, guard).await
 }
 
 /// The largest body a poll reads (its thread cursors; anything larger is
@@ -668,6 +669,33 @@ fn poll_reactions(slugs: &[String], reactions: Option<Value>) -> ApiResult<Optio
                 return bad();
             }
             asked.sort();
+            Ok(Some(asked))
+        }
+        Some(_) => bad(),
+    }
+}
+
+/// The feed news cursors a poll sent (`feeds`: `{"<slug>": "<cursor>"}` for
+/// polling addresses of its own, v2.11.0), or None for a poll that did not
+/// ask. Unproved addresses are left out; a map naming none of its own is 422.
+fn poll_feeds(slugs: &[String], feeds: Option<Value>) -> ApiResult<Option<Vec<(String, crate::feeds::news::Cursor)>>> {
+    let bad = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "feeds must be an object of this poll's own addresses and their feed news cursors");
+    match feeds {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(o)) => {
+            let mut asked = Vec::with_capacity(o.len());
+            for (slug, cursor) in &o {
+                if !cursor.is_string() {
+                    return bad();
+                }
+                if slugs.contains(slug) {
+                    asked.push((slug.clone(), crate::feeds::news::parse_cursor(cursor)?));
+                }
+            }
+            if asked.is_empty() {
+                return bad();
+            }
+            asked.sort_by(|a, b| a.0.cmp(&b.0));
             Ok(Some(asked))
         }
         Some(_) => bad(),
@@ -781,6 +809,7 @@ pub(crate) async fn poll_core(
     threads: Option<Value>,
     reactions: Option<Value>,
     cancels: Option<Value>,
+    feeds: Option<Value>,
     client_kinds: bool,
     guard: Option<crate::tokens::TokenGuard>,
 ) -> ApiResult {
@@ -797,6 +826,7 @@ pub(crate) async fn poll_core(
     let mut asked = poll_threads(&slugs, threads)?;
     let mut asked_rx = poll_reactions(&slugs, reactions)?;
     let mut asked_cancels = poll_cancels(&slugs, cancels)?;
+    let mut asked_feeds = poll_feeds(&slugs, feeds)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let deadline = Instant::now() + Duration::from_secs_f64(wait);
     let parked = hub.presence.park(&slugs);
@@ -824,6 +854,9 @@ pub(crate) async fn poll_core(
                 if let Some(a) = asked_cancels.as_mut() {
                     a.retain(|(s, _)| live.contains(s));
                 }
+                if let Some(a) = asked_feeds.as_mut() {
+                    a.retain(|(s, _)| live.contains(s));
+                }
                 if slugs.is_empty() {
                     return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials in X-Org-Auth");
                 }
@@ -838,11 +871,26 @@ pub(crate) async fn poll_core(
             let thread_news = news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
             let reaction_news = rx_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
             let cancel_news = c_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
-            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || cancel_news || Instant::now() >= deadline {
+            // v2.11.0: the feed news after the mail, for a poll that asked
+            let f_news = match &asked_feeds {
+                Some(a) => {
+                    let c = hub.db.get().await?;
+                    let mut out = Vec::with_capacity(a.len());
+                    for (slug, after) in a {
+                        if let Some(fp) = owner_fps.get(slug) {
+                            out.push((slug.clone(), crate::feeds::news::news(&c, slug, fp, after).await?));
+                        }
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+            let feed_news = f_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
+            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || cancel_news || feed_news || Instant::now() >= deadline {
                 if let Some(g) = &guard {
                     g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
                 }
-                return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, rx_news, c_news, client_kinds).await;
+                return poll_answer(hub, &slugs, &owner_fps, messages, receipts, news, rx_news, c_news, f_news, client_kinds).await;
             }
             tokio::select! {
                 (code, detail) = async {
@@ -861,9 +909,9 @@ pub(crate) async fn poll_core(
                     if let Some(g) = &guard {
                         g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
                     }
-                    return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, client_kinds).await;
+                    return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, f_news, client_kinds).await;
                 }
-                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, client_kinds).await,
+                _ = hub.shutdown.cancelled() => return poll_answer(hub, &slugs, &owner_fps, Vec::new(), Vec::new(), news, rx_news, c_news, f_news, client_kinds).await,
             }
         }
     }
@@ -1064,6 +1112,7 @@ async fn poll_answer(
     news: Option<Vec<(String, crate::threads::News)>>,
     rx_news: Option<Vec<(String, crate::reactions::News)>>,
     c_news: Option<Vec<(String, CancelNews)>>,
+    f_news: Option<Vec<(String, crate::feeds::news::News)>>,
     client_kinds: bool,
 ) -> ApiResult {
     let c = hub.db.get().await?;
@@ -1087,6 +1136,7 @@ async fn poll_answer(
     let news = news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
     let rx_news = rx_news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
     let c_news = c_news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
+    let f_news = f_news.map(|ns| ns.into_iter().filter(|(s, _)| live.contains(s.as_str())).collect::<Vec<_>>());
     mark_seen(hub, &c, &active_slugs).await?;
     let mut roster = roster(hub, &c, client_kinds).await?;
     // v2.6.0 (lockdown review 5): one roster serves every polling address,
@@ -1170,6 +1220,14 @@ async fn poll_answer(
             cancels.insert(slug.clone(), n.json());
         }
         out["cancels"] = Value::Object(cancels);
+    }
+    // v2.11.0: each asking address's feed news
+    if let Some(f_news) = f_news {
+        let mut feeds = serde_json::Map::new();
+        for (slug, n) in &f_news {
+            feeds.insert(slug.clone(), n.json());
+        }
+        out["feeds"] = Value::Object(feeds);
     }
     ok(out)
 }

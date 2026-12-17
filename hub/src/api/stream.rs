@@ -349,9 +349,11 @@ fn start(hub: &Arc<Hub>, creds: &HeaderValue, f: RequestFrame) -> Pending {
         let threads = f.body.get("threads").cloned();
         let reactions = f.body.get("reactions").cloned();
         let cancels = f.body.get("cancels").cloned();
+        // v2.11.0: and feed news
+        let feeds = f.body.get("feeds").cloned();
         let client_kinds = super::mail::parse_client_kinds(f.body.get("client_kinds"));
         ("/api/poll", match (wait, client_kinds) {
-            (Ok(w), Ok(ck)) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w, threads, reactions, cancels, ck, None).await }),
+            (Ok(w), Ok(ck)) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w, threads, reactions, cancels, feeds, ck, None).await }),
             (Err(input), _) => Box::pin(async move { Err(ApiError::Body(StatusCode::UNPROCESSABLE_ENTITY, wire::query_error("wait", true, &input))) }),
             (_, Err(e)) => Box::pin(async move { Err(e) }),
         })
