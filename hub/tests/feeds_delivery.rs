@@ -486,9 +486,8 @@ async fn delivery_carries_changes_from_the_boundary_and_marks_nothing() {
 
 /// P4, P5: reactions, withdrawals and names in the delivery log. Needs
 /// piece A3's reactions, remove and name routes (and its reactions
-/// renderer); it runs once A3 is on the branch.
+/// renderer).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs feeds piece A3 (reactions, remove, name)"]
 async fn delivery_carries_reactions_withdrawals_and_names() {
     let (_pg, _url, hub, hid) = fresh_hub("fdrwn", &[]).await;
     let alice = register(&hub, "alice").await;

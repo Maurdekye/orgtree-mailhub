@@ -271,7 +271,6 @@ async fn unifiedpush_wakes_only_for_new_visible_incoming_posts_of_subscribed_fee
 /// A reaction, a withdrawal and a name change never wake a subscriber.
 /// Needs piece A3's reactions, remove and name routes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs feeds piece A3 (reactions, remove, name)"]
 async fn unifiedpush_never_wakes_for_reactions_withdrawals_or_names() {
     let pg = TestPg::start();
     let database = pg.fresh_db("fpupa3").await;
