@@ -173,7 +173,7 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     .map_err(store::internal)?;
     let file = FeedFile { id: id.clone(), name, bytes: size as i64, mime, sha256: declared_sha };
     let receipt = json!({ "file": file.json(), "expires_at": clock::iso(expires) });
-    ops::keep(&tx, &me, &op, ROUTE, &feed_id, &args, &receipt, now).await.map_err(store::internal)?;
+    ops::keep(&tx, &me, &op, ROUTE, &feed_id, &args, &receipt, now).await?;
     tx.commit().await?;
     guard.committed = true;
     admission::seen(hub, &me).await?;

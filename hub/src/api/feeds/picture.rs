@@ -164,7 +164,7 @@ pub async fn set(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .await
         .map_err(store::internal)?;
     let receipt = json!({ "feed_id": feed.slug, "revision": revision, "at": clock::iso(at), "by": me.slug });
-    ops::keep(&tx, &me, &op, ROUTE, &feed.slug, &args, &receipt, at).await.map_err(store::internal)?;
+    ops::keep(&tx, &me, &op, ROUTE, &feed.slug, &args, &receipt, at).await?;
     tx.commit().await?;
     hub.feed_fanout.notify_one();
     admission::seen(hub, &me).await?;

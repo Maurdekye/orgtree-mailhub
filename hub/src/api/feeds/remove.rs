@@ -104,7 +104,7 @@ pub async fn remove(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     .await
     .map_err(store::internal)?;
     let receipt = json!({ "feed_id": feed.slug, "post_id": post_id, "removed": true });
-    ops::keep(&tx, &me, &op, ROUTE, &feed.slug, &args, &receipt, now).await.map_err(store::internal)?;
+    ops::keep(&tx, &me, &op, ROUTE, &feed.slug, &args, &receipt, now).await?;
     tx.commit().await?;
     files::unlink(&hub.cfg.blob_dir(), &reclaimed).await;
     hub.feed_fanout.notify_one();
