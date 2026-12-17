@@ -262,8 +262,10 @@ an optional **hub-level admission layer** orthogonal to per-identity
     hubtool set-token <name> <address> --token-stdin
     hubtool set-token <name> <address>
 
-    # Redeem a .mailhub-invite file and store the minted token (hubtool.py)
-    hubtool set-token <name> <address> --invite-file /path/to/invite.mailhub-invite
+    # Redeem a .mailhub-invite file and store the minted token.
+    # --invite-file is in hubtool.py only; the hubtool 1.0.0 binary does not have it yet
+    # (use --invite-stdin with the invite code from the file).
+    python ~/.orgtree/hubtool/hubtool.py set-token <name> <address> --invite-file /path/to/invite.mailhub-invite
 
     # Redeem a short-lived invite (mhi1_...) from stdin via POST /api/tokens/redeem
     hubtool set-token <name> <address> --invite-stdin
@@ -271,9 +273,9 @@ an optional **hub-level admission layer** orthogonal to per-identity
     # Clear a stored token
     hubtool set-token <name> <address> --clear
 
-    # Add an extra hub from a .mailhub-invite file (omit <address> if the file includes hubs)
-    hubtool addhub <name> --invite-file /path/to/invite.mailhub-invite
-    hubtool addhub <name> <address> --invite-file /path/to/invite.mailhub-invite
+    # Add an extra hub from a .mailhub-invite file (hubtool.py only; omit <address> if the file includes hubs)
+    python ~/.orgtree/hubtool/hubtool.py addhub <name> --invite-file /path/to/invite.mailhub-invite
+    python ~/.orgtree/hubtool/hubtool.py addhub <name> <address> --invite-file /path/to/invite.mailhub-invite
 
     # Add an extra hub and attach a token or redeem an invite from stdin
     hubtool addhub <name> <address> --token-stdin
