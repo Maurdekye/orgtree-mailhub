@@ -444,7 +444,12 @@ impl App {
         let head = self.client(p, h)?.resolve_feed(FeedResolveRequest::new(feed)).await?;
         ensure!(head.feed.state.mode == FeedMode::Subscribe, "the hub does not show the subscription yet");
         let start = head.feed.state.start.unwrap_or(head.head);
-        put_sub(&self.store.db, &p.name, h, feed, head.feed.state.rev, "", start, head.feed.name.as_deref(), true)
+        let db = &self.store.db;
+        put_sub(db, &p.name, h, feed, head.feed.state.rev, "", start, head.feed.name.as_deref(), true)?;
+        // The next poll pulls delivery once: posts made after the subscription but before
+        // that poll get no `dirty` hint (an empty news cursor only snapshots state).
+        db.execute("UPDATE feed_subs SET dirty=1 WHERE name=? AND hub=? AND feed_id=?", params![p.name, h, feed])?;
+        Ok(())
     }
 
     /// After a successful `state mode=off` through hubtool.
