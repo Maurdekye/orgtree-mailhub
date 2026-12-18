@@ -104,10 +104,13 @@ pub async fn set_state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let changed = moved || now_refs != was_refs;
     let new_rev = if moved { rev + 1 } else { rev };
     if changed {
+        // the VALUES row is checked against the CHECK of 0028 before the
+        // conflict is found, so it says false: a new row is always off,
+        // and only the update writes the flag
         db::execute(
             &tx,
             "INSERT INTO feed_accounts (feed_n, slug, owner_fp, subscribed, listed, rev, start_seq, start_change, references_only)
-             VALUES ($1, $2, $3, false, $4, $5, NULL, NULL, $7)
+             VALUES ($1, $2, $3, false, $4, $5, NULL, NULL, false)
              ON CONFLICT (feed_n, slug) DO UPDATE SET subscribed = $6, listed = $4, rev = $5, references_only = $7,
                start_seq = CASE WHEN $6 THEN feed_accounts.start_seq END,
                start_change = CASE WHEN $6 THEN feed_accounts.start_change END,
