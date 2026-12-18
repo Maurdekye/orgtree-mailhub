@@ -710,6 +710,52 @@ async fn unifiedpush_under_references_only_wakes_only_for_references() {
     }
 }
 
+/// Section 5: turning the flag off never alerts for a post from before the
+/// change. A plain post committed while the flag was on and fanned out only
+/// after it went off (made deterministic by moving `fanned_through` back
+/// over that post's change and running the pass again) is announced on no
+/// device: not on one that already has a mark of this feed (`web`, from an
+/// earlier reference), nor on one that has none yet (`web2`). A post after
+/// the change alerts on both and names only itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webpush_flag_turned_off_never_alerts_for_a_post_from_before_the_change() {
+    let mut r = rig("fprefoff").await;
+    let alice = register(&r.hub, "alice").await;
+    let bob = register(&r.hub, "bob").await;
+    web_device(&r, &bob, "web").await;
+    feed_post(&r.hub, &r.hid, &alice, "build", "m0", "backlog").await;
+    subscribe(&r.hub, &r.hid, &bob, "build", 0).await;
+    references_only(&r, &bob, "build", true, "ro1").await;
+    feed_post(&r.hub, &r.hid, &alice, "build", "p1", &format!("@net:{} first", bob.0)).await;
+    fanned(&r.sql).await;
+    let got = web_pushes(&mut r).await;
+    assert_eq!(to(&got, &bob).len(), 1, "the reference makes web's mark: {got:?}");
+    web_device(&r, &bob, "web2").await;
+    web_pushes(&mut r).await;
+
+    let before: i64 = r.sql.query_one("SELECT change_seq FROM feeds WHERE slug = 'build'", &[]).await.unwrap().get(0);
+    feed_post(&r.hub, &r.hid, &alice, "build", "p2", "plain, committed before the change").await;
+    fanned(&r.sql).await;
+    assert_eq!(queued(&r.sql, &bob.0).await, 0, "the flag is on: nothing queued");
+    references_only(&r, &bob, "build", false, "ro2").await;
+    // as if p2 had fanned out only after the change
+    r.sql.execute("UPDATE feeds SET fanned_through = $1 WHERE slug = 'build'", &[&before]).await.unwrap();
+    mailhub::feeds::fanout::pass(&r.hub).await.unwrap();
+    let got = web_pushes(&mut r).await;
+    assert_eq!(to(&got, &bob).len(), 0, "a post from before the change never alerts: {got:?}");
+
+    feed_post(&r.hub, &r.hid, &alice, "build", "p3", "after the change").await;
+    fanned(&r.sql).await;
+    let got = web_pushes(&mut r).await;
+    let mut paths: Vec<&str> = got.iter().filter(|(p, _)| p.starts_with(&format!("/{}-", bob.0))).map(|(p, _)| p.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, vec![format!("/{}-web", bob.0), format!("/{}-web2", bob.0)], "{got:?}");
+    for v in to(&got, &bob) {
+        assert_eq!(v["notification"]["title"], json!("#build · alice"), "{v}");
+        assert_eq!(v["notification"]["body"], json!("after the change"), "{v}");
+    }
+}
+
 /// Section 5 and K57 point 7: "the account's own post" is the same address
 /// AND the same owner, at fan-out and in the push. A post written under
 /// bob's address by an earlier owner (made by SQL: the post and its change
