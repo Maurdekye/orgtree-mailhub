@@ -119,6 +119,7 @@ impl Store {
         db.busy_timeout(Duration::from_secs(10))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         db.execute_batch(include_str!("schema.sql"))?;
+        crate::feed_listen::ensure_columns(&db)?;
         let mut store = Self { db, dir };
         store.migrate()?;
         Ok(store)

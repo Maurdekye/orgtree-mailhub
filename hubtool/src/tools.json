@@ -331,6 +331,10 @@
           "type": "boolean",
           "description": "state: keep the feed in your list (false only with mode off)"
         },
+        "references_only": {
+          "type": "boolean",
+          "description": "state: true = only posts that mention you or reply to one of your posts notify you; the others wait and arrive with the next one that does, and a post you read elsewhere meanwhile is still shown then. True only while subscribed; it resets when you subscribe again; turning it off sends what waits with the next post. Needs a hub with feed_references"
+        },
         "if_rev": {
           "type": "string",
           "description": "state: your state's rev as you last saw it (action=resolve, feed.state.rev); the change applies only if it is still that. Left out, hubtool reads the current rev first"

@@ -37,7 +37,7 @@ const BOOL_FLAGS: &[&str] = &[
 ];
 const VALUE_FLAGS: &[&str] = &[
     "hub", "feed-id", "q", "limit", "cursor", "name", "body", "body-file", "reply-to", "mode",
-    "listed", "if-rev", "rev", "through", "after", "post-id", "emoji", "path", "mime", "file",
+    "listed", "references-only", "if-rev", "rev", "through", "after", "post-id", "emoji", "path", "mime", "file",
     "out", "op", "idempotency-key", "device-id", "feeds-cursor", "wait", "transport",
     "registration-file",
 ];
@@ -85,11 +85,11 @@ pub fn parse_cli(a: &[String]) -> std::result::Result<V, String> {
             let v = a.get(i + 1).ok_or_else(|| format!("--{raw} needs a value"))?;
             out[&key] = if NUMBER_FLAGS.contains(&raw) {
                 json!(v.parse::<u64>().map_err(|_| format!("--{raw} must be a whole number"))?)
-            } else if raw == "listed" {
+            } else if raw == "listed" || raw == "references-only" {
                 match v.as_str() {
                     "true" => json!(true),
                     "false" => json!(false),
-                    _ => return Err("--listed takes true or false".into()),
+                    _ => return Err(format!("--{raw} takes true or false")),
                 }
             } else {
                 json!(v)
@@ -445,10 +445,17 @@ impl App {
                 if !a["listed"].is_null() {
                     r = r.listed(bool_of(a, "listed")?);
                 }
+                // 5b: "only mentions and replies notify me"; refused locally by the
+                // crate on a hub without `feed_references`.
+                if !a["references_only"].is_null() {
+                    r = r.references_only(bool_of(a, "references_only")?);
+                }
                 let key = self.feed_key(p, &h, &action, a, "op")?;
                 let out = self.keyed(&key, "op", c.set_feed_state(r.op(&key)).await)?;
                 if out["error"].is_null() && s(&out, "mode") == "off" {
                     self.feed_unsubscribed(p, &h, &feed)?;
+                } else if out["error"].is_null() {
+                    self.feed_flag(p, &h, &feed, out["references_only"] == json!(true))?;
                 }
                 out
             }

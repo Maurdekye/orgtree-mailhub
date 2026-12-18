@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS feed_subs (
   overflow     INTEGER NOT NULL DEFAULT 0, -- new posts beyond the pending cap, counted
   dirty        INTEGER NOT NULL DEFAULT 0, -- delivery still to fetch
   rebuilding   INTEGER NOT NULL DEFAULT 0, -- K40: a reset's rebuild runs; unseen digest posts drop at its end
+  references_only INTEGER NOT NULL DEFAULT 0, -- 5b: only a reference releases the held posts
+  held_through TEXT,                    -- 5b: the flag went off over held posts; they wait for a newer post (seq)
   display_name TEXT,                    -- set by anyone on the hub: outside text
   updated_at   TEXT NOT NULL,
   PRIMARY KEY (name, hub, feed_id)
@@ -65,6 +67,7 @@ CREATE TABLE IF NOT EXISTS feed_digest (
   seq       INTEGER NOT NULL,
   post_json TEXT NOT NULL,              -- the FeedPost as delivered, until taken
   seen      INTEGER NOT NULL DEFAULT 1, -- K40: 0 = not shown again yet by a reset's rebuild
+  reference INTEGER NOT NULL DEFAULT 0, -- 5b: the post is a reference for this identity
   PRIMARY KEY (name, hub, feed_id, post_id)
 );
 CREATE TABLE IF NOT EXISTS hub_tokens (

@@ -311,6 +311,89 @@ fn keep_digest(db: &Connection, n: &str, h: &str, feed: &str) -> Result<()> {
     Ok(())
 }
 
+/// A store made before 5b gains its columns (`CREATE TABLE IF NOT EXISTS` doesn't add
+/// columns to a table that exists). Safe to run on every open.
+pub fn ensure_columns(db: &Connection) -> Result<()> {
+    for (table, column, decl) in [
+        ("feed_subs", "references_only", "INTEGER NOT NULL DEFAULT 0"),
+        ("feed_subs", "held_through", "TEXT"),
+        ("feed_digest", "reference", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let has: bool = db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?)"),
+            params![column],
+            |r| r.get(0),
+        )?;
+        if !has {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn flag_of(db: &Connection, n: &str, h: &str, feed: &str) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT references_only FROM feed_subs WHERE name=? AND hub=? AND feed_id=?",
+            params![n, h, feed],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// 5b: the subscription's `references_only` as the hub states it (every resolve, the same
+/// `rev` included, since the flag never moves it; and hubtool's own `state` receipt).
+/// Turning it off over held posts keeps them waiting for a newer post (lead
+/// m73243621b835, 3a): it never prints by itself.
+pub fn set_flag(db: &Connection, n: &str, h: &str, feed: &str, on: bool) -> Result<()> {
+    let Some(old) = db
+        .query_row(
+            "SELECT references_only FROM feed_subs WHERE name=? AND hub=? AND feed_id=?",
+            params![n, h, feed],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if old == on {
+        return Ok(());
+    }
+    if on {
+        db.execute(
+            "UPDATE feed_subs SET references_only=1, held_through=NULL WHERE name=? AND hub=? AND feed_id=?",
+            params![n, h, feed],
+        )?;
+    } else {
+        db.execute(
+            "UPDATE feed_subs SET references_only=0,
+               held_through=(SELECT CAST(MAX(seq) AS TEXT) FROM feed_digest WHERE name=?1 AND hub=?2 AND feed_id=?3)
+             WHERE name=?1 AND hub=?2 AND feed_id=?3",
+            params![n, h, feed],
+        )?;
+    }
+    Ok(())
+}
+
+/// The digests were handed over: drop exactly their posts from the pending table and
+/// reset the feeds' counts and holds (the posts after a reference stay).
+pub fn handed_over(db: &Connection, n: &str, h: &str, digests: &[Digest]) -> Result<()> {
+    for d in digests {
+        for id in &d.taken {
+            db.execute(
+                "DELETE FROM feed_digest WHERE name=? AND hub=? AND feed_id=? AND post_id=?",
+                params![n, h, d.feed, id],
+            )?;
+        }
+        db.execute(
+            "UPDATE feed_subs SET overflow=0, held_through=NULL WHERE name=? AND hub=? AND feed_id=?",
+            params![n, h, d.feed],
+        )?;
+    }
+    Ok(())
+}
+
 /// Drop a subscription row and its pending digest. True when a row existed.
 pub fn drop_sub(db: &Connection, n: &str, h: &str, feed: &str) -> Result<bool> {
     db.execute("DELETE FROM feed_digest WHERE name=? AND hub=? AND feed_id=?", params![n, h, feed])?;
@@ -330,6 +413,7 @@ pub fn apply(db: &Connection, n: &str, h: &str, feed: &str, me: &str, changes: &
     };
     let mut high = s.high_seq;
     let mut renamed = false;
+    let flag = flag_of(&tx, n, h, feed)?;
     for ch in changes {
         match ch {
             FeedDeliveryChange::Post { post } => {
@@ -350,14 +434,26 @@ pub fn apply(db: &Connection, n: &str, h: &str, feed: &str, me: &str, changes: &
                     params![n, h, feed],
                     |r| r.get(0),
                 )?;
-                if pending >= MAX_PENDING {
+                if pending >= MAX_PENDING && !(post.reference || flag) {
                     tx.execute("UPDATE feed_subs SET overflow=overflow+1 WHERE name=? AND hub=? AND feed_id=?", params![n, h, feed])?;
-                } else {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO feed_digest(name,hub,feed_id,post_id,seq,post_json) VALUES(?,?,?,?,?,?)",
-                        params![n, h, feed, post.id, post.seq as i64, serde_json::to_string(post)?],
-                    )?;
+                    continue;
                 }
+                if pending >= MAX_PENDING {
+                    // 5b (lead m73243621b835, 2a): a reference is always stored; the oldest
+                    // held post that isn't a reference goes into the count instead. Under
+                    // the flag every post is stored this way, so the count only ever holds
+                    // posts older than everything held, and a reference releases them too.
+                    tx.execute(
+                        "DELETE FROM feed_digest WHERE rowid = (SELECT rowid FROM feed_digest WHERE name=?1 AND hub=?2 AND feed_id=?3
+                           ORDER BY reference, seq LIMIT 1)",
+                        params![n, h, feed],
+                    )?;
+                    tx.execute("UPDATE feed_subs SET overflow=overflow+1 WHERE name=? AND hub=? AND feed_id=?", params![n, h, feed])?;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO feed_digest(name,hub,feed_id,post_id,seq,post_json,reference) VALUES(?,?,?,?,?,?,?)",
+                    params![n, h, feed, post.id, post.seq as i64, serde_json::to_string(post)?, post.reference],
+                )?;
             }
             FeedDeliveryChange::Removed { post } => {
                 tx.execute(
@@ -387,19 +483,46 @@ pub fn apply(db: &Connection, n: &str, h: &str, feed: &str, me: &str, changes: &
 /// Take every feed's pending digest of one hub (the rows stay until [`App::feed_finish`]).
 pub fn take(db: &Connection, n: &str, h: &str) -> Result<Vec<Digest>> {
     let mut feeds = db.prepare(
-        "SELECT feed_id, display_name, overflow FROM feed_subs WHERE name=? AND hub=?
+        "SELECT feed_id, display_name, overflow, references_only, held_through FROM feed_subs WHERE name=? AND hub=?
          AND (overflow > 0 OR EXISTS(SELECT 1 FROM feed_digest d WHERE d.name=feed_subs.name AND d.hub=feed_subs.hub AND d.feed_id=feed_subs.feed_id AND d.seen=1))
          ORDER BY feed_id",
     )?;
-    let rows: Vec<(String, Option<String>, i64)> = feeds
-        .query_map(params![n, h], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    type Row = (String, Option<String>, i64, bool, Option<String>);
+    let rows: Vec<Row> = feeds
+        .query_map(params![n, h], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = vec![];
-    for (feed, name, overflow) in rows {
+    for (feed, name, overflow, flag, held_through) in rows {
+        // 5b (lead m73243621b835): under the flag the digest waits for a reference and goes
+        // up to the newest one (1a); after the flag went off over held posts, they wait for
+        // a newer post (3a). Without either, every waiting post goes out.
+        let last: i64 = if flag {
+            let newest_ref: Option<i64> = db.query_row(
+                "SELECT MAX(seq) FROM feed_digest WHERE name=? AND hub=? AND feed_id=? AND seen=1 AND reference=1",
+                params![n, h, feed],
+                |r| r.get(0),
+            )?;
+            match newest_ref {
+                Some(s) => s,
+                None => continue,
+            }
+        } else {
+            if let Some(held) = held_through.and_then(|x| x.parse::<i64>().ok()) {
+                let newer: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM feed_digest WHERE name=? AND hub=? AND feed_id=? AND seen=1 AND seq > ?)",
+                    params![n, h, feed, held],
+                    |r| r.get(0),
+                )?;
+                if !newer {
+                    continue;
+                }
+            }
+            i64::MAX
+        };
         // A post a running rebuild hasn't shown again (`seen=0`) waits for its end.
-        let mut q = db.prepare("SELECT post_id, post_json FROM feed_digest WHERE name=? AND hub=? AND feed_id=? AND seen=1 ORDER BY seq")?;
+        let mut q = db.prepare("SELECT post_id, post_json FROM feed_digest WHERE name=? AND hub=? AND feed_id=? AND seen=1 AND seq <= ? ORDER BY seq")?;
         let pend: Vec<(String, String)> = q
-            .query_map(params![n, h, feed], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![n, h, feed, last], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let taken = pend.iter().map(|(id, _)| id.clone()).collect();
         let posts = pend.iter().filter_map(|(_, j)| serde_json::from_str::<FeedPost>(j).ok()).collect();
@@ -445,7 +568,14 @@ impl App {
         let head = self.client(p, h)?.resolve_feed(FeedResolveRequest::new(feed)).await?;
         ensure!(head.feed.state.mode == FeedMode::Subscribe, "the hub does not show the subscription yet");
         let start = head.feed.state.start.unwrap_or(head.head);
-        put_sub(&self.store.db, &p.name, h, feed, head.feed.state.rev, "", start, head.feed.name.as_deref(), true)
+        put_sub(&self.store.db, &p.name, h, feed, head.feed.state.rev, "", start, head.feed.name.as_deref(), true)?;
+        set_flag(&self.store.db, &p.name, h, feed, head.feed.state.references_only)
+    }
+
+    /// After a successful `state` through hubtool that kept the subscription: its receipt
+    /// states the flag (5b), so the listener follows at once (the `state` hint follows too).
+    pub fn feed_flag(&self, p: &Profile, h: &str, feed: &str, on: bool) -> Result<()> {
+        set_flag(&self.store.db, &p.name, h, feed, on)
     }
 
     /// After a successful `state mode=off` through hubtool.
@@ -481,6 +611,8 @@ impl App {
             }
             _ => put_sub(db, &p.name, h, feed, head.feed.state.rev, &head.changes, head.head, head.feed.name.as_deref(), false)?,
         }
+        // 5b: the flag never moves `rev`, so it is taken on the same-rev path too.
+        set_flag(db, &p.name, h, feed, head.feed.state.references_only)?;
         Ok(None)
     }
 
@@ -622,16 +754,7 @@ impl App {
     /// The digests were handed over: drop them from the pending table, then mark exactly
     /// the shown posts read (one call per feed; a failure only means "may show again").
     pub async fn feed_finish(&self, p: &Profile, h: &str, digests: &[Digest]) {
-        let db = &self.store.db;
-        for d in digests {
-            for id in &d.taken {
-                let _ = db.execute(
-                    "DELETE FROM feed_digest WHERE name=? AND hub=? AND feed_id=? AND post_id=?",
-                    params![p.name, h, d.feed, id],
-                );
-            }
-            let _ = db.execute("UPDATE feed_subs SET overflow=0 WHERE name=? AND hub=? AND feed_id=?", params![p.name, h, d.feed]);
-        }
+        let _ = handed_over(&self.store.db, &p.name, h, digests);
         let Ok(c) = self.client(p, h) else { return };
         for d in digests {
             let ids: Vec<String> = d.shown.iter().map(|sh| sh.post.id.clone()).collect();
