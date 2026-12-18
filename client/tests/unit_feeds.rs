@@ -747,3 +747,145 @@ async fn k49_a_state_call_that_changes_nothing_keeps_rev() {
     let unlisted = bob.set_feed_state(FeedStateRequest::new("build", off.rev).listed(false)).await.unwrap();
     assert!(unlisted.rev > off.rev, "a real change still moves rev");
 }
+
+// ------------------------------------------------------------------------------ 5b references
+
+fn news_kinds(batch: &mailhub_client::SyncBatch) -> Vec<FeedNewsKind> {
+    batch.feeds.as_ref().map(|n| n.changes.iter().map(|c| c.kind).collect()).unwrap_or_default()
+}
+
+fn marked(posts: &[mailhub_client::FeedPost]) -> Vec<u64> {
+    posts.iter().filter(|p| p.reference).map(|p| p.seq).collect()
+}
+
+/// 5b addendum section 3: the mark is on every post the hub returns to the reader it
+/// references, and nowhere else. The mock has no mention rule: the test says which posts
+/// are references (`MockHub::mark_feed_reference`).
+#[tokio::test]
+async fn b5_the_mark_follows_the_reader_on_every_path() {
+    let hub = MockHub::start().await;
+    let (alice, alice_id) = client(&hub, "alice").await;
+    let (bob, bob_id) = client(&hub, "bob").await;
+    let (carol, _) = client(&hub, "carol").await;
+    alice
+        .send_feed(FeedSendRequest::new("build", "post 1").create_if_missing(Some("Build updates".into())))
+        .await
+        .unwrap();
+    bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(0)).await.unwrap();
+    let rev = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap().feed.state.rev;
+    let p2 = alice.send_feed(FeedSendRequest::new("build", "for bob")).await.unwrap();
+    alice.send_feed(FeedSendRequest::new("build", "for nobody")).await.unwrap();
+    hub.mark_feed_reference("build", &p2.post_id, bob_id.slug());
+    hub.mark_feed_reference("build", &p2.post_id, alice_id.slug());
+
+    let page = bob.feed_delivery(FeedDeliveryRequest::new("build", rev, "")).await.unwrap();
+    let delivered: Vec<mailhub_client::FeedPost> = page
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            FeedDeliveryChange::Post { post } => Some(post.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marked(&delivered), [2], "delivery");
+    let all = || FeedReadRequest::new("build").unread_only(false);
+    assert_eq!(marked(&bob.read_feed(all()).await.unwrap().posts), [2], "read");
+    assert!(marked(&alice.read_feed(all()).await.unwrap().posts).is_empty(), "never on the reader's own post");
+    assert!(marked(&carol.read_feed(all()).await.unwrap().posts).is_empty(), "another reader sees no mark");
+    let (dave, dave_id) = client(&hub, "dave").await;
+    hub.mark_feed_reference("build", &p2.post_id, dave_id.slug());
+    let sub = dave.subscribe_feed(FeedSubscribeRequest::new("build").unread_only(false).limit(10)).await.unwrap();
+    assert_eq!(marked(&sub.posts), [2], "subscribe");
+}
+
+/// 5b addendum section 4: the flag on `state`.
+#[tokio::test]
+async fn b5_references_only_follows_the_state_rules() {
+    let hub = MockHub::start().await;
+    let (alice, _) = client(&hub, "alice").await;
+    let (bob, _) = client(&hub, "bob").await;
+    alice
+        .send_feed(FeedSendRequest::new("build", "post 1").create_if_missing(Some("Build updates".into())))
+        .await
+        .unwrap();
+    let mut sync = bob.sync_stream(SyncConfig::new("desk").wait_secs(0).feeds_cursor(Some(String::new())));
+    sync.next_batch().await.unwrap();
+
+    // off: true is refused, false is accepted and changes nothing
+    let off_true = bob.set_feed_state(FeedStateRequest::new("build", 0).references_only(true)).await.unwrap_err();
+    assert_eq!(feed_refusal(&off_true).status, 422, "true on an account that is off");
+    let off_false = bob.set_feed_state(FeedStateRequest::new("build", 0).references_only(false)).await.unwrap();
+    assert_eq!((off_false.mode, off_false.rev, off_false.references_only), (FeedMode::Off, 0, false));
+    assert!(news_kinds(&sync.next_batch().await.unwrap()).is_empty(), "nothing changed, no hint");
+
+    bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(0)).await.unwrap();
+    let rev = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap().feed.state.rev;
+    sync.next_batch().await.unwrap();
+
+    // on: rev unmoved, the hint sent, the state shows it, the receipt says it
+    let on = bob.set_feed_state(FeedStateRequest::new("build", rev).op("q1").references_only(true)).await.unwrap();
+    assert_eq!((on.mode, on.rev, on.references_only), (FeedMode::Subscribe, rev, true));
+    assert!(news_kinds(&sync.next_batch().await.unwrap()).contains(&FeedNewsKind::State));
+    let head = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap();
+    assert!(head.feed.state.references_only);
+    assert_eq!(head.feed.state.rev, rev);
+    bob.feed_delivery(FeedDeliveryRequest::new("build", rev, "")).await.expect("delivery keeps its rev");
+    let rec = hub.feed_requests().into_iter().rev().find(|r| r.path == "/api/feeds/state").unwrap();
+    assert_eq!(
+        rec.params,
+        json!({"hub_id": MOCK_HUB_ID, "feed_id": "build", "op": "q1", "if_rev": rev.to_string(), "references_only": true})
+    );
+
+    // the retry key covers the input
+    let replay = bob.set_feed_state(FeedStateRequest::new("build", rev).op("q1").references_only(true)).await.unwrap();
+    assert!(replay.duplicate);
+    let other = bob.set_feed_state(FeedStateRequest::new("build", rev).op("q1").references_only(false)).await.unwrap_err();
+    assert_eq!(feed_refusal(&other).reason.as_deref(), Some("operation"));
+
+    // the same value again: no change, no hint
+    bob.set_feed_state(FeedStateRequest::new("build", rev).references_only(true)).await.unwrap();
+    assert!(news_kinds(&sync.next_batch().await.unwrap()).is_empty());
+
+    // true on a call that ends off is refused; K48's edge subscribe leaves the flag alone
+    let off_and_true = bob
+        .set_feed_state(FeedStateRequest::unsubscribe("build", rev).references_only(true))
+        .await
+        .unwrap_err();
+    assert_eq!(feed_refusal(&off_and_true).status, 422, "true on a call that ends off");
+    bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(0)).await.unwrap();
+    let edge = bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap().feed.state;
+    assert!(edge.references_only, "an edge subscribe keeps it");
+    assert_eq!(edge.rev, rev);
+
+    // unsubscribe clears it; a new subscription starts with every post
+    let off = bob.set_feed_state(FeedStateRequest::unsubscribe("build", rev)).await.unwrap();
+    assert!(!off.references_only);
+    assert!(!bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap().feed.state.references_only);
+    bob.subscribe_feed(FeedSubscribeRequest::new("build").limit(0)).await.unwrap();
+    assert!(!bob.resolve_feed(FeedResolveRequest::new("build")).await.unwrap().feed.state.references_only);
+}
+
+/// 5b addendum sections 1 and 7: the input alone is a valid `state` call, and a hub
+/// without `feed_references` is refused locally (as K11 does for `feeds`).
+#[tokio::test]
+async fn b5_the_flag_needs_the_capability() {
+    let hub = MockHub::start().await;
+    let (alice, _) = client(&hub, "alice").await;
+    alice
+        .send_feed(FeedSendRequest::new("build", "post 1").create_if_missing(Some("Build updates".into())))
+        .await
+        .unwrap();
+    assert!(alice.capabilities().await.unwrap().feed_references, "the mock lists it");
+    hub.set_features(&["sync", "threads", "feeds"]);
+    alice.refresh_capabilities().await.unwrap();
+    let before = hub.feed_requests().len();
+    for v in [true, false] {
+        let e = alice.set_feed_state(FeedStateRequest::new("build", 0).references_only(v)).await.unwrap_err();
+        assert!(matches!(e, Error::UnsupportedFeature { feature: "feed_references", .. }), "{e:?}");
+    }
+    assert_eq!(hub.feed_requests().len(), before, "nothing is sent");
+    alice
+        .set_feed_state(FeedStateRequest::new("build", 0).listed(true))
+        .await
+        .expect("the other inputs still go to that hub");
+}

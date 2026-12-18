@@ -420,3 +420,47 @@ fn a4_picture_change_revision_is_optional() {
     let set: FeedDeliveryChange = round(json!({"type":"picture","revision":"r1","at":at}));
     assert_eq!(set, FeedDeliveryChange::Picture { revision: Some("r1".into()), at: at.into() });
 }
+
+// ------------------------------------------------------------------------------ 5b references
+
+/// 5b addendum section 3: `FeedPost.reference` is `true` or left out.
+#[test]
+fn b5_reference_mark_on_a_post() {
+    let marked: FeedPost = round(json!({"id":"p43","feed_id":"build","seq":"43","from":"lee.0b93f2","author_ref":"u7","at":"2026-12-18T12:06:00Z","body":"@net:acme.4f1e2d does your checkout send the tax line?","reply_to":"p38","files":[],"reactions":[],"read":false,"reference":true}));
+    assert!(marked.reference);
+    let plain: FeedPost = round(post_json("p9", "9", false));
+    assert!(!plain.reference, "left out is not a reference");
+    let explicit: FeedPost = serde_json::from_value(json!({"id":"p9","feed_id":"build","seq":"9","from":"team.123abc","author_ref":"u2","at":"2026-12-17T11:10:00Z","body":"Ready","reference":false})).unwrap();
+    assert!(!explicit.reference);
+    assert!(ser(&explicit).get("reference").is_none(), "false is never written");
+}
+
+/// 5b addendum section 4: the flag in `Feed.state`, the `state` input and its receipt.
+#[test]
+fn b5_references_only_state_request_and_receipt() {
+    let sub: Feed = round(json!({"id":"build","name":null,"name_at":null,"name_by":null,"picture_at":null,"state":{"mode":"subscribe","listed":true,"rev":"5","read_rev":"9","last_inspected_at":null,"last_seen_post":null,"start":"40","references_only":true}}));
+    assert!(sub.state.references_only);
+    let older: Feed = round(feed_json());
+    assert!(!older.state.references_only, "an older hub leaves it out");
+
+    let req = FeedStateRequest::new("build", 5).op("s7").references_only(true);
+    assert_eq!(ser(&req), json!({"feed_id":"build","op":"s7","if_rev":"5","references_only":true}));
+    let clear = FeedStateRequest::new("build", 5).op("s8").references_only(false);
+    assert_eq!(ser(&clear)["references_only"], json!(false), "false is sent explicitly");
+    assert!(ser(&FeedStateRequest::unsubscribe("build", 5).op("s9")).get("references_only").is_none(), "not sent unless asked");
+
+    let receipt: FeedStateChanged = round(json!({"feed_id":"build","mode":"subscribe","listed":true,"rev":"5","references_only":true,"duplicate":false}));
+    assert!(receipt.references_only);
+    assert_eq!(receipt.rev, 5);
+    let old: FeedStateChanged = round(json!({"feed_id":"build","mode":"off","listed":true,"rev":"6","duplicate":false}));
+    assert!(!old.references_only);
+}
+
+/// 5b addendum section 1: the capability `feed_references`.
+#[test]
+fn b5_capability_feed_references() {
+    let h: Health = serde_json::from_value(json!({"ok":true,"name":"hub","hub_id":"h1","features":["feeds","feed_references"],"max_feed_history":256})).unwrap();
+    assert!(Capabilities::from_health(h, 0, 0).feed_references);
+    let old: Health = serde_json::from_value(json!({"ok":true,"name":"hub","hub_id":"h1","features":["feeds"]})).unwrap();
+    assert!(!Capabilities::from_health(old, 0, 0).feed_references);
+}
