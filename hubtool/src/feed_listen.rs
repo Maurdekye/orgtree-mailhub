@@ -1063,6 +1063,33 @@ mod tests {
         assert_eq!(shown_ids(&take(&db, "bot", "h").unwrap()[0]), ["p4"], "then every post prints as before");
     }
 
+    /// Ruling 3a over a full table (lead's review mf8159c7ad0bf): the flag goes off while
+    /// the table is at its cap; the next ordinary post is stored (the oldest held post goes
+    /// into the count) and sends the digest, ending with it.
+    #[test]
+    fn turning_the_flag_off_over_a_full_table_sends_the_next_post() {
+        let db = db();
+        put_sub(&db, "bot", "h", "build", 5, "", 0, None, true).unwrap();
+        set_flag(&db, "bot", "h", "build", true).unwrap();
+        let cap = MAX_PENDING as u64;
+        let plain: Vec<_> = (1..=cap).map(|i| change(post(&format!("p{i}"), i, "peer.1", "x"))).collect();
+        apply(&db, "bot", "h", "build", "me.1", &plain, false, "M256").unwrap();
+        set_flag(&db, "bot", "h", "build", false).unwrap();
+        assert!(take(&db, "bot", "h").unwrap().is_empty(), "held posts don't print on their own");
+        let next = format!("p{}", cap + 1);
+        apply(&db, "bot", "h", "build", "me.1", &[change(post(&next, cap + 1, "peer.2", "y"))], false, "M257").unwrap();
+        let d = take(&db, "bot", "h").unwrap();
+        assert_eq!(d.len(), 1, "one digest");
+        assert_eq!(d[0].shown.last().unwrap().post.id, next, "its last shown post is the new one");
+        assert_eq!(d[0].shown.len() as u64 + d[0].more, cap + 1, "every post is shown or counted");
+        handed_over(&db, "bot", "h", &d).unwrap();
+        let after = format!("p{}", cap + 2);
+        apply(&db, "bot", "h", "build", "me.1", &[change(post(&after, cap + 2, "peer.2", "z"))], false, "M258").unwrap();
+        let d = take(&db, "bot", "h").unwrap();
+        assert_eq!(shown_ids(&d[0]), [after.as_str()], "then the next post prints alone");
+        assert_eq!(d[0].more, 0);
+    }
+
     /// A store made before 5b gains the new columns when it opens.
     #[test]
     fn an_older_store_gains_the_flag_columns() {
