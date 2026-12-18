@@ -110,8 +110,9 @@ pub async fn subscribe(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 
 /// Subscribe `me` to `feed` (whose head lock the caller holds): a fresh
 /// subscription samples H and the change position, lists the feed, moves
-/// `rev` and starts a new epoch. Already subscribed: nothing changes. True
-/// when the state changed.
+/// `rev`, starts a new epoch and starts with every post (`references_only`
+/// false, 5b). Already subscribed: nothing changes. True when the state
+/// changed.
 async fn start(tx: &impl GenericClient, feed: &FeedRow, me: &Account) -> Result<bool, tokio_postgres::Error> {
     let row = db::query_opt(tx, "SELECT subscribed FROM feed_accounts WHERE feed_n = $1 AND slug = $2 AND owner_fp = $3 FOR UPDATE", &[&feed.n, &me.slug, &me.fp]).await?;
     if row.is_some_and(|r| r.get::<_, bool>(0)) {
@@ -122,7 +123,8 @@ async fn start(tx: &impl GenericClient, feed: &FeedRow, me: &Account) -> Result<
         "INSERT INTO feed_accounts (feed_n, slug, owner_fp, subscribed, listed, rev, start_seq, start_change, sub_epoch, subscribed_at)
          VALUES ($1, $2, $3, true, true, 1, $4, $5, 1, $6)
          ON CONFLICT (feed_n, slug) DO UPDATE SET subscribed = true, listed = true, rev = feed_accounts.rev + 1,
-           start_seq = $4, start_change = $5, sub_epoch = feed_accounts.sub_epoch + 1, subscribed_at = $6",
+           start_seq = $4, start_change = $5, sub_epoch = feed_accounts.sub_epoch + 1, subscribed_at = $6,
+           references_only = false",
         &[&feed.n, &me.slug, &me.fp, &feed.head, &feed.change_seq, &clock::now()],
     )
     .await?;

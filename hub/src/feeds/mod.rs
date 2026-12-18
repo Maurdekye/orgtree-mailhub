@@ -6,7 +6,7 @@
 //!
 //! The rules every feed operation shares live here; the routes are in
 //! `api::feeds`, one file per operation group. Who owns which file:
-//! - A1 core: `admission`, `error`, `limits`, `visibility` (and the shared
+//! - A1 core: `admission`, `error`, `limits`, `visibility`, `reference` (and the shared
 //!   helpers beside them), the read core, read marks
 //! - A2 subscriptions, delivery, news and push: `news`, `fanout`
 //! - A3 extras: `files`, `reactions`, `cleanup`, `admin`

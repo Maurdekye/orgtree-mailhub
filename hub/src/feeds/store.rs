@@ -142,11 +142,13 @@ pub struct AccountState {
     pub last_inspected_at: Option<DateTime<Utc>>,
     pub last_seen_post: Option<String>,
     pub sub_epoch: i64,
+    /// only references push (5b); never true while off
+    pub references_only: bool,
 }
 
 /// The `feed_accounts a` columns `AccountState::read` takes (joined with
 /// `feed_posts ls` for the last seen post's id), after `COLS`.
-pub const STATE_COLS: &str = "a.subscribed, a.listed, a.rev, a.start_seq, a.read_through, a.read_rev, a.last_inspected_at, ls.id, a.sub_epoch";
+pub const STATE_COLS: &str = "a.subscribed, a.listed, a.rev, a.start_seq, a.read_through, a.read_rev, a.last_inspected_at, ls.id, a.sub_epoch, a.references_only";
 pub fn state_join(me: usize, fp: usize) -> String {
     format!(
         "LEFT JOIN feed_accounts a ON a.feed_n = f.n AND a.slug = ${me} AND a.owner_fp = ${fp}
@@ -170,6 +172,7 @@ impl AccountState {
                 last_inspected_at: r.get(i + 6),
                 last_seen_post: r.get(i + 7),
                 sub_epoch: r.get(i + 8),
+                references_only: r.get(i + 9),
             },
         }
     }
@@ -185,6 +188,10 @@ impl AccountState {
         });
         if let (true, Some(start)) = (self.subscribed, self.start_seq) {
             s["start"] = json!(start.to_string());
+        }
+        // 5b: shown while subscribed, left out while off
+        if self.subscribed {
+            s["references_only"] = json!(self.references_only);
         }
         s
     }

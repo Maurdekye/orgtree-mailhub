@@ -2247,10 +2247,12 @@ same release, got nothing (clarification K1).
 Feed        = {"id": "build", "name": "Build updates"|null, "name_at": "<iso>"|null, "name_by": "<address>"|null,
                "picture_at": "<iso>"|null,
                "state": {"mode": "off"|"subscribe", "listed": bool, "rev": "4", "read_rev": "9",
-                         "last_inspected_at": "<iso>"|null, "last_seen_post": "<post id>"|null, "start"?: "<H>"}}
+                         "last_inspected_at": "<iso>"|null, "last_seen_post": "<post id>"|null, "start"?: "<H>",
+                         "references_only"?: bool}}
 FeedPost    = {"id", "feed_id", "seq": "9", "from": "<address>", "author_ref": "<token>", "at": "<iso>",
                "body": "<text>", "body_bytes"?: "<bytes>", "reply_to": "<post id>"|null,
-               "files": [FeedFile], "reactions": [{"emoji", "count", "actors": ["<address>"]}], "read": bool}
+               "files": [FeedFile], "reactions": [{"emoji", "count", "actors": ["<address>"]}], "read": bool,
+               "reference"?: true}
 FeedFile    = {"id", "name", "bytes": "1040", "mime", "sha256": "<64 lowercase hex>"}
 FeedRemoval = {"id", "feed_id", "seq", "removed": true}
 ```
@@ -2269,6 +2271,8 @@ FeedRemoval = {"id", "feed_id", "seq", "removed": true}
 - `read` is the caller's state before the answer marked the post (own posts
   count as read). Every `FeedPost` the hub returns carries its reactions with
   all visible actors (P5).
+- `reference: true` (feature `feed_references`, schema 28) when the post is a
+  reference for the caller, left out otherwise; see "References" below.
 - Post seqs are consecutive when assigned and never renumbered; withdrawn,
   expired and hidden posts are left out of pages without placeholders, so a
   missing number alone says nothing.
@@ -2439,8 +2443,8 @@ future `through`.
 ```
 POST /api/feeds/subscribe {"hub_id", "slug"?, "feed_id", "unread_only"?: bool, "limit"?: n}   Idempotency-Key: <key>
 → 200 {"posts", "more", "more_unread", "before_cursor"?}
-POST /api/feeds/state {"hub_id", "slug"?, "feed_id", "op", "if_rev", "mode"?: "off", "listed"?: bool}
-→ 200 {"feed_id", "mode", "listed", "rev", "duplicate"}
+POST /api/feeds/state {"hub_id", "slug"?, "feed_id", "op", "if_rev", "mode"?: "off", "listed"?: bool, "references_only"?: bool}
+→ 200 {"feed_id", "mode", "listed", "rev", "references_only", "duplicate"}
 GET /api/feeds/subscribers?hub_id&slug&feed_id&limit?&cursor?
 → 200 {"items": [{"from", "author_ref"}], "count": n, "next"}
 ```
@@ -2464,7 +2468,8 @@ GET /api/feeds/subscribers?hub_id&slug&feed_id&limit?&cursor?
   with the current `rev` (K28). `listed: false` only when the account ends up
   off (already off, or `mode: "off"` in the same call); subscribing here is
   422. Read marks stay. A later subscription starts a new boundary and a new
-  epoch.
+  epoch. It also takes `references_only` (see "References"); a call gives
+  `mode: "off"`, `listed`, `references_only`, or more than one.
 - Subscribers: each subscribed identity once (the caller too), filtered by the
   reader's view, `count` the total this reader sees; inspectors are never
   listed; nothing about read positions.
@@ -2533,7 +2538,8 @@ strictly increases per field; the latest wins, a clear included.
 "changes": [{"feed_id", "type": "dirty"|"refresh"|"gone"|"state"}], "more",
 "reset"}`; `POST /api/poll` takes `"feeds": {"<address>": "<cursor>"}`. Only
 subscribed accounts get `dirty`, `refresh` and `gone`; `state` tells an
-account its own subscription, listing or read marks changed. A client that
+account its own subscription, listing, read marks or `references_only`
+changed. A client that
 does not ask gets exactly the earlier answers. `POST /api/push` takes
 `"feeds": true` (false by default, both kinds); only such devices are pushed
 for new visible incoming posts above H of subscribed feeds.
@@ -2563,8 +2569,54 @@ for new visible incoming posts above H of subscribed feeds.
   nothing of the feed. One wake announces at most 50 feeds; the marks of
   further feeds stay, and they are announced with their next post.
 
+#### References (feature `feed_references`, schema 28)
+
+A person subscribed to a feed can choose that only mentions and replies
+notify them (5b: the feeds design's 5b contract addendum, revision 1;
+clarifications K56 and K57). The hub marks; it doesn't filter: delivery,
+`read` and every count stay as they are.
+
+- **A reference for reader R** is a post R didn't write (address AND owner)
+  that mentions R's address or replies to a post R wrote (address AND
+  owner). A mention is `@net:<address>`, the whole token, any letter case, not
+  inside code: code goes first (fences of ``` or `~~~`, closed or not; blocks
+  indented by four spaces or a tab after a blank line; `<pre>` and `<code>`;
+  inline spans between equal runs of backticks); a mention starts at the
+  start of the text or after any character but an ASCII letter, a digit or
+  one of `_ . % + - @`; the token is `@`, `net:` in any letter case, then
+  `[A-Za-z0-9]((\.|[_-]+)?[A-Za-z0-9])*` as long as it goes; it mentions R
+  when it equals R's address, lowercased. A mention matches by address alone,
+  so on a reused address it reaches the new owner. Only the first 100
+  distinct addresses of a post count. A reaction is never a reference.
+- **Worked out once, at send**, from what the hub delivers of the text (all
+  of an ordinary post, the kept preview of a long one), and kept with the
+  post with the parent's author and owner; a parent that expires later
+  doesn't take a reference away. Posts sent before schema 28 are never
+  references.
+- **`FeedPost.reference: true`** on every post the hub returns (`read`,
+  `subscribe`, a `send`'s returned posts, `delivery`, replays) that is a
+  reference for the caller; left out otherwise. It doesn't say why, and it is
+  there whether or not the caller is subscribed.
+- **`references_only`** (per account and feed, false by default) is set
+  through `state`: `true` only when the account ends up subscribed (else 422
+  `feed_invalid`), `false` accepted on an account that is off (nothing
+  changes). A change never moves `rev`, sends the account's own devices the
+  `state` hint, and is covered by the retry key (a call that doesn't give it
+  keeps the digest it had before schema 28). It is cleared at unsubscribe and
+  whenever an account goes from off to subscribed; `subscribe` on an account
+  already subscribed leaves it alone. `Feed.state` shows it while subscribed
+  and leaves it out while off. An absent `references_only` (in `Feed.state`,
+  a `state` answer, or a receipt kept before schema 28) means false.
+- Under the flag the hub pushes only for references (Web Push and UnifiedPush
+  at fan-out, Web Push again before the send); turning it off never alerts
+  for a post that arrived before the change.
+
 #### Older apps and hubs
 
 A 2.11 hub with an older app: nothing changes, no feed and no stray message
 reaches it. A newer app with an older hub refuses feed calls locally and says
 why. Schema 27 is additive and one-way: a 2.10 hub refuses a database at 27.
+Schema 28 (references) is additive too: an older client ignores `reference`
+and `references_only` and never sets the flag; a client offers the flag only
+on a hub that lists `feed_references`, where an older hub would refuse the
+key with 422.

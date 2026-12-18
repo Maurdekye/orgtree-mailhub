@@ -169,7 +169,7 @@ pub async fn select(c: &impl GenericClient, feed: &FeedRow, me: &Account, view: 
     let rows: Vec<PostRow> = rows.iter().map(PostRow::read).collect();
     let keyed: Vec<(i64, &str, &str)> = rows.iter().map(|p| (p.seq, p.from.as_str(), p.from_fp.as_str())).collect();
     let flags = marks::flags(c, feed.n, me, state.read_through, &keyed).await?;
-    let rendered = posts::render(c, feed.n, &feed.slug, &rows, view, &flags).await?;
+    let rendered = posts::render(c, feed.n, &feed.slug, &rows, view, me, &flags).await?;
     // newest first: keep whole posts while they fit
     let mut used = 0usize;
     let mut keep = 0usize;
@@ -319,7 +319,7 @@ pub async fn replay(c: &impl GenericClient, feed: &FeedRow, me: &Account, view: 
     )
     .await?;
     let rows: Vec<PostRow> = rows.iter().map(PostRow::read).collect();
-    let rendered = posts::render(c, feed.n, &feed.slug, &rows, view, &flags).await?;
+    let rendered = posts::render(c, feed.n, &feed.slug, &rows, view, me, &flags).await?;
     let flags: HashMap<i64, bool> = rows.iter().map(|r| (r.seq, flags.get(&r.seq).copied().unwrap_or(false))).collect();
     let ask = Ask { boundary: num("boundary"), limit: limit as u32, unread_only, read_extras };
     finish(c, feed, me, view, state, ask, Bounds { lo, hi, exhausted }, rows, rendered, flags).await.map(Some)

@@ -313,3 +313,14 @@ async fn queue_push(tx: &impl GenericClient, feed_n: i64, push: &[(String, i64, 
     .await?;
     Ok(())
 }
+
+/// 5b: `me` turned `references_only` off on `feed_n`: raise or insert the
+/// push mark of every Web Push device of `me` registered for feeds to
+/// `head_seq`, under `sub_epoch`, so no post that arrived before the change
+/// alerts. Called by `state` in its transaction, under the head lock.
+///
+/// A STUB with the agreed signature (`_teams/2029/hub/5b-interface.md`
+/// section 6): the delivery seat writes its body and its red test.
+pub async fn raise_marks_to_head(_tx: &impl GenericClient, _me: &super::admission::Account, _feed_n: i64, _head_seq: i64, _sub_epoch: i64) -> Result<(), tokio_postgres::Error> {
+    Ok(())
+}

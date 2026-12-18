@@ -28,6 +28,7 @@ use crate::feeds::marks::{self, Mark};
 use crate::feeds::news;
 use crate::feeds::ops;
 use crate::feeds::page::{self, Ask as PageAsk};
+use crate::feeds::reference;
 use crate::feeds::store;
 use crate::feeds::visibility::View;
 
@@ -177,12 +178,13 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return ok(receipt);
     }
     // a reply names one visible live post of this feed
-    let (reply_seq, reply_id) = match &ask.reply_to {
-        None => (None, None),
+    // and its author with the owner, kept for the reference test (5b)
+    let (reply_seq, reply_id, reply_author) = match &ask.reply_to {
+        None => (None, None, None),
         Some(id) => {
-            let row = db::query_opt(&tx, "SELECT seq, from_slug FROM feed_posts WHERE feed_n = $1 AND id = $2 AND removed_at IS NULL", &[&feed.n, id]).await?;
+            let row = db::query_opt(&tx, "SELECT seq, from_slug, from_fp FROM feed_posts WHERE feed_n = $1 AND id = $2 AND removed_at IS NULL", &[&feed.n, id]).await?;
             match row {
-                Some(r) if view.sees(&r.get::<_, String>(1)) => (Some(r.get::<_, i64>(0)), Some(id.clone())),
+                Some(r) if view.sees(&r.get::<_, String>(1)) => (Some(r.get::<_, i64>(0)), Some(id.clone()), Some((r.get::<_, String>(1), r.get::<_, String>(2)))),
                 _ => return Err(FeedError::not_found("reply_to names no post of this feed you can see").into()),
             }
         }
@@ -226,11 +228,15 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         None => (ask.body.clone(), None, None),
     };
     let post_id = format!("p{}", uuid::Uuid::new_v4().simple());
+    // the references (5b): the addresses what the hub delivers of the text
+    // mentions (a long text's kept preview), and the parent's author
+    let mentions = reference::mentions(&row_body);
+    let (reply_slug, reply_fp) = reply_author.unzip();
     db::execute(
         &tx,
-        "INSERT INTO feed_posts (feed_n, seq, id, from_slug, from_fp, at, body, body_bytes, body_part, reply_to, reply_to_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        &[&feed.n, &seq, &post_id, &me.slug, &me.fp, &at, &row_body, &body_bytes, &body_part, &reply_seq, &reply_id],
+        "INSERT INTO feed_posts (feed_n, seq, id, from_slug, from_fp, at, body, body_bytes, body_part, reply_to, reply_to_id, mentions, reply_to_slug, reply_to_fp)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        &[&feed.n, &seq, &post_id, &me.slug, &me.fp, &at, &row_body, &body_bytes, &body_part, &reply_seq, &reply_id, &mentions, &reply_slug, &reply_fp],
     )
     .await?;
     db::execute(&tx, "UPDATE feeds SET head_seq = $2, last_post_at = $3, empty_since = NULL WHERE n = $1", &[&feed.n, &seq, &at]).await?;

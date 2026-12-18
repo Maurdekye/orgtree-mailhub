@@ -1,5 +1,42 @@
 # Mail hub development invariants
 
+- 2026-12-18: Feed references (5b; feature `feed_references`, schema 28,
+  migration 0028; docs/v2-additions.md "References"; the feeds design's
+  5b-contract-addendum.md revision 1, K56, K57; names in the feeds team's
+  `hub/5b-interface.md`). The hub MARKS, it doesn't filter: delivery, `read`
+  and every count are unchanged.
+  - ONE rule, `hub/src/feeds/reference.rs`: `is_reference(&PostRow,
+    &Account)` in Rust and `sql(p, slug, fp)` for the queries that can't
+    call it (fan-out, the check before a push is sent). Never write a second
+    test. Own = address AND owner (`marks::own`); a mention matches by
+    address alone; a reply's parent by address AND owner.
+  - The mention rule is Orgtree's, ported as it is (`strip_code` from
+    `runtime/convo.rs` `strip_markdown_code`, `mentions` from the engine's
+    `hub_feed_intake/reference.rs` `addresses`). `translate.rs` keeps its own
+    scan; don't merge them.
+  - `hub/tests/fixtures/reference-fixture.json` is a BYTE COPY of the feeds
+    design's `reference-fixture.json`, owned by the Orgtree engine seat;
+    change it only through the feeds lead, then copy it again. (Not under
+    `tests/data/`: `.gitignore` ignores every `data/`.)
+  - `send` keeps `feed_posts.mentions` (from the stored `body`: a long
+    text's preview) and `reply_to_slug`/`reply_to_fp` in the transaction
+    that writes the post. Older posts have `'{}'`/NULL: never a reference;
+    nothing is filled in.
+  - `posts::render` takes the reader (`me`) and writes `reference: true`
+    only when true; every `FeedPost` goes through it.
+  - `feed_accounts.references_only` has `CHECK (subscribed OR NOT
+    references_only)`: every statement that sets `subscribed = false` must
+    clear it in the same statement (today `state.rs`; `subscribe.rs` clears
+    it on every off -> subscribed). The flag never moves `rev`. `state`'s
+    retry digest gains the flag ONLY when the call gives it, so a retry of a
+    call made before schema 28 still matches its receipt.
+  - When the flag goes from on to off on a subscribed account, `state` calls
+    `fanout::raise_marks_to_head` in its transaction (push marks to the
+    head, the delivery seat's function).
+  [decided: user 2026-12-18 via the feeds lead (K56, K57, addendum rev 1);
+  verified: hub/migrations/0028_feed_references.sql, hub/src/feeds/
+  {reference,posts,store}.rs, hub/src/api/feeds/{send,state,subscribe}.rs,
+  hub/tests/feeds_references.rs]
 - 2026-12-17: `hubtool.py` is retired (Mail hub 2.11.0). The Rust `hubtool`
   is the only mail hub client for standalone agent sessions. The installers
   fetch only its executable: Windows x64, Linux x86-64, macOS arm64 and

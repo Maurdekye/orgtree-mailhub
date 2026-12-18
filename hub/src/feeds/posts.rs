@@ -10,11 +10,12 @@ use deadpool_postgres::GenericClient;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::admission::Account;
 use super::visibility::View;
 use crate::clock;
 
 /// The `feed_posts p` columns `PostRow::read` takes.
-pub const COLS: &str = "p.seq, p.id, p.from_slug, p.from_fp, p.at, p.body, p.body_bytes, p.reply_to_id";
+pub const COLS: &str = "p.seq, p.id, p.from_slug, p.from_fp, p.at, p.body, p.body_bytes, p.reply_to_id, p.mentions, p.reply_to_slug, p.reply_to_fp";
 
 /// One live post as stored.
 #[derive(Clone, Debug)]
@@ -46,8 +47,11 @@ impl PostRow {
             body: r.get(5),
             body_bytes: r.get(6),
             reply_to: r.get(7),
-            mentions: Vec::new(),
-            reply_author: None,
+            mentions: r.get(8),
+            reply_author: match (r.get::<_, Option<String>>(9), r.get::<_, Option<String>>(10)) {
+                (Some(s), Some(f)) => Some((s, f)),
+                _ => None,
+            },
         }
     }
 }
@@ -59,8 +63,10 @@ pub fn author_ref(slug: &str, fp: &str) -> String {
     hex::encode(&Sha256::digest(format!("orgtree-feed-author-v1\0{slug}\0{fp}"))[..16])
 }
 
-/// One post's JSON with its files, reactions and the caller's `read` flag.
-pub fn post_json(feed: &str, p: &PostRow, files: Option<&Vec<Value>>, reactions: Option<&Vec<Value>>, read: bool) -> Value {
+/// One post's JSON with its files, reactions, the caller's `read` flag and
+/// whether it is a reference for the caller (`reference: true`, left out
+/// otherwise; 5b).
+pub fn post_json(feed: &str, p: &PostRow, files: Option<&Vec<Value>>, reactions: Option<&Vec<Value>>, read: bool, reference: bool) -> Value {
     let mut v = json!({
         "id": p.id,
         "feed_id": feed,
@@ -77,12 +83,16 @@ pub fn post_json(feed: &str, p: &PostRow, files: Option<&Vec<Value>>, reactions:
     if let Some(b) = p.body_bytes {
         v["body_bytes"] = json!(b.to_string());
     }
+    if reference {
+        v["reference"] = json!(true);
+    }
     v
 }
 
-/// The JSON of `posts` (in their order) for `view`, with `read` taken from
-/// `read_flags` (a seq absent there is unread).
-pub async fn render(c: &impl GenericClient, feed_n: i64, feed: &str, posts: &[PostRow], view: &View, read_flags: &HashMap<i64, bool>) -> Result<Vec<Value>, tokio_postgres::Error> {
+/// The JSON of `posts` (in their order) for `view`, the reader `me`, with
+/// `read` taken from `read_flags` (a seq absent there is unread) and
+/// `reference` from `feeds::reference::is_reference`.
+pub async fn render(c: &impl GenericClient, feed_n: i64, feed: &str, posts: &[PostRow], view: &View, me: &Account, read_flags: &HashMap<i64, bool>) -> Result<Vec<Value>, tokio_postgres::Error> {
     if posts.is_empty() {
         return Ok(Vec::new());
     }
@@ -91,6 +101,6 @@ pub async fn render(c: &impl GenericClient, feed_n: i64, feed: &str, posts: &[Po
     let reactions = super::reactions::for_posts(c, feed_n, &seqs, view).await?;
     Ok(posts
         .iter()
-        .map(|p| post_json(feed, p, files.get(&p.seq), reactions.get(&p.seq), read_flags.get(&p.seq).copied().unwrap_or(false)))
+        .map(|p| post_json(feed, p, files.get(&p.seq), reactions.get(&p.seq), read_flags.get(&p.seq).copied().unwrap_or(false), super::reference::is_reference(p, me)))
         .collect())
 }
