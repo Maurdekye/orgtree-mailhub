@@ -34,6 +34,7 @@ use deadpool_postgres::GenericClient;
 use tokio_postgres::{AsyncMessage, NoTls};
 use tokio_util::sync::CancellationToken;
 
+use super::admission::Account;
 use super::news::{self, Entry, Kind};
 use super::reference;
 use super::visibility::View;
@@ -345,13 +346,29 @@ async fn queue_push(tx: &impl GenericClient, feed_n: i64, push: &[(String, i64, 
     Ok(())
 }
 
-/// 5b: `me` turned `references_only` off on `feed_n`: raise or insert the
-/// push mark of every Web Push device of `me` registered for feeds to
-/// `head_seq`, under `sub_epoch`, so no post that arrived before the change
-/// alerts. Called by `state` in its transaction, under the head lock.
-///
-/// A STUB with the agreed signature (`_teams/2029/hub/5b-interface.md`
-/// section 6): the delivery seat writes its body and its red test.
-pub async fn raise_marks_to_head(_tx: &impl GenericClient, _me: &super::admission::Account, _feed_n: i64, _head_seq: i64, _sub_epoch: i64) -> Result<(), tokio_postgres::Error> {
+/// The flag `references_only` went from on to off (5b, addendum section 5),
+/// inside `state`'s transaction, which holds the feed head lock (so
+/// `head_seq` is exact): every Web Push device of `me` registered for feeds
+/// gets its mark of `feed_n` raised to `head_seq` under the current
+/// subscription epoch `sub_epoch`, or inserted there when it has none (a
+/// mark is first made at fan-out, and a post committed just before the
+/// change may not have fanned out yet). So nothing at or below the head of
+/// the moment of the change is ever announced; a mark of an earlier epoch is
+/// replaced. Takes no `device_push` row lock: after `feed_accounts`, only
+/// `feed_push_marks`, as the fan-out writes it.
+pub async fn raise_marks_to_head(tx: &impl GenericClient, me: &Account, feed_n: i64, head_seq: i64, sub_epoch: i64) -> Result<(), tokio_postgres::Error> {
+    db::execute(
+        tx,
+        "INSERT INTO feed_push_marks (slug, device_id, feed_n, notified_seq, sub_epoch)
+         SELECT p.slug, p.device_id, $2, $3, $4 FROM device_push p
+          WHERE p.slug = $1 AND p.feeds AND p.kind = 'webpush'
+         ON CONFLICT (slug, device_id, feed_n) DO UPDATE
+           SET notified_seq = CASE WHEN feed_push_marks.sub_epoch = EXCLUDED.sub_epoch
+                                   THEN GREATEST(feed_push_marks.notified_seq, EXCLUDED.notified_seq)
+                                   ELSE EXCLUDED.notified_seq END,
+               sub_epoch = EXCLUDED.sub_epoch",
+        &[&me.slug, &feed_n, &head_seq, &sub_epoch],
+    )
+    .await?;
     Ok(())
 }
