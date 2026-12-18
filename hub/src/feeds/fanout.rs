@@ -20,6 +20,12 @@
 //! push worker words the notification and rechecks everything at dispatch.
 //! A UnifiedPush wake is content-free and coalesced with the mail ones, so it
 //! is only queued while the reader is not in Do not disturb.
+//!
+//! 5b: a subscriber with `references_only` is pushed only for posts that
+//! reference it (`reference::sql`, the one SQL form of the test), here and
+//! in the push worker's check before the send. "Own" is the same address AND
+//! the same owner (K57 point 7). When the flag goes off, `raise_marks_to_head`
+//! keeps a post from before the change from ever being announced.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -29,6 +35,7 @@ use tokio_postgres::{AsyncMessage, NoTls};
 use tokio_util::sync::CancellationToken;
 
 use super::news::{self, Entry, Kind};
+use super::reference;
 use super::visibility::View;
 use crate::api::Hub;
 use crate::config::Config;
@@ -188,6 +195,7 @@ struct Sub {
     fp: String,
     start: i64,
     epoch: i64,
+    references_only: bool,
 }
 
 /// One change as the fan-out sees it.
@@ -196,6 +204,7 @@ struct Change {
     post_seq: i64,
     removed: bool,
     author: Option<String>,
+    author_fp: Option<String>,
 }
 
 /// One pass of feed `n`: news and push for its changes after
@@ -220,7 +229,7 @@ async fn fan_feed(hub: &Arc<Hub>, n: i64) -> anyhow::Result<()> {
     let rows = db::query(
         &tx,
         &format!(
-            "SELECT seq, slot, post_seq, removed, author_slug FROM feed_changes
+            "SELECT seq, slot, post_seq, removed, author_slug, author_fp FROM feed_changes
               WHERE feed_n = $1 AND seq > $2 AND seq <= $3 ORDER BY seq LIMIT {BATCH}"
         ),
         &[&n, &from, &head],
@@ -229,7 +238,7 @@ async fn fan_feed(hub: &Arc<Hub>, n: i64) -> anyhow::Result<()> {
     let through: i64 = if (rows.len() as i64) < BATCH { head } else { rows.last().map(|r| r.get(0)).unwrap_or(head) };
     let changes: Vec<Change> = rows
         .iter()
-        .map(|r| Change { slot: r.get(1), post_seq: r.get(2), removed: r.get(3), author: r.get(4) })
+        .map(|r| Change { slot: r.get(1), post_seq: r.get(2), removed: r.get(3), author: r.get(4), author_fp: r.get(5) })
         .collect();
     db::execute(&tx, "UPDATE feeds SET fanned_through = $2 WHERE n = $1", &[&n, &through]).await?;
     let subs: Vec<Sub> = if changes.is_empty() {
@@ -239,13 +248,33 @@ async fn fan_feed(hub: &Arc<Hub>, n: i64) -> anyhow::Result<()> {
         // what it wrote (news::drop_content)
         db::query(
             &tx,
-            "SELECT slug, owner_fp, start_seq, sub_epoch FROM feed_accounts
+            "SELECT slug, owner_fp, start_seq, sub_epoch, references_only FROM feed_accounts
               WHERE feed_n = $1 AND subscribed ORDER BY slug FOR SHARE",
             &[&n],
         )
         .await?
         .iter()
-        .map(|r| Sub { slug: r.get(0), fp: r.get(1), start: r.get(2), epoch: r.get(3) })
+        .map(|r| Sub { slug: r.get(0), fp: r.get(1), start: r.get(2), epoch: r.get(3), references_only: r.get(4) })
+        .collect()
+    };
+    // 5b: which of this batch's posts reference which references-only
+    // subscriber, by the one SQL form of the test (one query per pass)
+    let new_posts: Vec<i64> = changes.iter().filter(|ch| ch.slot == "post" && !ch.removed).map(|ch| ch.post_seq).collect();
+    let referenced: std::collections::HashSet<(String, i64)> = if new_posts.is_empty() || !subs.iter().any(|s| s.references_only) {
+        Default::default()
+    } else {
+        db::query(
+            &tx,
+            &format!(
+                "SELECT a.slug, p.seq FROM feed_accounts a JOIN feed_posts p ON p.feed_n = a.feed_n AND p.seq = ANY($2)
+                  WHERE a.feed_n = $1 AND a.subscribed AND a.references_only AND {}",
+                reference::sql("p", "a.slug", "a.owner_fp")
+            ),
+            &[&n, &new_posts],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
         .collect()
     };
     let mut entries = Vec::new();
@@ -263,7 +292,9 @@ async fn fan_feed(hub: &Arc<Hub>, n: i64) -> anyhow::Result<()> {
         let first = changes
             .iter()
             .filter(|ch| ch.slot == "post" && !ch.removed && ch.post_seq > s.start)
-            .filter(|ch| ch.author.as_deref().is_some_and(|a| a != s.slug && view.sees(a)))
+            // not its own (address AND owner, K57 point 7), the author visible
+            .filter(|ch| ch.author.as_deref().is_some_and(|a| !(a == s.slug && ch.author_fp.as_deref() == Some(s.fp.as_str())) && view.sees(a)))
+            .filter(|ch| !s.references_only || referenced.contains(&(s.slug.clone(), ch.post_seq)))
             .map(|ch| ch.post_seq)
             .min();
         if let Some(first) = first {

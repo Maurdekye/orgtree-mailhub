@@ -1096,8 +1096,10 @@ struct FeedMark {
 /// A browser's feed notification (v2.11.0, P3): the new eligible posts of
 /// its subscribed feeds above what it announced (`feed_push_marks`), checked
 /// now: still subscribed in the same epoch, above the boundary, not the
-/// reader's own, not withdrawn, the author visible to the reader, and the
-/// reader not in Do not disturb. None: nothing to say.
+/// reader's own (address AND owner, K57 point 7), not withdrawn, the author
+/// visible to the reader, under `references_only` (read here, live) a
+/// reference for the reader (5b), and the reader not in Do not disturb.
+/// None: nothing to say.
 async fn feed_notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<(String, Vec<FeedMark>)>> {
     let c = hub.db.get().await?;
     let dnd = db::query_opt(&c, "SELECT 1 FROM identities WHERE slug = $1 AND status = 'dnd'", &[&wake.slug]).await?.is_some();
@@ -1106,6 +1108,7 @@ async fn feed_notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<
     }
     let view = crate::feeds::visibility::View::of(hub, &wake.slug);
     let seen = crate::feeds::visibility::View::sql("p.from_slug", 1, 3, 4);
+    let refers = crate::feeds::reference::sql("p", "a.slug", "a.owner_fp");
     let rows = db::query(
         &c,
         &format!(
@@ -1117,7 +1120,8 @@ async fn feed_notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<
                  SELECT count(*)::bigint AS k, max(q.seq) AS top FROM (
                    SELECT p.seq FROM feed_posts p
                     WHERE p.feed_n = m.feed_n AND p.seq > GREATEST(m.notified_seq, a.start_seq)
-                      AND p.removed_at IS NULL AND p.from_slug <> $1 AND {seen}
+                      AND p.removed_at IS NULL AND NOT (p.from_slug = a.slug AND p.from_fp = a.owner_fp) AND {seen}
+                      AND (NOT a.references_only OR {refers})
                     ORDER BY p.seq DESC LIMIT 1000) q) x
               WHERE m.slug = $1 AND m.device_id = $2 AND x.k > 0
               ORDER BY x.top DESC, f.slug LIMIT 50"
