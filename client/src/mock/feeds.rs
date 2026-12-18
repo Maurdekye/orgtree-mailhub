@@ -16,6 +16,12 @@
 //!   cursors, `M<n>` change cursors, `N<n>` news cursors, `L<slug>` list cursors, `f<n>`
 //!   file ids).
 //!
+//! 5b (`feed_references`): `reference` comes from a test (`MockHub::mark_feed_reference`),
+//! never from a mention rule of the mock's own; `references_only` follows addendum section 4
+//! (never moves `rev`, cleared at unsubscribe and at a new subscription, `true` only when
+//! the account ends up subscribed, the `state` hint only on a change). The mock sends no
+//! pushes, so the flag changes nothing else here.
+//!
 //! As the hub: retry keys are scoped by owner and key (another route is 409
 //! `operation`); the change log keeps one entry per slot; news drops the dirty hints of
 //! an ended subscription; a wrong method is 405 `method_not_allowed` with `Allow`.
@@ -50,6 +56,9 @@ struct Post {
     /// emoji -> actors in insertion order
     reactions: Vec<(String, Vec<String>)>,
     removed: bool,
+    /// 5b: the readers (slugs) this post is a reference for, as a test says
+    /// (`MockHub::mark_feed_reference`); the mock has no mention rule of its own.
+    references: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -101,6 +110,8 @@ struct Account {
     change_start: u64,
     /// `rev` at which the current subscription began (clarification K4).
     sub_rev: u64,
+    /// 5b: "only mentions and replies notify me"; false while off.
+    references_only: bool,
 }
 
 /// One recorded `/api/feeds` or `/api/push` request, for asserting wire shapes in tests.
@@ -269,6 +280,7 @@ impl FeedsState {
         });
         if a.subscribed {
             state["start"] = json!(a.start.unwrap_or(0).to_string());
+            state["references_only"] = json!(a.references_only);
         }
         json!({
             "id": feed,
@@ -280,7 +292,9 @@ impl FeedsState {
         })
     }
 
-    fn post_json(&self, feed: &str, p: &Post, read_before: Option<bool>, actors: bool) -> Value {
+    /// A post as `reader` sees it (`None`: the stored change-log form, rendered again per
+    /// reader at delivery).
+    fn post_json(&self, feed: &str, p: &Post, read_before: Option<bool>, actors: bool, reader: Option<&str>) -> Value {
         let files: Vec<Value> = p
             .files
             .iter()
@@ -325,6 +339,9 @@ impl FeedsState {
         }
         if let Some(r) = read_before {
             v["read"] = json!(r);
+        }
+        if reader.is_some_and(|r| r != p.from && p.references.contains(r)) {
+            v["reference"] = json!(true);
         }
         v
     }
@@ -439,7 +456,7 @@ impl FeedsState {
         };
         let posts: Vec<Value> = chosen
             .iter()
-            .map(|p| self.post_json(feed, p, Some(!self.is_unread(slug, feed, p)), true))
+            .map(|p| self.post_json(feed, p, Some(!self.is_unread(slug, feed, p)), true, Some(slug)))
             .collect();
         // Mark exactly the returned posts.
         if !chosen.is_empty() {
@@ -476,6 +493,18 @@ impl FeedsState {
             a["duplicate"] = json!(true);
         }
         Some(Ok(a))
+    }
+
+    /// 5b: see `MockHub::mark_feed_reference`.
+    pub(crate) fn mark_reference(&mut self, feed: &str, post_id: &str, slug: &str) -> bool {
+        let Some(seq) = post_id.strip_prefix('p').and_then(|n| n.parse::<u64>().ok()) else {
+            return false;
+        };
+        let Some(post) = self.boards.get_mut(feed).and_then(|b| b.posts.iter_mut().find(|p| p.seq == seq)) else {
+            return false;
+        };
+        post.references.insert(slug.to_string());
+        true
     }
 
     fn keep(&mut self, slug: &str, endpoint: &str, op: &str, args: Value, answer: &Value) {
@@ -810,9 +839,10 @@ fn send(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Value, 
         files,
         reactions: Vec::new(),
         removed: false,
+        references: BTreeSet::new(),
     };
     st.boards.get_mut(&feed).expect("exists").posts.push(post.clone());
-    let pj = st.post_json(&feed, &post, None, false);
+    let pj = st.post_json(&feed, &post, None, false, None);
     st.log_change(&feed, json!({"type": "post", "post": pj}), "dirty");
     let mut out = json!({
         "feed_id": feed, "post_id": format!("p{seq}"), "seq": seq.to_string(),
@@ -828,7 +858,7 @@ fn send(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Value, 
             let cap = st.max_feed_history.unwrap_or(256) as usize;
             let skip = unread.len().saturating_sub(cap);
             let chosen = &unread[skip..];
-            let posts: Vec<Value> = chosen.iter().map(|x| st.post_json(&feed, x, Some(false), true)).collect();
+            let posts: Vec<Value> = chosen.iter().map(|x| st.post_json(&feed, x, Some(false), true, Some(me))).collect();
             let more = match chosen.first() {
                 Some(first) => st.visible(&feed).iter().filter(|x| x.seq < first.seq).count(),
                 None => 0,
@@ -956,6 +986,8 @@ fn subscribe(st: &mut FeedsState, me: &str, p: &Map<String, Value>, idem: Option
             a.sub_rev = a.rev;
             a.start = Some(head);
             a.change_start = changes;
+            // 5b: a new subscription always starts with every post
+            a.references_only = false;
         }
         a.listed = true;
     }
@@ -994,8 +1026,14 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
         Some(Value::Bool(v)) => Some(*v),
         _ => return Err(invalid("listed must be a boolean")),
     };
-    if mode.is_none() && listed.is_none() {
-        return Err(invalid("mode or listed is required"));
+    // 5b addendum section 4
+    let references_only = match p.get("references_only") {
+        None => None,
+        Some(Value::Bool(v)) => Some(*v),
+        _ => return Err(invalid("references_only must be a boolean")),
+    };
+    if mode.is_none() && listed.is_none() && references_only.is_none() {
+        return Err(invalid("mode, listed or references_only is required"));
     }
     let Some(if_rev) = dec(p, "if_rev")? else {
         return Err(invalid("if_rev is required (K28)"));
@@ -1010,10 +1048,18 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
     if listed == Some(false) && mode != Some("off") && a.subscribed {
         return Err(invalid("listed false only for an account that ends up off (K28)"));
     }
+    let ends_subscribed = a.subscribed && mode != Some("off");
+    if references_only == Some(true) && !ends_subscribed {
+        return Err(invalid("references_only true only for an account that ends up subscribed"));
+    }
     let ended = mode == Some("off") && a.subscribed;
     // K49: a call that leaves the subscription and the listing as they were keeps `rev`
     // and sends no `state` hint.
     let changed = ended || listed.is_some_and(|l| l != a.listed);
+    // 5b: the flag never moves `rev`; a change of it alone still sends the hint. Ending
+    // the subscription clears it; `false` while off changes nothing.
+    let new_flag = if ends_subscribed { references_only.unwrap_or(a.references_only) } else { false };
+    let flag_changed = new_flag != a.references_only;
     if mode == Some("off") {
         a.subscribed = false;
         a.start = None;
@@ -1021,6 +1067,7 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
     if let Some(l) = listed {
         a.listed = l;
     }
+    a.references_only = new_flag;
     if changed {
         a.rev += 1;
     }
@@ -1029,12 +1076,13 @@ fn set_state(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Va
         "mode": if a.subscribed { "subscribe" } else { "off" },
         "listed": a.listed,
         "rev": a.rev.to_string(),
+        "references_only": a.references_only,
         "duplicate": false,
     });
     if ended {
         st.drop_dirty_news(me, &feed);
     }
-    if changed {
+    if changed || flag_changed {
         st.state_news(me, &feed);
     }
     st.keep(me, "state", &op, args, &out);
@@ -1074,14 +1122,14 @@ fn delivery(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Val
             let id = c["post_id"].as_str().map(str::to_string);
             if let Ok(i) = post_index(st, &feed, id.as_deref()) {
                 let post = st.boards[&feed].posts[i].clone();
-                c["reactions"] = st.post_json(&feed, &post, None, true)["reactions"].clone();
+                c["reactions"] = st.post_json(&feed, &post, None, true, None)["reactions"].clone();
             }
         }
         if c["type"] == "post" {
             if let Some(seq) = c["post"]["seq"].as_str().and_then(|n| n.parse::<u64>().ok()) {
                 if let Some(post) = st.boards[&feed].posts.iter().find(|x| x.seq == seq).cloned() {
                     let read = !st.is_unread(me, &feed, &post);
-                    c["post"] = st.post_json(&feed, &post, Some(read), true);
+                    c["post"] = st.post_json(&feed, &post, Some(read), true, Some(me));
                 }
             }
         }
@@ -1296,7 +1344,7 @@ fn react(st: &mut FeedsState, me: &str, p: &Map<String, Value>) -> Result<Value,
     if changed {
         st.log_change(&feed, json!({"type": "reactions", "post_id": format!("p{seq}")}), "dirty");
     }
-    let pj = st.post_json(&feed, &post, None, false);
+    let pj = st.post_json(&feed, &post, None, false, None);
     let out = json!({"post_id": format!("p{seq}"), "changed": changed, "reactions": pj["reactions"], "duplicate": false});
     st.keep(me, "react", &op, args, &out);
     Ok(out)

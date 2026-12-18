@@ -59,6 +59,7 @@ const DEFAULT_FEATURES: &[&str] = &[
     "thread_pictures",
     "stream",
     "feeds",
+    "feed_references",
 ];
 
 #[derive(Clone)]
@@ -413,6 +414,14 @@ impl MockHub {
     /// with an empty change list: the hints of the stretch before it are lost (A6).
     pub fn inject_feed_news_reset_once(&self) {
         self.state.lock().unwrap().feeds.news_reset_once = true;
+    }
+
+    /// 5b: make post `post_id` of `feed_id` a reference for the reader `slug`, so every
+    /// post the mock returns to that reader carries `reference: true` (never on the
+    /// reader's own post). The mock has no mention rule: the test says which posts are
+    /// references, so it can't drift from the hub's rule (K57). False when no such post.
+    pub fn mark_feed_reference(&self, feed_id: &str, post_id: &str, slug: &str) -> bool {
+        self.state.lock().unwrap().feeds.mark_reference(feed_id, post_id, slug)
     }
 }
 

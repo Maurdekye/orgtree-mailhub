@@ -305,7 +305,9 @@ impl HubClient {
             .await
     }
 
-    /// Unsubscribe and/or change the listing (`POST /api/feeds/state`).
+    /// Unsubscribe, change the listing and/or set `references_only` (`POST /api/feeds/state`).
+    /// A request with `references_only` is refused locally on a hub without
+    /// `feed_references` (5b addendum section 1), like every feed call without `feeds`.
     pub async fn set_feed_state(&self, mut req: FeedStateRequest) -> Result<FeedStateChanged> {
         self.cancel_token()
             .run(async {
@@ -320,10 +322,16 @@ impl HubClient {
                         ))
                     }
                 }
-                if req.mode.is_none() && req.listed.is_none() {
-                    return Err(invalid("set_feed_state needs mode off and/or listed"));
+                if req.mode.is_none() && req.listed.is_none() && req.references_only.is_none() {
+                    return Err(invalid("set_feed_state needs mode off, listed and/or references_only"));
                 }
-                self.feed_hub(&mut req.hub_id).await?;
+                let caps = self.feed_hub(&mut req.hub_id).await?;
+                if req.references_only.is_some() && !caps.feed_references {
+                    return Err(Error::UnsupportedFeature {
+                        feature: "feed_references",
+                        hub_version: caps.version().map(str::to_string),
+                    });
+                }
                 self.feed_post("/api/feeds/state", &to_object(&req)?, None).await
             })
             .await

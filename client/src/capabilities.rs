@@ -128,6 +128,9 @@ pub struct Capabilities {
     pub secure_hubs: bool,
     /// Mail hub 2.11.0+ open feeds (`feeds`).
     pub feeds: bool,
+    /// Mail hub feeds 5b: the reference mark on posts and `references_only`
+    /// (`feed_references`).
+    pub feed_references: bool,
 }
 
 impl Capabilities {
@@ -179,6 +182,7 @@ impl Capabilities {
             reactions: has("reactions"),
             secure_hubs: has("secure_hubs"),
             feeds: has("feeds"),
+            feed_references: has("feed_references"),
             health,
             features,
             clock_offset_ms,

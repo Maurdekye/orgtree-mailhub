@@ -126,6 +126,11 @@ pub struct FeedState {
     /// The original subscription boundary H, present only while subscribed.
     #[serde(default, with = "dec_opt", skip_serializing_if = "Option::is_none")]
     pub start: Option<u64>,
+    /// "Only mentions and replies notify me" (5b, hub feature `feed_references`): the
+    /// hub pushes only for posts marked [`FeedPost::reference`]. Delivery, `read` and the
+    /// counts don't change. Left out (false) while off and by an older hub.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub references_only: bool,
 }
 
 /// One feed board (A2 `Feed`).
@@ -197,6 +202,12 @@ pub struct FeedPost {
     /// On a marking response: the caller's read state immediately BEFORE marking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<bool>,
+    /// The post is a reference for the caller (5b): it mentions the caller's address or
+    /// replies to one of the caller's posts. On every post the hub returns, whether or not
+    /// the caller is subscribed; it says nothing about why. Left out (false) otherwise and
+    /// by an older hub; a post sent before the hub had `feed_references` never carries it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reference: bool,
 }
 
 /// A withdrawal tombstone delivered through `delivery` (A2 `FeedRemoval`).
@@ -745,6 +756,12 @@ pub struct FeedStateRequest {
     pub mode: Option<FeedMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listed: Option<bool>,
+    /// 5b: set or clear "only mentions and replies notify me". `true` is accepted only
+    /// when the account ends up subscribed (else 422); `false` is accepted while off and
+    /// changes nothing. It never moves `rev`. Needs the hub feature `feed_references`:
+    /// without it the request is refused locally ([`crate::Error::UnsupportedFeature`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references_only: Option<bool>,
 }
 
 impl FeedStateRequest {
@@ -758,6 +775,7 @@ impl FeedStateRequest {
             if_rev,
             mode: None,
             listed: None,
+            references_only: None,
         }
     }
     /// Unsubscribe (`mode: "off"`).
@@ -786,6 +804,11 @@ impl FeedStateRequest {
         self.listed = Some(listed);
         self
     }
+    /// 5b: "only mentions and replies notify me" on (`true`) or off (`false`).
+    pub fn references_only(mut self, on: bool) -> Self {
+        self.references_only = Some(on);
+        self
+    }
 }
 
 /// Response of `POST /api/feeds/state`.
@@ -797,6 +820,10 @@ pub struct FeedStateChanged {
     pub listed: bool,
     #[serde(with = "dec")]
     pub rev: u64,
+    /// 5b: the flag after the call; left out (false) by an older hub and in a replay of a
+    /// receipt stored before the hub's upgrade.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub references_only: bool,
     #[serde(default)]
     pub duplicate: bool,
 }
