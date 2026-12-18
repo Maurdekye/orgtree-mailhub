@@ -148,6 +148,17 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return Err(too_large(limit).into());
     }
     let mut staged = if ask.body.len() > INLINE_BODY_MAX { Some(files::store_body(&hub.cfg.blob_dir(), &ask.body).await?) } else { None };
+    // the references (5b): the addresses the stored text mentions (a long
+    // text's kept preview), worked out here, before the head lock: the
+    // code rule's cost grows with the text
+    let mentioned_text = match (&part, &staged) {
+        (Some(p), _) => p.preview.as_str(),
+        (None, Some(s)) => s.preview.as_str(),
+        (None, None) => ask.body.as_str(),
+    };
+    let mentions = reference::mentions(mentioned_text);
+    #[cfg(debug_assertions)]
+    let mentioned_text = mentioned_text.to_string();
     let view = View::of(hub, &me.slug);
     let tx = c.transaction().await?;
     let now = clock::now();
@@ -228,9 +239,10 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         None => (ask.body.clone(), None, None),
     };
     let post_id = format!("p{}", uuid::Uuid::new_v4().simple());
-    // the references (5b): the addresses what the hub delivers of the text
-    // mentions (a long text's kept preview), and the parent's author
-    let mentions = reference::mentions(&row_body);
+    // the mentions were made from the text this row stores (`bind` and
+    // `insert` return the preview read or written before the transaction)
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(mentioned_text, row_body);
     let (reply_slug, reply_fp) = reply_author.unzip();
     db::execute(
         &tx,

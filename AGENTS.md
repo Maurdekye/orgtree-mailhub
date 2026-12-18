@@ -21,7 +21,9 @@
   - `send` keeps `feed_posts.mentions` (from the stored `body`: a long
     text's preview) and `reply_to_slug`/`reply_to_fp` in the transaction
     that writes the post. Older posts have `'{}'`/NULL: never a reference;
-    nothing is filled in.
+    nothing is filled in. The mentions are worked out BEFORE the
+    transaction (the code rule's cost grows with the text; never under the
+    head lock); a `debug_assert_eq!` checks they came from `row_body`.
   - `posts::render` takes the reader (`me`) and writes `reference: true`
     only when true; every `FeedPost` goes through it.
   - `feed_accounts.references_only` has `CHECK (subscribed OR NOT
