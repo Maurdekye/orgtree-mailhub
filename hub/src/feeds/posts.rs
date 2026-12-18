@@ -29,6 +29,10 @@ pub struct PostRow {
     /// a long text's whole size in bytes (its preview is `body`)
     pub body_bytes: Option<i64>,
     pub reply_to: Option<String>,
+    /// the addresses it mentions, as kept at send (5b, `reference`)
+    pub mentions: Vec<String>,
+    /// the parent's author and owner, as kept at send (5b)
+    pub reply_author: Option<(String, String)>,
 }
 
 impl PostRow {
@@ -42,6 +46,8 @@ impl PostRow {
             body: r.get(5),
             body_bytes: r.get(6),
             reply_to: r.get(7),
+            mentions: Vec::new(),
+            reply_author: None,
         }
     }
 }

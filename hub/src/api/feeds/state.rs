@@ -55,7 +55,7 @@ pub async fn set_state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if !off && listed.is_none() {
         return Err(FeedError::invalid("give mode \"off\", listed, or both").into());
     }
-    let args = ops::digest(ROUTE, &json!([slug, if_rev.to_string(), off, listed]));
+    let args = args(&slug, if_rev, off, listed, None);
 
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
@@ -113,4 +113,25 @@ pub async fn set_state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let mut answer = receipt;
     answer["duplicate"] = json!(false);
     ok(answer)
+}
+
+/// The retry digest of a `state` call.
+fn args(slug: &str, if_rev: i64, off: bool, listed: Option<bool>, _references_only: Option<bool>) -> Vec<u8> {
+    ops::digest(ROUTE, &json!([slug, if_rev.to_string(), off, listed]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call made before 5b and retried after it keeps its digest, so an
+    /// honest retry is never 409 `operation`; the new input counts only
+    /// when given.
+    #[test]
+    fn a_call_without_references_only_keeps_its_retry_digest() {
+        assert_eq!(args("build", 5, true, Some(false), None), ops::digest(ROUTE, &json!(["build", "5", true, false])));
+        assert_eq!(args("build", 5, false, None, None), ops::digest(ROUTE, &json!(["build", "5", false, null])));
+        assert_ne!(args("build", 5, false, None, Some(true)), args("build", 5, false, None, None));
+        assert_ne!(args("build", 5, false, None, Some(true)), args("build", 5, false, None, Some(false)));
+    }
 }

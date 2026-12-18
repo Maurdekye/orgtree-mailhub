@@ -33,6 +33,7 @@ pub mod ops;
 pub mod page;
 pub mod posts;
 pub mod reactions;
+pub mod reference;
 pub mod store;
 pub mod visibility;
 
