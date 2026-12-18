@@ -497,3 +497,246 @@ async fn webpush_feed_alerts_are_rechecked_at_dispatch() {
     settle().await;
     assert_eq!(bobs_pushes(&mut rx).len(), 0, "a withdrawn post is not announced");
 }
+
+// ---------------------------------------------------------------------------
+// 5b (addendum section 5): under `references_only` the hub pushes only for
+// posts that reference the account. The mark, the flag in `state` and the
+// reference rule are the core seat's; these tests use them through the wire
+// only (`state` with `references_only`, a `@net:<address>` mention, a
+// `reply_to` of the account's post).
+
+/// A hub with a local push receiver.
+struct Rig {
+    _pg: TestPg,
+    hub: Arc<Hub>,
+    sql: tokio_postgres::Client,
+    hid: String,
+    rx: mpsc::UnboundedReceiver<(String, Bytes)>,
+    base: String,
+}
+
+async fn rig(name: &str) -> Rig {
+    let pg = TestPg::start();
+    let database = pg.fresh_db(name).await;
+    let data = std::env::temp_dir().join(format!("{name}-{}", token_hex16()));
+    let hub = hub(&database, &data, &[]).await;
+    let sql = sql_client(&database).await;
+    let hid = Call::new("GET", "/healthz").send(&hub).await.json()["hub_id"].as_str().unwrap().to_string();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().fallback(receive).with_state(Receiver { received: tx });
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    Rig { _pg: pg, hub, sql, hid, rx, base }
+}
+
+/// A Web Push device of `who` registered for feeds, preview on; its pushes
+/// arrive at `/<address>-<device>`.
+async fn web_device(r: &Rig, who: &Id, device: &str) {
+    let private = SecretKey::from_slice(&SUBSCRIPTION).unwrap();
+    let p256dh = URL_SAFE_NO_PAD.encode(private.public_key().to_encoded_point(false).as_bytes());
+    assert_eq!(post(&r.hub, who, "/api/sync", json!({ "device_id": device, "wait": 0 })).await.code(), 200);
+    let reg = json!({ "kind": "webpush", "device_id": device, "endpoint": format!("{}/{}-{device}", r.base, who.0), "p256dh": p256dh,
+        "auth": URL_SAFE_NO_PAD.encode(AUTH), "vapid": URL_SAFE_NO_PAD.encode([11u8; 32]), "navigate": "http://localhost:8080",
+        "preview": true, "feeds": true });
+    assert_eq!(post(&r.hub, who, "/api/push", reg).await.json(), json!({ "registered": true }));
+}
+
+/// Send every due wake and take what the receiver got: (path, opened payload).
+async fn web_pushes(r: &mut Rig) -> Vec<(String, Value)> {
+    dispatch(&r.hub, &r.sql).await;
+    let mut out = Vec::new();
+    while let Ok(Some((path, body))) = tokio::time::timeout(Duration::from_millis(700), r.rx.recv()).await {
+        out.push((path, opened(&body)));
+    }
+    out
+}
+
+/// The pushes of `got` that went to a device of `who`.
+fn to<'a>(got: &'a [(String, Value)], who: &Id) -> Vec<&'a Value> {
+    got.iter().filter(|(p, _)| p.starts_with(&format!("/{}-", who.0))).map(|(_, v)| v).collect()
+}
+
+/// Set the flag through `state` (addendum section 4).
+async fn references_only(r: &Rig, who: &Id, feed: &str, on: bool, op: &str) {
+    let st = Call::new("GET", &format!("/api/feeds/resolve?hub_id={}&feed_id={feed}", r.hid)).auth(pair(&who.0, &who.1)).send(&r.hub).await.json();
+    let res = post(&r.hub, who, "/api/feeds/state", json!({ "hub_id": r.hid, "feed_id": feed, "op": op, "if_rev": st["feed"]["state"]["rev"], "references_only": on })).await;
+    assert_eq!(res.code(), 200, "references_only {on}: {}", res.text());
+}
+
+async fn feed_reply(r: &Rig, who: &Id, feed: &str, op: &str, body: &str, reply_to: &str) -> String {
+    let res = post(&r.hub, who, "/api/feeds/send", json!({ "hub_id": r.hid, "feed_id": feed, "op": op, "body": body, "reply_to": reply_to })).await;
+    assert_eq!(res.code(), 200, "reply {op}: {}", res.text());
+    res.json()["post_id"].as_str().unwrap().to_string()
+}
+
+/// Section 5, Web Push: under the flag only a reference is eligible, at
+/// fan-out (nothing is queued for a plain post) and in the push; "N new
+/// posts" counts references only; an account without the flag is pushed as
+/// before; never the account's own post; Do not disturb silences references.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webpush_under_references_only_alerts_only_for_references_and_counts_them() {
+    let mut r = rig("fpref").await;
+    let alice = register(&r.hub, "alice").await;
+    let bob = register(&r.hub, "bob").await;
+    let carol = register(&r.hub, "carol").await;
+    web_device(&r, &bob, "web").await;
+    web_device(&r, &carol, "web").await;
+    feed_post(&r.hub, &r.hid, &alice, "build", "m0", "backlog").await;
+    subscribe(&r.hub, &r.hid, &bob, "build", 0).await;
+    subscribe(&r.hub, &r.hid, &carol, "build", 0).await;
+    references_only(&r, &bob, "build", true, "ro1").await;
+    let b1 = feed_post(&r.hub, &r.hid, &bob, "build", "b1", "bob asks").await;
+    fanned(&r.sql).await;
+    web_pushes(&mut r).await;
+
+    // a plain post: nothing queued for bob; carol, without the flag, as before
+    feed_post(&r.hub, &r.hid, &alice, "build", "p1", "plain").await;
+    fanned(&r.sql).await;
+    assert_eq!(queued(&r.sql, &bob.0).await, 0, "a plain post queues nothing under the flag");
+    assert!(queued(&r.sql, &carol.0).await > 0, "carol is queued as before");
+    let got = web_pushes(&mut r).await;
+    assert_eq!(to(&got, &bob).len(), 0, "{got:?}");
+    assert_eq!(to(&got, &carol).len(), 1, "{got:?}");
+
+    // a mention, a plain post and a reply before the next wake: bob's push
+    // counts the two references, carol's all three
+    feed_post(&r.hub, &r.hid, &alice, "build", "p2", &format!("@net:{} can you look?", bob.0)).await;
+    feed_post(&r.hub, &r.hid, &alice, "build", "p3", "plain again").await;
+    feed_reply(&r, &alice, "build", "p4", "agreed", &b1).await;
+    fanned(&r.sql).await;
+    let got = web_pushes(&mut r).await;
+    let bobs = to(&got, &bob);
+    assert_eq!(bobs.len(), 1, "{got:?}");
+    assert_eq!(bobs[0]["notification"]["title"], json!("#build"), "{}", bobs[0]);
+    assert_eq!(bobs[0]["notification"]["body"], json!("2 new posts"), "references only: {}", bobs[0]);
+    let carols = to(&got, &carol);
+    assert_eq!(carols.len(), 1, "{got:?}");
+    assert_eq!(carols[0]["notification"]["body"], json!("3 new posts"), "{}", carols[0]);
+
+    // a lone reference names its sender and its text, as before
+    let text = format!("thanks @net:{}", bob.0);
+    feed_post(&r.hub, &r.hid, &alice, "build", "p5", &text).await;
+    fanned(&r.sql).await;
+    let got = web_pushes(&mut r).await;
+    let bobs = to(&got, &bob);
+    assert_eq!(bobs.len(), 1, "{got:?}");
+    assert_eq!(bobs[0]["notification"]["title"], json!("#build · alice"), "{}", bobs[0]);
+    assert_eq!(bobs[0]["notification"]["body"], json!(text), "{}", bobs[0]);
+
+    // never bob's own post, even one that mentions him
+    feed_post(&r.hub, &r.hid, &bob, "build", "b2", &format!("@net:{} note to self", bob.0)).await;
+    fanned(&r.sql).await;
+    assert_eq!(queued(&r.sql, &bob.0).await, 0, "own posts never push");
+    let got = web_pushes(&mut r).await;
+    assert_eq!(to(&got, &bob).len(), 0, "{got:?}");
+
+    // Do not disturb silences references too
+    assert_eq!(post(&r.hub, &bob, "/api/status", json!({ "status": "dnd" })).await.code(), 200);
+    feed_post(&r.hub, &r.hid, &alice, "build", "p6", &format!("@net:{} during dnd", bob.0)).await;
+    fanned(&r.sql).await;
+    let got = web_pushes(&mut r).await;
+    assert_eq!(to(&got, &bob).len(), 0, "no alert in Do not disturb: {got:?}");
+}
+
+/// Section 5: the check before the send reads the flag live. A plain post
+/// queued while the flag was off is not announced once the flag is on, and
+/// the next reference's push counts only itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webpush_flag_turned_on_before_the_send_leaves_plain_posts_out() {
+    let mut r = rig("fprefon").await;
+    let alice = register(&r.hub, "alice").await;
+    let bob = register(&r.hub, "bob").await;
+    web_device(&r, &bob, "web").await;
+    feed_post(&r.hub, &r.hid, &alice, "build", "m0", "backlog").await;
+    subscribe(&r.hub, &r.hid, &bob, "build", 0).await;
+    fanned(&r.sql).await;
+    web_pushes(&mut r).await;
+
+    feed_post(&r.hub, &r.hid, &alice, "build", "p1", "plain, queued before the flag").await;
+    fanned(&r.sql).await;
+    assert!(queued(&r.sql, &bob.0).await > 0, "queued while the flag is off");
+    references_only(&r, &bob, "build", true, "ro1").await;
+    let got = web_pushes(&mut r).await;
+    assert_eq!(to(&got, &bob).len(), 0, "the flag is read at the send: {got:?}");
+
+    let text = format!("@net:{} a reference", bob.0);
+    feed_post(&r.hub, &r.hid, &alice, "build", "p2", &text).await;
+    fanned(&r.sql).await;
+    let got = web_pushes(&mut r).await;
+    let bobs = to(&got, &bob);
+    assert_eq!(bobs.len(), 1, "{got:?}");
+    assert_eq!(bobs[0]["notification"]["title"], json!("#build · alice"), "one post, not two: {}", bobs[0]);
+    assert_eq!(bobs[0]["notification"]["body"], json!(text), "{}", bobs[0]);
+}
+
+/// Section 5, UnifiedPush: the same test at fan-out. A plain post queues no
+/// wake under the flag; a mention and a reply to the account's post do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unifiedpush_under_references_only_wakes_only_for_references() {
+    let mut r = rig("fprefup").await;
+    let alice = register(&r.hub, "alice").await;
+    let bob = register(&r.hub, "bob").await;
+    let (p256dh, auth) = keys();
+    assert_eq!(post(&r.hub, &bob, "/api/sync", json!({ "device_id": "phone", "wait": 0 })).await.code(), 200);
+    let reg = json!({ "device_id": "phone", "endpoint": format!("{}/{}-phone", r.base, bob.0), "p256dh": p256dh, "auth": auth, "feeds": true });
+    assert_eq!(post(&r.hub, &bob, "/api/push", reg).await.json(), json!({ "registered": true }));
+    drain_registrations(&r.hub, &r.sql, &mut r.rx).await;
+    feed_post(&r.hub, &r.hid, &alice, "build", "m0", "backlog").await;
+    subscribe(&r.hub, &r.hid, &bob, "build", 0).await;
+    references_only(&r, &bob, "build", true, "ro1").await;
+    let b1 = feed_post(&r.hub, &r.hid, &bob, "build", "b1", "bob asks").await;
+    fanned(&r.sql).await;
+    assert_eq!(queued(&r.sql, &bob.0).await, 0, "own posts never wake");
+
+    feed_post(&r.hub, &r.hid, &alice, "build", "p1", "plain").await;
+    fanned(&r.sql).await;
+    assert_eq!(queued(&r.sql, &bob.0).await, 0, "a plain post never wakes under the flag");
+
+    for (op, text) in [("p2", format!("@net:{} look", bob.0)), ("p3", String::new())] {
+        if text.is_empty() {
+            feed_reply(&r, &alice, "build", op, "a reply", &b1).await;
+        } else {
+            feed_post(&r.hub, &r.hid, &alice, "build", op, &text).await;
+        }
+        fanned(&r.sql).await;
+        assert!(queued(&r.sql, &bob.0).await > 0, "{op}: a reference wakes");
+        assert!(dispatch(&r.hub, &r.sql).await >= 1);
+        let (path, body) = tokio::time::timeout(Duration::from_secs(5), r.rx.recv()).await.unwrap().unwrap();
+        assert_eq!(path, format!("/{}-phone", bob.0));
+        assert_eq!(wake_text(&body), b"wake", "content-free");
+    }
+}
+
+/// Section 5 and K57 point 7: "the account's own post" is the same address
+/// AND the same owner, at fan-out and in the push. A post written under
+/// bob's address by an earlier owner (made by SQL: the post and its change
+/// carry another owner, then the fan-out runs again over that change) is
+/// announced to bob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_by_an_earlier_owner_of_the_address_is_not_the_accounts_own() {
+    let mut r = rig("fpowner").await;
+    let alice = register(&r.hub, "alice").await;
+    let bob = register(&r.hub, "bob").await;
+    web_device(&r, &bob, "web").await;
+    feed_post(&r.hub, &r.hid, &alice, "build", "m0", "backlog").await;
+    subscribe(&r.hub, &r.hid, &bob, "build", 0).await;
+    fanned(&r.sql).await;
+    web_pushes(&mut r).await;
+
+    let p = feed_post(&r.hub, &r.hid, &bob, "build", "b1", "by an earlier owner").await;
+    fanned(&r.sql).await;
+    let got = web_pushes(&mut r).await;
+    assert_eq!(to(&got, &bob).len(), 0, "bob's own post: {got:?}");
+
+    r.sql.execute("UPDATE feed_posts SET from_fp = 'an-earlier-owner' WHERE id = $1", &[&p]).await.unwrap();
+    r.sql.execute("UPDATE feed_changes SET author_fp = 'an-earlier-owner' WHERE post_id = $1 AND slot = 'post'", &[&p]).await.unwrap();
+    r.sql.execute("UPDATE feeds SET fanned_through = fanned_through - 1 WHERE slug = 'build'", &[]).await.unwrap();
+    mailhub::feeds::fanout::pass(&r.hub).await.unwrap();
+    let got = web_pushes(&mut r).await;
+    let bobs = to(&got, &bob);
+    assert_eq!(bobs.len(), 1, "same address, another owner: not bob's own: {got:?}");
+    assert_eq!(bobs[0]["notification"]["body"], json!("by an earlier owner"), "{}", bobs[0]);
+}
