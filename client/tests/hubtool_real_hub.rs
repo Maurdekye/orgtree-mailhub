@@ -86,3 +86,12 @@ async fn an_ordinary_png_becomes_the_feeds_picture() {
     let hub = real_hub("ht_picture").await;
     scenarios::an_ordinary_png_becomes_the_feeds_picture(&bin, &hub.url).await;
 }
+
+/// 5b: the hub decides the mark from the body, so `mark` does nothing here. A gate for the
+/// rebase onto the hub's 5b, not a red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn under_references_only_the_listener_waits_for_a_mention() {
+    let bin = bin();
+    let hub = real_hub("ht_refs").await;
+    scenarios::under_references_only_the_listener_waits_for_a_mention(&bin, &hub.url, &|_, _| {}).await;
+}

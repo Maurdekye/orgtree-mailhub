@@ -67,38 +67,15 @@ async fn a_post_whose_hint_a_news_reset_lost_still_reaches_the_digest() {
     assert!(!text.contains("before bob came"), "no backlog from before the subscription: {text}");
 }
 
-/// Mock only (the test says which post is a reference; the hub would decide it). 5b: with
-/// `references_only` set through `feed state`, posts that aren't references wait; a
-/// reference prints the held posts up to it in one digest, and a later post stays held.
+/// 5b, the scenario the real hub runs too (`client/tests/hubtool_real_hub.rs`): the mock
+/// has no mention rule, so the test tells it which post mentions bob.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn under_references_only_the_listener_waits_for_a_reference() {
+async fn under_references_only_the_listener_waits_for_a_mention() {
     let hub = MockHub::start().await;
-    let home = scenarios::home();
-    let (h, u) = (home.path(), hub.url());
-    ok(&hubtool(bin(), h, u, &["register", "alice"]).await, "register alice");
-    let bob = hubtool(bin(), h, u, &["register", "bob"]).await;
-    ok(&bob, "register bob");
-    let bob_slug = bob.out["slug"].as_str().expect("register prints the slug").to_string();
-    ok(&hubtool(bin(), h, u, &["feed", "alice", "send", "--feed-id", "build", "--body", "before bob came", "--create-if-missing"]).await, "first post");
-    ok(&hubtool(bin(), h, u, &["feed", "bob", "subscribe", "--feed-id", "build"]).await, "subscribe");
-    let set = hubtool(bin(), h, u, &["feed", "bob", "state", "--feed-id", "build", "--references-only", "true"]).await;
-    ok(&set, "references-only on");
-    assert_eq!(set.out["references_only"], true, "{}", set.out);
+    let mark = |post: &str, address: &str| assert!(hub.mark_feed_reference("build", post, address));
+    scenarios::under_references_only_the_listener_waits_for_a_mention(bin(), hub.url(), &mark).await;
     let rec = hub.feed_requests().into_iter().rev().find(|r| r.path == "/api/feeds/state").unwrap();
-    assert_eq!(rec.params["references_only"], true);
-
-    ok(&hubtool(bin(), h, u, &["feed", "alice", "send", "--feed-id", "build", "--body", "a plain update"]).await, "plain post");
-    let ping = hubtool(bin(), h, u, &["feed", "alice", "send", "--feed-id", "build", "--body", "bob, a question for you"]).await;
-    ok(&ping, "the reference");
-    assert!(hub.mark_feed_reference("build", ping.out["post_id"].as_str().unwrap(), &bob_slug));
-    ok(&hubtool(bin(), h, u, &["feed", "alice", "send", "--feed-id", "build", "--body", "a later plain update"]).await, "later post");
-
-    let listener = scenarios::Listener::start(bin(), h, u, "bob");
-    let text = listener.until(Duration::from_secs(30), |t| t.contains("a question for you"));
-    assert!(text.contains("a plain update"), "the held post comes with the reference: {text}");
-    assert!(text.contains(": 2 new posts."), "{text}");
-    assert!(!text.contains("a later plain update"), "a post after the reference stays held: {text}");
-    assert!(!text.contains("before bob came"), "no backlog from before the subscription: {text}");
+    assert_eq!(rec.params["references_only"], true, "feed state sends the flag");
 }
 
 /// Mock only: the real hub always has `feeds`.

@@ -260,3 +260,37 @@ pub async fn a_subscribed_feeds_posts_reach_the_listener_as_a_digest(bin: &Path,
     }
     drop(listener);
 }
+
+/// 5b: with `references_only` set through `feed state`, posts that aren't references wait;
+/// a mention of bob (`@net:<bob's address>` in the body) prints the held posts up to it in
+/// one digest, and a later post stays held. The real hub decides the mark from the body;
+/// the mock has no mention rule, so `mark` tells it (post id, bob's address) and does
+/// nothing on the real hub.
+pub async fn under_references_only_the_listener_waits_for_a_mention(bin: &Path, url: &str, mark: &dyn Fn(&str, &str)) {
+    let home = home();
+    let h = home.path();
+    ok(&hubtool(bin, h, url, &["register", "alice"]).await, "register alice");
+    let bob = hubtool(bin, h, url, &["register", "bob"]).await;
+    ok(&bob, "register bob");
+    let bob_address = bob.out["slug"].as_str().expect("register prints the slug").to_string();
+    ok(&hubtool(bin, h, url, &["feed", "alice", "send", "--feed-id", "build", "--body", "before bob came", "--create-if-missing"]).await, "first post");
+    ok(&hubtool(bin, h, url, &["feed", "bob", "subscribe", "--feed-id", "build"]).await, "subscribe");
+    let set = hubtool(bin, h, url, &["feed", "bob", "state", "--feed-id", "build", "--references-only", "true"]).await;
+    ok(&set, "references-only on");
+    assert_eq!(set.out["references_only"], true, "{}", set.out);
+
+    ok(&hubtool(bin, h, url, &["feed", "alice", "send", "--feed-id", "build", "--body", "a plain update"]).await, "plain post");
+    let body = format!("@net:{bob_address} a question for you");
+    let ping = hubtool(bin, h, url, &["feed", "alice", "send", "--feed-id", "build", "--body", &body]).await;
+    ok(&ping, "the mention");
+    mark(ping.out["post_id"].as_str().expect("send prints the post id"), &bob_address);
+    ok(&hubtool(bin, h, url, &["feed", "alice", "send", "--feed-id", "build", "--body", "a later plain update"]).await, "later post");
+
+    let listener = Listener::start(bin, h, url, "bob");
+    let text = listener.until(Duration::from_secs(60), |t| t.contains("a question for you"));
+    assert!(text.contains("a plain update"), "the held post comes with the mention: {text}");
+    assert!(text.contains(": 2 new posts."), "{text}");
+    assert!(!text.contains("a later plain update"), "a post after the mention stays held: {text}");
+    assert!(!text.contains("before bob came"), "no backlog from before the subscription: {text}");
+    drop(listener);
+}

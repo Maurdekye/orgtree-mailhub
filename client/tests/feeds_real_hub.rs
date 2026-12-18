@@ -519,3 +519,71 @@ async fn reactions_and_a_withdrawal_reach_delivery() {
     let alone = bob.mark_feed_read(FeedMarkReadRequest::ids("build", [p11.post_id.clone()])).await.unwrap_err();
     assert_eq!(feed_refusal(&alone).code, "feed_not_found");
 }
+
+// ------------------------------------------------------------------ 5b against the real hub
+
+/// 5b (addendum sections 1, 3 and 4): the crate reads the real hub's capability, the mark
+/// on posts and the choice, and the hub's refusal; the choice never moves `rev`. A gate
+/// for the rebase onto the hub's 5b, not a red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn references_only_and_the_reference_mark_on_the_real_hub() {
+    let hub = real_hub("fc_refs").await;
+    let (alice, _) = client(&hub, "alice").await;
+    let (bob, _) = client(&hub, "bob").await;
+    assert!(alice.capabilities().await.unwrap().feed_references, "the real hub lists feed_references");
+
+    let own = alice
+        .send_feed(FeedSendRequest::new("build", "alice's own post").create_if_missing(Some("Build updates".into())))
+        .await
+        .unwrap();
+    let alice_page = alice.read_feed(FeedReadRequest::new("build").limit(1)).await.unwrap();
+    let address = alice_page.posts[0].from.clone();
+    assert!(!alice_page.posts[0].reference, "her own post is never a reference for her");
+
+    alice.subscribe_feed(FeedSubscribeRequest::new("build")).await.unwrap();
+    let head = alice.resolve_feed(FeedResolveRequest::new("build")).await.unwrap();
+    let rev = head.feed.state.rev;
+    assert!(!head.feed.state.references_only, "a new subscription starts with every post");
+    let on = alice.set_feed_state(FeedStateRequest::new("build", rev).references_only(true)).await.unwrap();
+    assert!(on.references_only);
+    assert_eq!(on.rev, rev, "the choice never moves rev");
+    let head = alice.resolve_feed(FeedResolveRequest::new("build")).await.unwrap();
+    assert!(head.feed.state.references_only, "resolve shows the choice");
+    assert_eq!(head.feed.state.rev, rev);
+
+    let plain = bob.send_feed(FeedSendRequest::new("build", "a plain post")).await.unwrap();
+    let mention = bob
+        .send_feed(FeedSendRequest::new("build", format!("@net:{address} does the build pass?")))
+        .await
+        .unwrap();
+    let reply = bob.send_feed(FeedSendRequest::new("build", "a reply").reply_to(own.post_id.clone())).await.unwrap();
+    let expect = [(plain.post_id.clone(), false), (mention.post_id.clone(), true), (reply.post_id.clone(), true)];
+
+    let page = alice.feed_delivery(FeedDeliveryRequest::new("build", rev, "")).await.unwrap();
+    let delivered: Vec<(String, bool)> = page
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            FeedDeliveryChange::Post { post } => Some((post.id.clone(), post.reference)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, expect, "delivery carries the mark per post");
+    let read = alice.read_feed(FeedReadRequest::new("build").limit(3)).await.unwrap();
+    let marks: Vec<(String, bool)> = read.posts.iter().map(|p| (p.id.clone(), p.reference)).collect();
+    assert_eq!(marks, expect, "a read page carries the mark per post");
+
+    let off_with_flag = alice
+        .set_feed_state(FeedStateRequest::unsubscribe("build", rev).references_only(true))
+        .await
+        .unwrap_err();
+    assert_eq!(feed_refusal(&off_with_flag).status, 422, "true on a call that leaves the account off");
+
+    let off = alice.set_feed_state(FeedStateRequest::new("build", rev).references_only(false)).await.unwrap();
+    assert!(!off.references_only);
+    assert_eq!(off.rev, rev);
+    let head = alice.resolve_feed(FeedResolveRequest::new("build")).await.unwrap();
+    assert!(!head.feed.state.references_only, "resolve shows it off");
+    assert_eq!(head.feed.state.rev, rev, "no rev moved through any of it");
+    assert_eq!(head.feed.state.mode, FeedMode::Subscribe);
+}
