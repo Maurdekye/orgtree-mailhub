@@ -783,7 +783,7 @@ async fn b5_the_mark_follows_the_reader_on_every_path() {
         .changes
         .iter()
         .filter_map(|c| match c {
-            FeedDeliveryChange::Post { post } => Some(post.clone()),
+            FeedDeliveryChange::Post { post } => Some((**post).clone()),
             _ => None,
         })
         .collect();
