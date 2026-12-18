@@ -342,6 +342,18 @@ fn flag_of(db: &Connection, n: &str, h: &str, feed: &str) -> Result<bool> {
         .unwrap_or(false))
 }
 
+/// 5b: posts held under the flag wait for a newer post since it went off (3a).
+fn held_of(db: &Connection, n: &str, h: &str, feed: &str) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT held_through IS NOT NULL FROM feed_subs WHERE name=? AND hub=? AND feed_id=?",
+            params![n, h, feed],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
 /// 5b: the subscription's `references_only` as the hub states it (every resolve, the same
 /// `rev` included, since the flag never moves it; and hubtool's own `state` receipt).
 /// Turning it off over held posts keeps them waiting for a newer post (lead
@@ -413,7 +425,9 @@ pub fn apply(db: &Connection, n: &str, h: &str, feed: &str, me: &str, changes: &
     };
     let mut high = s.high_seq;
     let mut renamed = false;
-    let flag = flag_of(&tx, n, h, feed)?;
+    // 5b: under the flag, and while posts held under it wait for a newer one (3a), a post
+    // at the cap is stored and the oldest held non-reference is counted instead.
+    let keep_newest = flag_of(&tx, n, h, feed)? || held_of(&tx, n, h, feed)?;
     for ch in changes {
         match ch {
             FeedDeliveryChange::Post { post } => {
@@ -434,7 +448,7 @@ pub fn apply(db: &Connection, n: &str, h: &str, feed: &str, me: &str, changes: &
                     params![n, h, feed],
                     |r| r.get(0),
                 )?;
-                if pending >= MAX_PENDING && !(post.reference || flag) {
+                if pending >= MAX_PENDING && !(post.reference || keep_newest) {
                     tx.execute("UPDATE feed_subs SET overflow=overflow+1 WHERE name=? AND hub=? AND feed_id=?", params![n, h, feed])?;
                     continue;
                 }
@@ -443,6 +457,9 @@ pub fn apply(db: &Connection, n: &str, h: &str, feed: &str, me: &str, changes: &
                     // held post that isn't a reference goes into the count instead. Under
                     // the flag every post is stored this way, so the count only ever holds
                     // posts older than everything held, and a reference releases them too.
+                    // The same while held_through is set: the next post after the flag went
+                    // off over a full table is stored, so take sees it and sends the digest
+                    // (lead's review mf8159c7ad0bf).
                     tx.execute(
                         "DELETE FROM feed_digest WHERE rowid = (SELECT rowid FROM feed_digest WHERE name=?1 AND hub=?2 AND feed_id=?3
                            ORDER BY reference, seq LIMIT 1)",

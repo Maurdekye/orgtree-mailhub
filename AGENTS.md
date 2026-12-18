@@ -295,7 +295,8 @@
     post is stored that way, so the count only holds posts older than what
     waits. Turning the flag off prints nothing: `feed_subs.held_through`
     keeps the waiting posts until a newer post arrives, then all go out
-    together. A waiting post read on another device meanwhile is still shown
+    together; while it is set a post at the cap is stored the same way as
+    under the flag, or a full table would never send it. A waiting post read on another device meanwhile is still shown
     (as without the flag). `feed_listen::ensure_columns` adds the new columns
     to a store made before 5b, on every open.
   [decided: user 2026-12-18 via the feeds lead (K56, the addendum; the
