@@ -168,9 +168,10 @@ async fn every_returned_post_says_reference_to_its_reader() {
     let page = subscribed(&hub, &carol, "mk", json!({ "unread_only": false })).await;
     assert_eq!(marked(&page, "posts"), Vec::<String>::new());
     let dave = register(&hub, "dave").await;
-    let d1 = post_reply(&hub, &dave, "mk", "hm", &c2).await;
-    // a send's returned posts
-    let r = feed_post(&hub, &carol, "/api/feeds/send", json!({ "feed_id": "mk", "op": op(), "body": "ok", "return_unread": true })).await;
+    let d1 = post_reply(&hub, &dave, "mk", "hm", &b1).await;
+    // a send's returned posts (only a sender that isn't subscribed gets
+    // them: bob, who has read everything before d1)
+    let r = feed_post(&hub, &bob, "/api/feeds/send", json!({ "feed_id": "mk", "op": op(), "body": "ok", "return_unread": true })).await;
     assert_eq!(r.code(), 200, "{}", r.text());
     assert_eq!(marked(&r.json(), "posts"), vec![d1.clone()]);
     let _ = (c2, a2);
