@@ -265,6 +265,45 @@
   hubtool/src/{schema.sql,tools.json}; hubtool/tests/{feed_cli.rs,
   support/feed_scenarios.rs}; client/tests/hubtool_real_hub.rs]
 
+- 2026-12-18: Feeds 5b, "only mentions and replies notify me", in the client
+  crate and hubtool (feature `feed_references`; the team's
+  `5b-contract-addendum.md` revision 1, K56).
+  - The crate carries the addendum's additions and nothing more:
+    `FeedPost.reference`, `Feed.state.references_only` and the flag in the
+    `state` receipt (all `bool`, absent is false, never written when false),
+    `FeedStateRequest::references_only` (alone a valid `state` call) and
+    `Capabilities.feed_references`. A `state` request with the flag goes to a
+    hub without `feed_references` NEVER: `set_feed_state` refuses it locally
+    (`UnsupportedFeature`), the other inputs still go. The crate has no
+    mention rule.
+  - The mock gets no mention rule either: a test says which post is a
+    reference for which reader (`MockHub::mark_feed_reference`), so it can't
+    drift from the hub's (K57). Its `state` follows addendum section 4 (the
+    flag never moves `rev`; `true` only when the account ends up
+    subscribed; `false` while off changes nothing; cleared at unsubscribe and
+    at a new subscription; K48's edge subscribe keeps it; the `state` hint
+    only on a change).
+  - hubtool: `feed state --references-only true|false` (MCP `references_only`).
+    The listener takes the flag from every resolve (the same-`rev` path too)
+    and from its own `state` receipt (`feed_subs.references_only`). Under it
+    (lead m73243621b835): a post that isn't a reference waits in
+    `feed_digest` and prints nothing; a reference (`feed_digest.reference`)
+    sends today's digest, same format and bounds, with every waiting post up
+    to the newest reference, and later posts keep waiting. No `read` call.
+    At the pending cap a reference is always stored and the oldest waiting
+    post that isn't a reference goes into the count; under the flag every new
+    post is stored that way, so the count only holds posts older than what
+    waits. Turning the flag off prints nothing: `feed_subs.held_through`
+    keeps the waiting posts until a newer post arrives, then all go out
+    together. A waiting post read on another device meanwhile is still shown
+    (as without the flag). `feed_listen::ensure_columns` adds the new columns
+    to a store made before 5b, on every open.
+  [decided: user 2026-12-18 via the feeds lead (K56, the addendum; the
+  listener's rulings 1a, 2a, 3a in m73243621b835); verified:
+  client/src/{types/feeds,feed_api,capabilities,mock,mock/feeds}.rs,
+  hubtool/src/{feeds,feed_listen,store}.rs, hubtool/src/{schema.sql,tools.json};
+  client/tests/{feeds_wire,unit_feeds}.rs, hubtool/tests/feed_cli.rs]
+
 - 2026-12-15: Shareable `.mailhub-invite` files (2.10.1, zero wire/schema change;
   docs/v2-additions.md "Secure hubs", docs/OPERATIONS.md). `orgtree-mailhub
   invite create` writes a `.mailhub-invite` JSON file (`format:
