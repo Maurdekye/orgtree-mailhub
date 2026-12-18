@@ -210,6 +210,15 @@
     `page::replay`); only limit 0 keeps its own receipt (`replay_zero`).
     Push: `device_push.feeds` opt-in; UnifiedPush queued only at fan-out (K25); Web Push rechecks at
     dispatch through `feed_push_marks`.
+  - 5b pushes (2026-12-18): under `feed_accounts.references_only` only a
+    reference is pushed: the fan-out asks `reference::sql` once per pass
+    (references-only subscribers x the batch's new posts) and the Web Push
+    check before the send adds the same fragment, reading the flag live.
+    "Own" is slug AND owner in both (never the slug alone). When the flag
+    goes off, `state` calls `fanout::raise_marks_to_head` under the head
+    lock: insert-or-raise, never a plain UPDATE (a post committed just
+    before the change may not have fanned out yet, so its device may have
+    no mark). `app_badge` stays the unread mail count.
   [decided: user 2026-12-17 via the feeds docket (contract A2-A6,
   clarifications K4-K6, K16, K25, K26, K28, K29); verified:
   hub/src/feeds/{news,fanout}.rs, hub/src/api/feeds/{subscribe,state,

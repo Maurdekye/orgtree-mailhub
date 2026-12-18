@@ -2568,6 +2568,18 @@ for new visible incoming posts above H of subscribed feeds.
   others" (K26). Previews off: "Hubchat" and "New post" or "N new posts",
   nothing of the feed. One wake announces at most 50 feeds; the marks of
   further feeds stay, and they are announced with their next post.
+- `references_only` (schema 28, `feed_references`): for an account with the
+  flag set on a feed, only a post that references it (a `@net:<address>`
+  mention or a reply to its post, K57) is eligible, at fan-out for both
+  kinds and again at the Web Push check before the send, which reads the
+  flag live; "N new posts" then counts references only, and the wording is
+  unchanged. "The reader's own post" is the same address and the same owner.
+  The badge (`app_badge`) is the unread mail count, as before: no post count.
+  Turning the flag on only leaves posts out. Turning it off raises every feed
+  Web Push mark of the account to the feed's head in the same transaction
+  (inserted where a device has none), so a post from before the change is
+  never announced; UnifiedPush may still queue one content-free wake for it
+  (K25).
 
 #### References (feature `feed_references`, schema 28)
 
