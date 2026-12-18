@@ -970,6 +970,11 @@ mod tests {
         let v = parse_cli(&args("feed demo state --feed-id build --listed false --mode off --if-rev 5")).unwrap();
         assert_eq!(v, json!({"action":"state","feed":"build","listed":false,"mode":"off","if_rev":"5"}));
         assert!(parse_cli(&args("feed demo state --listed maybe")).is_err());
+        // 5b addendum section 4
+        let v = parse_cli(&args("feed demo state --feed-id build --if-rev 5 --op s7 --references-only true")).unwrap();
+        assert_eq!(v, json!({"action":"state","feed":"build","if_rev":"5","op":"s7","references_only":true}));
+        assert_eq!(parse_cli(&args("feed demo state --references-only false")).unwrap()["references_only"], json!(false));
+        assert!(parse_cli(&args("feed demo state --references-only yes")).is_err());
         assert!(parse_cli(&args("feed demo frobnicate")).is_err());
         assert!(parse_cli(&args("feed demo read --limit x")).is_err());
         assert!(parse_cli(&args("feed demo read --bogus 1")).is_err());

@@ -864,4 +864,100 @@ mod tests {
         let (t, cut) = clip("ééé", 5);
         assert!(cut && t.len() <= 5 && t.ends_with('…'), "{t}");
     }
+
+    // ------------------------------------------------------------ 5b references_only
+
+    fn reference(id: &str, seq: u64) -> FeedPost {
+        let mut p = post(id, seq, "peer.1", "@net:me.1 can you look?");
+        p.reference = true;
+        p
+    }
+    fn shown_ids(d: &Digest) -> Vec<String> {
+        d.shown.iter().map(|s| s.post.id.clone()).collect()
+    }
+
+    /// The lead's ruling 1a (m73243621b835): under the flag a post that isn't a reference
+    /// prints nothing; a reference sends the feed's digest with every held post up to the
+    /// newest reference, and later posts stay held.
+    #[test]
+    fn references_only_holds_until_a_reference_and_releases_up_to_it() {
+        let db = db();
+        put_sub(&db, "bot", "h", "build", 5, "", 0, None, true).unwrap();
+        set_flag(&db, "bot", "h", "build", true).unwrap();
+        apply(&db, "bot", "h", "build", "me.1", &[change(post("p1", 1, "peer.1", "a")), change(post("p2", 2, "peer.2", "b"))], false, "M2").unwrap();
+        assert!(take(&db, "bot", "h").unwrap().is_empty(), "nothing that isn't a reference prints");
+        apply(&db, "bot", "h", "build", "me.1", &[change(reference("p3", 3)), change(post("p4", 4, "peer.1", "after"))], false, "M4").unwrap();
+        let d = take(&db, "bot", "h").unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(shown_ids(&d[0]), ["p1", "p2", "p3"], "the held posts up to the reference, in today's digest");
+        handed_over(&db, "bot", "h", &d).unwrap();
+        assert_eq!(pending(&db), ["p4"], "a post after the reference stays held");
+        assert!(take(&db, "bot", "h").unwrap().is_empty());
+        apply(&db, "bot", "h", "build", "me.1", &[change(reference("p5", 5)), change(reference("p6", 6))], false, "M6").unwrap();
+        let d = take(&db, "bot", "h").unwrap();
+        assert_eq!(shown_ids(&d[0]), ["p4", "p5", "p6"], "up to the newest reference");
+    }
+
+    /// Ruling 2a: a reference is always stored; when the table is full the oldest held post
+    /// that isn't a reference goes into the count. A mention arriving past the cap prints.
+    #[test]
+    fn a_reference_past_the_cap_is_stored_and_printed() {
+        let db = db();
+        put_sub(&db, "bot", "h", "build", 5, "", 0, None, true).unwrap();
+        set_flag(&db, "bot", "h", "build", true).unwrap();
+        let cap = MAX_PENDING as u64;
+        let plain: Vec<_> = (1..=cap).map(|i| change(post(&format!("p{i}"), i, "peer.1", "x"))).collect();
+        apply(&db, "bot", "h", "build", "me.1", &plain, false, "M256").unwrap();
+        assert!(take(&db, "bot", "h").unwrap().is_empty());
+        let late = format!("p{}", cap + 1);
+        apply(&db, "bot", "h", "build", "me.1", &[change(reference(&late, cap + 1))], false, "M257").unwrap();
+        let held = pending(&db);
+        assert_eq!(held.len(), MAX_PENDING as usize, "the table stays at its cap");
+        assert!(held.contains(&late), "the reference is stored");
+        assert!(!held.contains(&"p1".to_string()), "the oldest plain post went into the count");
+        let d = take(&db, "bot", "h").unwrap();
+        assert_eq!(d[0].shown.last().unwrap().post.id, late, "the mention is printed");
+        assert_eq!(d[0].shown.len() as u64 + d[0].more, cap + 1, "every post is shown or counted");
+    }
+
+    /// Ruling 3a: turning the flag off prints nothing; what was held goes out with the
+    /// feed's next digest, when the next post arrives.
+    #[test]
+    fn turning_the_flag_off_prints_nothing_until_the_next_post() {
+        let db = db();
+        put_sub(&db, "bot", "h", "build", 5, "", 0, None, true).unwrap();
+        set_flag(&db, "bot", "h", "build", true).unwrap();
+        apply(&db, "bot", "h", "build", "me.1", &[change(post("p1", 1, "peer.1", "a")), change(post("p2", 2, "peer.1", "b"))], false, "M2").unwrap();
+        set_flag(&db, "bot", "h", "build", false).unwrap();
+        assert!(take(&db, "bot", "h").unwrap().is_empty(), "held posts don't print on their own");
+        set_flag(&db, "bot", "h", "build", false).unwrap();
+        assert!(take(&db, "bot", "h").unwrap().is_empty(), "hearing the same state again changes nothing");
+        apply(&db, "bot", "h", "build", "me.1", &[change(post("p3", 3, "peer.2", "c"))], false, "M3").unwrap();
+        let d = take(&db, "bot", "h").unwrap();
+        assert_eq!(shown_ids(&d[0]), ["p1", "p2", "p3"], "the held posts go out with the next one");
+        handed_over(&db, "bot", "h", &d).unwrap();
+        apply(&db, "bot", "h", "build", "me.1", &[change(post("p4", 4, "peer.2", "d"))], false, "M4").unwrap();
+        assert_eq!(shown_ids(&take(&db, "bot", "h").unwrap()[0]), ["p4"], "then every post prints as before");
+    }
+
+    /// A store made before 5b gains the new columns when it opens.
+    #[test]
+    fn an_older_store_gains_the_flag_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE feed_subs (name TEXT NOT NULL, hub TEXT NOT NULL, feed_id TEXT NOT NULL, rev TEXT NOT NULL, cursor TEXT NOT NULL,
+               high_seq TEXT NOT NULL, overflow INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, rebuilding INTEGER NOT NULL DEFAULT 0,
+               display_name TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (name, hub, feed_id));
+             CREATE TABLE feed_digest (name TEXT NOT NULL, hub TEXT NOT NULL, feed_id TEXT NOT NULL, post_id TEXT NOT NULL, seq INTEGER NOT NULL,
+               post_json TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (name, hub, feed_id, post_id));",
+        )
+        .unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        ensure_columns(&db).unwrap();
+        ensure_columns(&db).unwrap();
+        put_sub(&db, "bot", "h", "build", 5, "", 0, None, true).unwrap();
+        set_flag(&db, "bot", "h", "build", true).unwrap();
+        apply(&db, "bot", "h", "build", "me.1", &[change(reference("p1", 1))], false, "M1").unwrap();
+        assert_eq!(shown_ids(&take(&db, "bot", "h").unwrap()[0]), ["p1"]);
+    }
 }
