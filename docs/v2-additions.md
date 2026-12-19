@@ -2663,7 +2663,9 @@ POST /api/feeds/delivery {"hub_id", "slug"?, "feed_id", "view": true, "cursor", 
 - **A fetched cursor is quiet:** the cursor of a page with `more: false` is
   the position `feeds_view` compares with, also when every change on the page
   was filtered out for the reader (the page is then empty and its cursor the
-  later one), so naming it parks until the feed changes again.
+  later one), and when change rows above the reader's cursor were removed
+  with expired posts (the cursor of a last page is the feed's position), so
+  naming it parks until the feed changes again.
 - **Who views is never known:** the hub keeps the parked requests that name a
   feed in memory only, each entry tied to its request (answered, replaced on
   the stream, the connection closed, refused, shut down). Nothing is stored,

@@ -19,9 +19,13 @@
     having seen the wake. A bad cursor is a `scope` entry, never an error of
     the request.
   - A FETCHED CURSOR IS QUIET: `delivery`'s `live_page` moves its cursor
-    over changes it filters out for the reader; keep it so, or a client
-    naming that cursor loops and the stream's request limit closes the
-    stream that carries mail.
+    over changes it filters out for the reader, and in view mode a last
+    page ends at `feeds.change_seq` as read before its rows (post expiry
+    deletes change rows without moving `change_seq` or `changes_floor`);
+    keep both, or a client naming that cursor loops and the stream's
+    request limit closes the stream that carries mail.
+  - View mode is never traced (`view_delivery` has no `instrument`; plain
+    delivery's span is `plain`, named "delivery").
   [decided: user 2026-12-19 08:37:32Z via the feeds lead (feed-view-addendum
   revision 2, K66); verified: hub/src/feeds/{viewers,view}.rs,
   hub/src/api/sync.rs, hub/src/api/feeds/delivery.rs, hub/src/feeds/fanout.rs,
