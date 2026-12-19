@@ -1,5 +1,23 @@
 # Mail hub development invariants
 
+- 2026-12-19: A 500's cause in a test. The hub answers every internal error
+  with the fixed body "Internal Server Error" and writes the cause only as a
+  `tracing::error!` event. `support::Call::send` runs each request under its
+  own subscriber (`ErrorTee`, `with_subscriber`: that one request only, so
+  tests side by side never see each other's errors) that keeps the ERROR
+  events and hands everything on to the caller's default subscriber. For a
+  500, `Resp::hub_error` holds them and `Resp::text()` prints them after the
+  body; `Resp::body` stays the hub's bytes, and every other status is
+  unchanged. So assert with `r.text()` in the message. Not caught: an error
+  logged in a task the request spawned, and any request served over a real
+  socket (`mailhub::server`, as some hub test files and the client crate's
+  real-hub tests do). The tee asks the caller's subscriber once per event
+  (a per-layer filter, as in tests/typing_load.rs, counts its passes). The
+  support is also compiled by `client/tests/feeds_real_hub.rs` and
+  `client/tests/hubtool_real_hub.rs` (`#[path]`, the client crate's
+  dependencies): check them after a change to it. [verified:
+  hub/tests/support/mod.rs, hub/tests/hub_error_text.rs; Orgtree docket
+  mail-hub-tests-a-failing-test-shows-the-hub-s-er]
 - 2026-12-18: Feed references (5b; feature `feed_references`, schema 28,
   migration 0028; docs/v2-additions.md "References"; the feeds design's
   5b-contract-addendum.md revision 1, K56, K57; names in the feeds team's
