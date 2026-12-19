@@ -350,6 +350,42 @@ async fn view_delivery_serves_a_reader_who_is_not_subscribed_and_marks_nothing()
     println!("  ok  a cursor below the change log's floor is reset, more: false");
 }
 
+/// Post expiry deletes the change rows of expired posts and moves neither
+/// `change_seq` nor `changes_floor`: the last page's cursor is still the
+/// feed's position, so it stays quiet (review of 8c3e324).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetched_cursor_is_quiet_after_the_changes_above_it_expired() {
+    // the harness runs with HUB_RETENTION_DAYS=30
+    let (_pg, url, hub) = feed_hub("fvexpire", &[]).await;
+    let sql = sql_client(&url).await;
+    let alice = register(&hub, "alice").await;
+    let bob = register(&hub, "bob").await;
+    let p1 = s(&post_text(&hub, &alice, "build", "old").await["post_id"]);
+    post_text(&hub, &alice, "build", "kept").await;
+    let cur = changes_cursor(&hub, &bob, "build").await;
+    let mail = mail_cursor(&hub, &bob, "desk").await;
+    // the feed's newest change: a reaction to the post that expires
+    let r = feed_post(&hub, &alice, "/api/feeds/reactions", json!({ "feed_id": "build", "post_id": p1, "action": "add", "emoji": "👍", "op": op() })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    sql.execute("UPDATE feed_posts SET at = now() - interval '31 days' WHERE id = $1", &[&p1]).await.unwrap();
+    mailhub::sweep::run_once(&hub).await.expect("the sweep");
+    let gone: i64 = sql
+        .query_one("SELECT count(*) FROM feed_changes c JOIN feeds f ON f.n = c.feed_n WHERE f.slug = 'build' AND c.post_seq = 1", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(gone, 0, "the expired post's change rows are gone");
+
+    let (r, _) = sync_view(&hub, &bob, &mail, json!({ "build": cur }), 5.0).await;
+    assert_eq!(r.json()["feeds_view"], dirty("build"), "the position moved: {}", r.text());
+    let (changes, after) = view_fetch(&hub, &bob, "build", &cur).await;
+    assert!(changes.is_empty(), "nothing above the cursor is left: {changes:?}");
+    let (r, took) = sync_view(&hub, &bob, &mail, json!({ "build": after }), 1.5).await;
+    assert!(r.json().get("feeds_view").is_none(), "the last page's cursor is the feed's position: {}", r.text());
+    assert!(took >= Duration::from_millis(1400), "it parked: {took:?}");
+    println!("  ok  after the changes above a cursor expired, the fetched cursor is quiet");
+}
+
 // ------------------------------------------------------------------ V4
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
