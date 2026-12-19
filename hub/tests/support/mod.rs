@@ -271,6 +271,11 @@ pub struct Resp {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// For a 500 only: the hub's error events (`tracing::error!`) of this one
+    /// request, which its fixed body "Internal Server Error" doesn't say.
+    /// `text()` adds it; `body` stays the hub's bytes. None for every other
+    /// status.
+    pub hub_error: Option<String>,
 }
 
 impl Resp {
@@ -278,8 +283,13 @@ impl Resp {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
 
+    /// The body as text; for a 500, the hub's error for this request after it.
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+        let body = String::from_utf8_lossy(&self.body).into_owned();
+        match &self.hub_error {
+            Some(e) => format!("{body}\n[the hub's error for this request: {e}]"),
+            None => body,
+        }
     }
 
     pub fn code(&self) -> u16 {
@@ -359,11 +369,122 @@ impl<'a> Call<'a> {
             (None, None) => Body::empty(),
         };
         let req = b.body(body).unwrap();
-        let resp = if self.public { api::dispatch_public(hub.clone(), req).await } else { api::dispatch(hub.clone(), req).await };
-        let (parts, body) = resp.into_parts();
-        let body = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
-        Resp { status: parts.status, headers: parts.headers, body }
+        let public = self.public;
+        let (tee, errors) = ErrorTee::around_current();
+        let (parts, body) = tracing::instrument::WithSubscriber::with_subscriber(
+            async move {
+                let resp = if public { api::dispatch_public(hub.clone(), req).await } else { api::dispatch(hub.clone(), req).await };
+                let (parts, body) = resp.into_parts();
+                (parts, body.collect().await.map(|c| c.to_bytes()).unwrap_or_default())
+            },
+            tee,
+        )
+        .await;
+        let hub_error = if parts.status == StatusCode::INTERNAL_SERVER_ERROR {
+            let e = errors.lock().unwrap();
+            (!e.is_empty()).then(|| e.join("; "))
+        } else {
+            None
+        };
+        Resp { status: parts.status, headers: parts.headers, body, hub_error }
     }
+}
+
+/// The subscriber one `Call` runs under, only while its request is polled
+/// (`with_subscriber`, so per request: a test file's tests run side by side in
+/// one process, and other requests are polled outside it). It keeps the text
+/// of every ERROR event (the hub writes an internal error's cause only as
+/// one) and hands everything to the subscriber that was the default where the
+/// call was made, so a test's own subscriber (tests/hub_suite.rs records the
+/// hub's SQL log) still hears the hub.
+struct ErrorTee {
+    inner: tracing::Dispatch,
+    errors: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ErrorTee {
+    fn around_current() -> (tracing::Dispatch, Arc<std::sync::Mutex<Vec<String>>>) {
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = tracing::dispatcher::get_default(|d| d.clone());
+        (tracing::Dispatch::new(ErrorTee { inner, errors: errors.clone() }), errors)
+    }
+}
+
+/// An event's message, then its other fields as `name=value`.
+struct EventText(String);
+
+impl EventText {
+    fn push(&mut self, field: &tracing::field::Field, value: &str) {
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        if field.name() != "message" {
+            self.0.push_str(field.name());
+            self.0.push('=');
+        }
+        self.0.push_str(value);
+    }
+}
+
+impl tracing::field::Visit for EventText {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.push(field, value);
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.push(field, &format!("{value:?}"));
+    }
+}
+
+impl tracing::Subscriber for ErrorTee {
+    fn register_callsite(&self, meta: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        // decided per call in `enabled`: other requests run under other tees
+        let _ = self.inner.register_callsite(meta);
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        (meta.is_event() && *meta.level() == tracing::Level::ERROR) || self.inner.enabled(meta)
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        None
+    }
+    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        self.inner.new_span(attrs)
+    }
+    fn record(&self, span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        self.inner.record(span, values)
+    }
+    fn record_follows_from(&self, span: &tracing::span::Id, follows: &tracing::span::Id) {
+        self.inner.record_follows_from(span, follows)
+    }
+    fn event(&self, event: &tracing::Event<'_>) {
+        let is_error = *event.metadata().level() == tracing::Level::ERROR;
+        if is_error {
+            let mut text = EventText(String::new());
+            event.record(&mut text);
+            self.errors.lock().unwrap().push(text.0);
+        }
+        // ask the inner subscriber ONCE per event: `enabled` already asked it
+        // about every other event, and a per-layer filter (tests/typing_load.rs)
+        // opens one filter pass per `enabled` that only one `event` closes
+        if !is_error || self.inner.enabled(event.metadata()) {
+            self.inner.event(event);
+        }
+    }
+    fn enter(&self, span: &tracing::span::Id) {
+        self.inner.enter(span)
+    }
+    fn exit(&self, span: &tracing::span::Id) {
+        self.inner.exit(span)
+    }
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        self.inner.clone_span(id)
+    }
+    fn try_close(&self, id: tracing::span::Id) -> bool {
+        self.inner.try_close(id)
+    }
+    // `current_span` keeps its default (unknown): its type lives in
+    // tracing-core, which isn't a dependency, and the hub never asks for it
+    // (no `Span::current` in hub/src)
 }
 
 pub fn pair(slug: &str, secret: &str) -> String {

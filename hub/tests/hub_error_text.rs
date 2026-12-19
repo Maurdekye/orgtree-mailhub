@@ -106,6 +106,12 @@ async fn other_replies_are_unchanged_and_the_callers_subscriber_still_hears_the_
     let before = *heard.lock().unwrap();
     let r = register_raw(&hub, "[]").await;
     assert_eq!(r.code(), 500, "{}", r.text());
+    // This also fails WITHOUT the support's tee (the red commit dd007a6), for
+    // a reason of tracing-core's, not the support's: with exactly one
+    // dispatcher registered, a callsite's interest is fixed by the default of
+    // the first thread that hits it (callsite.rs, `Rebuilder::JustOne`), and
+    // the other test's thread has none, so it becomes "never" for everyone.
+    // Each `Call::send` registers a new dispatcher, which rebuilds it.
     assert_eq!(*heard.lock().unwrap(), before + 1, "the caller's subscriber heard the hub's error event");
     println!("  ok  the caller's own subscriber still hears the hub's error event");
     let _ = std::fs::remove_dir_all(&data);
