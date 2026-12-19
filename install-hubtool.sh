@@ -23,7 +23,7 @@ set -eu
 
 # The hubtool release this Mail hub release installs: the version in
 # hubtool/Cargo.toml (tools/hubtool-assets.py --check keeps them equal).
-HUBTOOL_TAG=hubtool-v1.0.1
+HUBTOOL_TAG=hubtool-v1.1.0
 
 main() {
     base=${HUBTOOL_BASE_URL:-https://github.com/Maurdekye/orgtree-mailhub/releases/download/$HUBTOOL_TAG}
