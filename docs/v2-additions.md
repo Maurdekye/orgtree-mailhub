@@ -2623,6 +2623,55 @@ clarifications K56 and K57). The hub marks; it doesn't filter: delivery,
   at fan-out, Web Push again before the send); turning it off never alerts
   for a post that arrived before the change.
 
+#### Viewing room (feature `feed_view`)
+
+An open feed window follows the hub whether or not the account subscribes
+(the feeds design's feed-view addendum, revision 2; clarification K66). It
+rides the `sync` the client already keeps parked; `poll` doesn't change. No
+schema change.
+
+```
+POST /api/sync {..., "feeds_view": {"<feed_id>": "<change cursor>", ...}}
+→ 200 {..., "feeds_view": [{"feed_id", "type": "dirty" | "gone" | "missing" | "scope"}]}
+POST /api/feeds/delivery {"hub_id", "slug"?, "feed_id", "view": true, "cursor", "limit"?}
+→ 200 the live page of Delivery
+```
+
+- **`feeds_view`** names 1 to 8 feeds with the live change cursor the caller
+  holds for each (`resolve`'s `changes`, or the last view page's `cursor`).
+  Absent, `null` or `{}` name nothing, and the request is as before. More than
+  8, a key that isn't a feed id, a value that isn't a string, or anything but
+  an object is 422. The same over HTTP and the stream.
+- **The answer** carries `feeds_view` only when a named feed has something to
+  say: `dirty` (its change position is past the cursor's), `gone` (removed by
+  the operator), `missing` (no such feed), `scope` (the cursor doesn't decode,
+  isn't this account's for this feed and subscription epoch, or is past the
+  feed's position). A cursor that can't be used is an entry, never an error
+  of the request: its mail is intact. A parked request answers as soon as one
+  named feed has an entry, and an answer made for another reason carries the
+  entries of that moment.
+- **The check is by position**, at every check of a parked request, so a
+  request sent after a gap answers at once and a missed wake only delays. A
+  change to a named feed wakes the request (another process's change, the
+  operator's removal, when the fan-out worker hears its notification).
+- **`view: true`** serves the live pages to any reader of the feed,
+  subscribed or not, filtered per reader as Delivery. `cursor` is required and
+  not empty, `rev` must be absent (both 422); another account's, feed's or
+  subscription epoch's cursor is 409 `scope`. A cursor below the compacted log
+  answers `{"changes": [], "cursor": "", "more": false, "reset": true,
+  "truncated": false}`: there is no rebuild in view mode. It marks nothing.
+- **A fetched cursor is quiet:** the cursor of a page with `more: false` is
+  the position `feeds_view` compares with, also when every change on the page
+  was filtered out for the reader (the page is then empty and its cursor the
+  later one), so naming it parks until the feed changes again.
+- **Who views is never known:** the hub keeps the parked requests that name a
+  feed in memory only, each entry tied to its request (answered, replaced on
+  the stream, the connection closed, refused, shut down). Nothing is stored,
+  logged with a feed's name, counted in an answer or shown on the operator's
+  page.
+- `feeds_view` has no client-kind gate, as `sync`'s `feeds` has none: any
+  authenticated caller of `sync` may name feeds.
+
 #### Older apps and hubs
 
 A 2.11 hub with an older app: nothing changes, no feed and no stray message
@@ -2631,4 +2680,6 @@ why. Schema 27 is additive and one-way: a 2.10 hub refuses a database at 27.
 Schema 28 (references) is additive too: an older client ignores `reference`
 and `references_only` and never sets the flag; a client offers the flag only
 on a hub that lists `feed_references`, where an older hub would refuse the
-key with 422.
+key with 422. A client sends `feeds_view` and `view` only to a hub that lists
+`feed_view`: an older hub ignores `feeds_view` on `sync` and refuses `view` on
+`delivery` with 422.

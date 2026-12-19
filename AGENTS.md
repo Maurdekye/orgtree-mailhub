@@ -1,5 +1,31 @@
 # Mail hub development invariants
 
+- 2026-12-19: The viewing room (feature `feed_view`, 2.11.0, no schema
+  change; docs/v2-additions.md "Viewing room"; the feeds design's
+  feed-view-addendum.md revision 2, K66). A parked `sync` names open feeds
+  in `feeds_view`; `delivery` with `view: true` serves any reader.
+  - WAKES: every path that records a feed change calls
+    `feeds::viewers::changed(hub, n)` after its commit, never
+    `hub.feed_fanout.notify_one()` alone (it wakes the viewers of feed `n`
+    and the fan-out worker). Another process's `pg_notify` reaches the
+    viewers through the fan-out worker's LISTEN. A new change path must use
+    `changed`, or open windows go stale until their `wait` ends.
+  - VIEWERS ARE MEMORY ONLY: a `viewers::Watch` owned by `sync_core`'s
+    future, made before the first check and removed by its `Drop`. Never
+    store, log (keep `view` in `sync_check`'s `instrument(skip)`), count in
+    an answer or show who views a feed.
+  - The check is by POSITION (`feeds.change_seq` against the cursor's seq,
+    `feeds::view::check`, one statement for all the named feeds), never by
+    having seen the wake. A bad cursor is a `scope` entry, never an error of
+    the request.
+  - A FETCHED CURSOR IS QUIET: `delivery`'s `live_page` moves its cursor
+    over changes it filters out for the reader; keep it so, or a client
+    naming that cursor loops and the stream's request limit closes the
+    stream that carries mail.
+  [decided: user 2026-12-19 08:37:32Z via the feeds lead (feed-view-addendum
+  revision 2, K66); verified: hub/src/feeds/{viewers,view}.rs,
+  hub/src/api/sync.rs, hub/src/api/feeds/delivery.rs, hub/src/feeds/fanout.rs,
+  hub/tests/feeds_view.rs]
 - 2026-12-19: A 500's cause in a test. The hub answers every internal error
   with the fixed body "Internal Server Error" and writes the cause only as a
   `tracing::error!` event. `support::Call::send` runs each request under its
