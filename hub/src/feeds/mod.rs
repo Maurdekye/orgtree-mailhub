@@ -35,6 +35,7 @@ pub mod posts;
 pub mod reactions;
 pub mod reference;
 pub mod store;
+pub mod viewers;
 pub mod visibility;
 
 use deadpool_postgres::GenericClient;

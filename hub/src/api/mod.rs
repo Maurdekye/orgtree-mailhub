@@ -94,6 +94,9 @@ pub struct Hub {
     /// wakes the feed fan-out worker after a commit that recorded a feed
     /// change (v2.11.0; `crate::feeds::fanout`)
     pub feed_fanout: Arc<tokio::sync::Notify>,
+    /// the parked syncs that name a feed in `feeds_view`, in memory only
+    /// (`feed_view`; `crate::feeds::viewers`)
+    pub feed_viewers: Arc<crate::feeds::viewers::Viewers>,
 }
 
 pub type Resp = Response<Body>;
