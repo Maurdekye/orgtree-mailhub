@@ -1,6 +1,6 @@
 # `orgtree-mailhub-client` (`mailhub_client`)
 
-Structured, zero-app-state Rust client library for the **Orgtree Mail hub** protocol (`1.x`–`2.10.x`).
+Structured, zero-app-state Rust client library for the **Orgtree Mail hub** protocol (`1.x`–`2.11.x`).
 
 - **Cross-target:** Windows, macOS, Linux, Android (`aarch64-linux-android`), and browsers (`wasm32-unknown-unknown` via browser `fetch` + `WebSocket`).
 - **Client features:** `/healthz` capability cache + clock offset, secure hub tokens and invite redemption, symmetric `ClientKind` (`person`, `agent/*`, `agent/org/*`, `system/*`, custom), WebSocket `/api/stream` carrier with automatic HTTP long-poll fallback, `SyncSession`, first-class multiplexed `PollSession` + `ack`, `ConnectorRunner` with crash-safe cursor checkpointing, `cancel_send`, threads + `thread_pictures`, feeds (Mail hub 2.11.0: posts, reads and marks, subscriptions with delivery and feed news, files, long bodies, name, picture, reactions; `feed_references`: the reference mark on posts and `references_only`), 8 MiB resumable uploads, `Range`/`If-Range` resumable downloads with EOF rewind protection, receipts (`delivered`/`read`/`seen`), presence/status/typing, profile LWW + pictures, blocks/lockdown, and structured typed `Refusal` errors.
