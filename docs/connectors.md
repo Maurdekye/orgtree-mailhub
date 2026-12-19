@@ -6,7 +6,7 @@
 
 ## 1. Adding the Dependency
 
-The crate lives in `client/` inside the `orgtree-mailhub` repository (package version `0.1.0`). Depend on it via a pinned Git tag (no hosted registry required):
+The crate lives in `client/` inside the `orgtree-mailhub` repository (package version `0.2.0`). Depend on it via a pinned Git tag (no hosted registry required):
 
 ```toml
 [dependencies]
