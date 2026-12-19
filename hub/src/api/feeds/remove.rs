@@ -107,7 +107,7 @@ pub async fn remove(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     ops::keep(&tx, &me, &op, ROUTE, &feed.slug, &args, &receipt, now).await?;
     tx.commit().await?;
     files::unlink(&hub.cfg.blob_dir(), &reclaimed).await;
-    hub.feed_fanout.notify_one();
+    crate::feeds::viewers::changed(hub, feed.n);
     admission::seen(hub, &me).await?;
     ok(with_duplicate(receipt, false))
 }

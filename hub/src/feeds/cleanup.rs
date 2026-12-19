@@ -229,7 +229,7 @@ async fn remove_empty(hub: &Hub, dir: &std::path::Path, cut: DateTime<Utc>, now:
         tx.commit().await?;
         files::unlink(dir, &gone.files).await;
         hub.presence.wake(gone.wake.iter().map(String::as_str));
-        hub.feed_fanout.notify_one();
+        crate::feeds::viewers::changed(hub, n);
         crate::log::line(&json!({ "ts": clock::iso(now), "feed_removed": slug, "reason": CLEANUP_REASON }));
     }
     Ok(())

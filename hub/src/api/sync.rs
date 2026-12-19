@@ -484,6 +484,9 @@ struct Batch {
     /// the feed news after the caller's feed news cursor (v2.11.0), for a
     /// caller that asked
     feeds: Option<crate::feeds::news::News>,
+    /// `feed_view`: the entries of the feeds the caller has open
+    /// (`feeds_view`) that have something to say; empty for none
+    view: Vec<Value>,
 }
 
 impl Batch {
@@ -496,6 +499,7 @@ impl Batch {
             || self.threads.as_ref().is_some_and(|t| t.any())
             || self.reactions.as_ref().is_some_and(|r| r.any())
             || self.feeds.as_ref().is_some_and(|f| f.any())
+            || !self.view.is_empty()
     }
 }
 
@@ -503,7 +507,9 @@ impl Batch {
 /// asked (`threads_after`, `reactions_after`) the thread and reaction news
 /// after those cursors, verified against the owner fingerprint established at
 /// authentication.
-#[tracing::instrument(level = "debug", skip(hub, viewer_fp))]
+// `view` is never logged: who has which feed open stays unknown (feed_view, V4)
+#[tracing::instrument(level = "debug", skip(hub, viewer_fp, view))]
+#[allow(clippy::too_many_arguments)]
 async fn sync_check(
     hub: &Hub,
     slug: &str,
@@ -512,6 +518,7 @@ async fn sync_check(
     threads_after: Option<i64>,
     reactions_after: Option<i64>,
     feeds_after: Option<&crate::feeds::news::Cursor>,
+    view: Option<&crate::feeds::view::Named>,
     client_kinds: bool,
 ) -> ApiResult<Batch> {
     let c = hub.db.get().await?;
@@ -653,7 +660,15 @@ async fn sync_check(
         Some(after) => Some(crate::feeds::news::news(&c, slug, viewer_fp, after).await?),
         None => None,
     };
-    Ok(Batch { changes, roster, removed, to, more: more_mail || more_roster, reset, key_version, threads, reactions, feeds })
+    // feed_view: and the open feeds' positions, by position (V2)
+    let view = match view {
+        Some(named) => {
+            let me = crate::feeds::admission::Account { slug: slug.to_string(), fp: viewer_fp.to_string() };
+            crate::feeds::view::check(&c, &hub.hub_id, &me, named).await?
+        }
+        None => Vec::new(),
+    };
+    Ok(Batch { changes, roster, removed, to, more: more_mail || more_roster, reset, key_version, threads, reactions, feeds, view })
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -719,6 +734,10 @@ async fn sync_answer(hub: &Hub, slug: &str, viewer_fp: &str, device: &str, cur: 
     // v2.11.0: the feed news it asked for
     if let Some(news) = &b.feeds {
         out["feeds"] = news.json();
+    }
+    // feed_view: only when a named feed has something to say
+    if !b.view.is_empty() {
+        out["feeds_view"] = Value::Array(std::mem::take(&mut b.view));
     }
     if let Some(seen) = typing {
         typing_rows(hub, slug, seen, &mut out, asked);
@@ -879,6 +898,11 @@ pub(crate) async fn sync_core(
         None | Some(Value::Null) => None,
         Some(v) => Some(crate::feeds::news::parse_cursor(v)?),
     };
+    // feed_view: the feeds the caller has open (absent, null or {}: none)
+    let feeds_view = match crate::feeds::view::parse(body.get("feeds_view")) {
+        Ok(v) => v,
+        Err(detail) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, detail),
+    };
     let client_kinds = super::mail::parse_client_kinds(body.get("client_kinds"))?;
     let wait = match body.get("wait") {
         None | Some(Value::Null) => wait_query,
@@ -890,6 +914,10 @@ pub(crate) async fn sync_core(
     let Some(viewer_fp) = callers.iter().find(|c| c.slug == slug).map(|c| c.fingerprint.clone()) else {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
+    // feed_view: this request's viewer entries, made before its first check
+    // (a change after it wakes the request) and dropped with the request's
+    // future, however it ends
+    let mut watch: Option<crate::feeds::viewers::Watch> = None;
     {
         let c = hub.db.get().await?;
         if !super::mail::owner_matches(&c, &slug, &viewer_fp).await? {
@@ -917,6 +945,9 @@ pub(crate) async fn sync_core(
         }
         let senders = take_custody(&c, &slug, cur.mail, cur.base.unwrap_or(0)).await?;
         hub.presence.wake(senders.iter().map(String::as_str));
+        if let Some(named) = &feeds_view {
+            watch = Some(hub.feed_viewers.watch(&crate::feeds::view::keys(&c, named).await?));
+        }
     };
     let parked = hub.presence.park(std::slice::from_ref(&slug));
     let answer = async {
@@ -937,7 +968,7 @@ pub(crate) async fn sync_core(
             let mut listener = hub.presence.sync_listener(&slot);
             // v2.6.0: soft roster changes so far (read before the check)
             let soft = hub.presence.soft_roster();
-            let batch = sync_check(hub, &slug, &viewer_fp, cur, threads_after, reactions_after, feeds_after.as_ref(), client_kinds).await?;
+            let batch = sync_check(hub, &slug, &viewer_fp, cur, threads_after, reactions_after, feeds_after.as_ref(), feeds_view.as_ref(), client_kinds).await?;
             let in_use = {
                 let c = hub.db.get().await?;
                 // signed out while parked: refused from now on
@@ -995,6 +1026,13 @@ pub(crate) async fn sync_core(
                         ));
                     }
                     w = listener.wait() => w,
+                    // feed_view: a named feed changed (checked by position)
+                    _ = async {
+                        match &watch {
+                            Some(w) => w.notify.notified().await,
+                            None => std::future::pending().await,
+                        }
+                    } => Woke::Changed,
                     _ = tokio::time::sleep_until(deadline.into()) => Woke::Changed,
                     _ = hub.shutdown.cancelled() => {
                         stop = true;

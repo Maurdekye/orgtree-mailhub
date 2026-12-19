@@ -281,7 +281,7 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if let Some(s) = staged {
         s.keep();
     }
-    hub.feed_fanout.notify_one();
+    crate::feeds::viewers::changed(hub, feed.n);
     drop(c);
     admission::seen(hub, &me).await?;
     ok(receipt)

@@ -64,10 +64,11 @@ pub fn spawn(hub: &Arc<Hub>) {
     let shutdown = hub.shutdown.clone();
     let notify = hub.feed_fanout.clone();
     let cfg = hub.cfg.clone();
-    tokio::spawn(worker(weak, cfg, notify, stop, shutdown));
+    let viewers = hub.feed_viewers.clone();
+    tokio::spawn(worker(weak, cfg, notify, viewers, stop, shutdown));
 }
 
-async fn worker(weak: Weak<Hub>, cfg: Config, notify: Arc<tokio::sync::Notify>, stop: CancellationToken, shutdown: CancellationToken) {
+async fn worker(weak: Weak<Hub>, cfg: Config, notify: Arc<tokio::sync::Notify>, viewers: Arc<super::viewers::Viewers>, stop: CancellationToken, shutdown: CancellationToken) {
     let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel::<Option<i64>>();
     let listen = tokio::spawn(listen(cfg, ntx, stop.clone(), shutdown.clone()));
     // feeds another process named in its notification (a retirement by the
@@ -92,12 +93,16 @@ async fn worker(weak: Weak<Hub>, cfg: Config, notify: Arc<tokio::sync::Notify>, 
         }
         tokio::select! {
             _ = notify.notified() => {}
-            Some(named) = nrx.recv() => retired.extend(named),
+            Some(named) = nrx.recv() => {
+                view_wake(&viewers, named);
+                retired.extend(named);
+            }
             _ = tokio::time::sleep(SWEEP_EVERY) => {}
             _ = stop.cancelled() => break,
             _ = shutdown.cancelled() => break,
         }
         while let Ok(named) = nrx.try_recv() {
+            view_wake(&viewers, named);
             retired.extend(named);
         }
         retired.sort_unstable();
@@ -105,6 +110,16 @@ async fn worker(weak: Weak<Hub>, cfg: Config, notify: Arc<tokio::sync::Notify>, 
         retired.truncate(1024);
     }
     listen.abort();
+}
+
+/// Another process's notification (the operator's command) reaches the
+/// requests viewing its feed (feed_view, V4); one that names no feed (the
+/// LISTEN's own start) wakes every viewer, which only costs them a check.
+fn view_wake(viewers: &super::viewers::Viewers, named: Option<i64>) {
+    match named {
+        Some(n) => viewers.wake(n),
+        None => viewers.wake_all(),
+    }
 }
 
 /// Wake the addresses holding `gone` or `state` news of these feeds, when

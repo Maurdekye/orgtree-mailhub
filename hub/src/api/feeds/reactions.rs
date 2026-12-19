@@ -142,7 +142,7 @@ pub async fn react(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let reactions = for_post(&tx, feed.n, seq, &view).await.map_err(store::internal)?;
     tx.commit().await?;
     if changed {
-        hub.feed_fanout.notify_one();
+        crate::feeds::viewers::changed(hub, feed.n);
     }
     admission::seen(hub, &me).await?;
     let mut answer = receipt;

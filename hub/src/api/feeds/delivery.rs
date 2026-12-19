@@ -23,6 +23,17 @@
 //! `reset: true` only when a live cursor of the current subscription points
 //! below the compacted part of the log: start again with `""` at once. The
 //! reset page says `more: true` (K40), so a loop that follows `more` goes on.
+//!
+//! VIEW MODE (`view: true`, feature `feed_view`; feed-view-addendum.md V3):
+//! the live pages for any reader of the feed, subscribed or not, from a
+//! required live cursor (`resolve`'s `changes` or the last view page's), with
+//! no `rev` and no rebuild: a cursor below the log's floor answers
+//! `reset: true, more: false, cursor: ""`. The cursor is checked as above
+//! (another account's, feed's or subscription epoch's is 409 `scope`). A page
+//! that ends with `more: false` carries the cursor `sync`'s `feeds_view`
+//! compares with, also when every change on it was filtered out for the
+//! reader (`live_page` moves its cursor over them), so a fetched cursor is
+//! quiet. Without `view` the call is unchanged.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,7 +53,7 @@ use crate::feeds::store::{self, FeedRow};
 use crate::feeds::visibility::View;
 use crate::feeds::{marks, reactions};
 
-const FIELDS: &[&str] = &["feed_id", "rev", "cursor", "limit"];
+const FIELDS: &[&str] = &["feed_id", "rev", "cursor", "limit", "view"];
 
 // ------------------------------------------------------------- cursors
 
@@ -123,6 +134,16 @@ fn render(hub_id: &str, me: &Account, feed: &str, epoch: i64, pos: Pos) -> Strin
     }
 }
 
+/// The change seq a live cursor stands after, when it is `me`'s for `feed`
+/// and subscription `epoch` (`sync`'s `feeds_view` check); None for anything
+/// else (a `scope` entry).
+pub(crate) fn live_position(raw: &str, hub_id: &str, me: &Account, feed: &str, epoch: i64) -> Option<i64> {
+    match parse(raw, hub_id, me, feed, epoch) {
+        Ok(Pos::Live { c }) => Some(c),
+        _ => None,
+    }
+}
+
 fn parse(raw: &str, hub_id: &str, me: &Account, feed: &str, epoch: i64) -> Result<Pos, FeedError> {
     let (kind, m) = decode(raw, &['M', 'R'], hub_id, me)?;
     let num = |k: &str| m.get(k).and_then(Value::as_i64).filter(|n| *n >= 0).ok_or_else(|| FeedError::invalid("malformed cursor"));
@@ -148,6 +169,11 @@ pub async fn delivery(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Some(Value::String(s)) if store::valid_slug(s) => s.clone(),
         _ => return Err(FeedError::invalid(store::SLUG_RULE).into()),
     };
+    match body.get("view") {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => return view_delivery(hub, me, slug, &body).await,
+        Some(_) => return Err(FeedError::invalid("view must be a boolean").into()),
+    }
     let rev = match body.get("rev") {
         Some(Value::String(r)) if !r.is_empty() && r.len() <= 18 && r.bytes().all(|b| b.is_ascii_digit()) => r.parse::<i64>().map_err(|_| FeedError::invalid("rev must be a decimal string"))?,
         _ => return Err(FeedError::invalid("rev is required (a decimal string, the subscription's Feed.state.rev)").into()),
@@ -156,14 +182,7 @@ pub async fn delivery(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Some(Value::String(c)) => c.clone(),
         _ => return Err(FeedError::invalid("cursor is required (a string; \"\" starts at the subscription boundary)").into()),
     };
-    let limit = match body.get("limit") {
-        None | Some(Value::Null) => LIST_DEFAULT,
-        Some(Value::Number(n)) if !n.is_f64() => match n.as_i64() {
-            Some(l) if (1..=LIST_MAX).contains(&l) => l,
-            _ => return Err(FeedError::invalid(format!("limit must be a whole number from 1 to {LIST_MAX}")).into()),
-        },
-        Some(_) => return Err(FeedError::invalid(format!("limit must be a whole number from 1 to {LIST_MAX}")).into()),
-    };
+    page_limit(&body)?;
     let view = View::of(hub, &me.slug);
     let c = hub.db.get().await?;
     let (feed, state) = store::live_with_state(&c, &slug, &me).await?;
@@ -189,12 +208,54 @@ pub async fn delivery(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     } else {
         parse(&raw, &hub.hub_id, &me, &feed.slug, state.sub_epoch)?
     };
+    let limit = page_limit(&body)?;
     let answer = match pos {
         Pos::Live { c: after } if after < feed.changes_floor => {
             json!({ "changes": [], "cursor": "", "more": true, "reset": true, "truncated": false })
         }
         Pos::Live { c: after } => live_page(&c, hub, &me, &feed, &view, &state, after, limit).await?,
         Pos::Rebuild { p, t, h } => rebuild_page(&c, hub, &me, &feed, &view, &state, start_seq, p, t, h, limit).await?,
+    };
+    drop(c);
+    admission::seen(hub, &me).await?;
+    ok(answer)
+}
+
+/// `limit`: 1 to 100, 50 by default.
+fn page_limit(body: &Map<String, Value>) -> Result<i64, FeedError> {
+    match body.get("limit") {
+        None | Some(Value::Null) => Ok(LIST_DEFAULT),
+        Some(Value::Number(n)) if !n.is_f64() => match n.as_i64() {
+            Some(l) if (1..=LIST_MAX).contains(&l) => Ok(l),
+            _ => Err(FeedError::invalid(format!("limit must be a whole number from 1 to {LIST_MAX}"))),
+        },
+        Some(_) => Err(FeedError::invalid(format!("limit must be a whole number from 1 to {LIST_MAX}"))),
+    }
+}
+
+/// `view: true` (V3): the live pages for any reader, from a required live
+/// cursor; marks nothing and writes nothing, as delivery.
+async fn view_delivery(hub: &Arc<Hub>, me: Account, slug: String, body: &Map<String, Value>) -> ApiResult {
+    if body.get("rev").is_some() {
+        return Err(FeedError::invalid("rev is not taken with view").into());
+    }
+    let raw = match body.get("cursor") {
+        Some(Value::String(c)) if !c.is_empty() => c.clone(),
+        _ => return Err(FeedError::invalid("cursor is required with view (the change cursor from resolve or the last view page)").into()),
+    };
+    let limit = page_limit(body)?;
+    let view = View::of(hub, &me.slug);
+    let c = hub.db.get().await?;
+    let (feed, state) = store::live_with_state(&c, &slug, &me).await?;
+    let after = match parse(&raw, &hub.hub_id, &me, &feed.slug, state.sub_epoch)? {
+        Pos::Live { c } => c,
+        // a rebuilding cursor belongs to a subscriber's delivery, never a view
+        Pos::Rebuild { .. } => return Err(scope().into()),
+    };
+    let answer = if after < feed.changes_floor {
+        json!({ "changes": [], "cursor": "", "more": false, "reset": true, "truncated": false })
+    } else {
+        live_page(&c, hub, &me, &feed, &view, &state, after, limit).await?
     };
     drop(c);
     admission::seen(hub, &me).await?;

@@ -81,7 +81,7 @@ pub async fn set_name(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let receipt = json!({ "feed_id": feed.slug, "name": name, "by": me.slug, "at": clock::iso(at) });
     ops::keep(&tx, &me, &op, ROUTE, &feed.slug, &args, &receipt, at).await?;
     tx.commit().await?;
-    hub.feed_fanout.notify_one();
+    crate::feeds::viewers::changed(hub, feed.n);
     admission::seen(hub, &me).await?;
     let mut answer = receipt;
     answer["duplicate"] = json!(false);
