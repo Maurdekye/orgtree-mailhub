@@ -159,19 +159,33 @@ fn parse(raw: &str, hub_id: &str, me: &Account, feed: &str, epoch: i64) -> Resul
 
 // ------------------------------------------------------------- route
 
-#[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
+/// A view call (`view: true`) goes to `view_delivery`, which is never traced
+/// (who views a feed stays unknown, feed_view V4); every other call to
+/// `plain`, traced as delivery always was.
 pub async fn delivery(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let (me, body) = admission::admit_post(hub, req).await?;
-    if let Some(k) = body.keys().find(|k| !FIELDS.contains(&k.as_str())) {
-        return Err(FeedError::invalid(format!("delivery takes only feed_id, rev, cursor and limit, not {k}")).into());
+    if body.get("view") == Some(&Value::Bool(true)) {
+        return view_delivery(hub, me, &body).await;
     }
-    let slug = match body.get("feed_id") {
-        Some(Value::String(s)) if store::valid_slug(s) => s.clone(),
-        _ => return Err(FeedError::invalid(store::SLUG_RULE).into()),
-    };
+    plain(hub, me, body).await
+}
+
+/// The unknown keys and the feed id, as delivery checks them.
+fn feed_of(body: &Map<String, Value>) -> Result<String, FeedError> {
+    if let Some(k) = body.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(FeedError::invalid(format!("delivery takes only feed_id, rev, cursor and limit, not {k}")));
+    }
+    match body.get("feed_id") {
+        Some(Value::String(s)) if store::valid_slug(s) => Ok(s.clone()),
+        _ => Err(FeedError::invalid(store::SLUG_RULE)),
+    }
+}
+
+#[tracing::instrument(name = "delivery", level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
+async fn plain(hub: &Arc<Hub>, me: Account, body: Map<String, Value>) -> ApiResult {
+    let slug = feed_of(&body)?;
     match body.get("view") {
         None | Some(Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => return view_delivery(hub, me, slug, &body).await,
         Some(_) => return Err(FeedError::invalid("view must be a boolean").into()),
     }
     let rev = match body.get("rev") {
@@ -213,7 +227,7 @@ pub async fn delivery(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Pos::Live { c: after } if after < feed.changes_floor => {
             json!({ "changes": [], "cursor": "", "more": true, "reset": true, "truncated": false })
         }
-        Pos::Live { c: after } => live_page(&c, hub, &me, &feed, &view, &state, after, limit).await?,
+        Pos::Live { c: after } => live_page(&c, hub, &me, &feed, &view, &state, after, limit, None).await?,
         Pos::Rebuild { p, t, h } => rebuild_page(&c, hub, &me, &feed, &view, &state, start_seq, p, t, h, limit).await?,
     };
     drop(c);
@@ -234,8 +248,10 @@ fn page_limit(body: &Map<String, Value>) -> Result<i64, FeedError> {
 }
 
 /// `view: true` (V3): the live pages for any reader, from a required live
-/// cursor; marks nothing and writes nothing, as delivery.
-async fn view_delivery(hub: &Arc<Hub>, me: Account, slug: String, body: &Map<String, Value>) -> ApiResult {
+/// cursor; marks nothing and writes nothing, as delivery. Never traced: no
+/// span, return or error of it may name a feed next to its caller (V4).
+async fn view_delivery(hub: &Arc<Hub>, me: Account, body: &Map<String, Value>) -> ApiResult {
+    let slug = feed_of(body)?;
     if body.get("rev").is_some() {
         return Err(FeedError::invalid("rev is not taken with view").into());
     }
@@ -255,7 +271,12 @@ async fn view_delivery(hub: &Arc<Hub>, me: Account, slug: String, body: &Map<Str
     let answer = if after < feed.changes_floor {
         json!({ "changes": [], "cursor": "", "more": false, "reset": true, "truncated": false })
     } else {
-        live_page(&c, hub, &me, &feed, &view, &state, after, limit).await?
+        // a last page ends at the feed's position as read before its rows
+        // (changes commit in seq order under the head lock, and an expired
+        // post's change rows never come back under their seq), so a fetched
+        // cursor is quiet also when the rows above the reader's cursor
+        // expired (post expiry moves neither change_seq nor changes_floor)
+        live_page(&c, hub, &me, &feed, &view, &state, after, limit, Some(feed.change_seq)).await?
     };
     drop(c);
     admission::seen(hub, &me).await?;
@@ -296,6 +317,8 @@ async fn live_page(
     state: &store::AccountState,
     after: i64,
     limit: i64,
+    // view mode: the feed's position, where a page that ends the log ends
+    position: Option<i64>,
 ) -> Result<Value, tokio_postgres::Error> {
     let rows = db::query(
         c,
@@ -362,6 +385,9 @@ async fn live_page(
         cursor = seq;
     }
     let more = more_rows || truncated;
+    if let (false, Some(p)) = (more, position) {
+        cursor = cursor.max(p);
+    }
     Ok(json!({
         "changes": changes,
         "cursor": render(&hub.hub_id, me, &feed.slug, state.sub_epoch, Pos::Live { c: cursor }),
