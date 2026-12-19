@@ -25,7 +25,7 @@ Returns hub metadata, limits, clock timestamp (`now` in Unix ms), and advertised
   "max_message_bytes": 1073741824,
   "max_threads_per_pair": 500,
   "max_feed_history": 256,
-  "version": "2.9.0",
+  "version": "2.11.0",
   "now": 1765000000000,
   "features": [
     "person", "profile", "profile_pictures", "reply_to", "sync", "devices",
@@ -34,7 +34,9 @@ Returns hub metadata, limits, clock timestamp (`now` in Unix ms), and advertised
     "unifiedpush", "meta", "typing", "busy", "dnd", "status", "invisible",
     "translate", "webpush", "last_active", "blocking", "lockdown",
     "profile_at", "attachment-copy", "threads", "private_read",
-    "client_kinds", "cancel_send", "thread_pictures", "stream", "feeds"
+    "client_kinds", "cancel_send", "thread_pictures", "reactions",
+    "client_kind_system", "secure_hubs", "offline", "feeds",
+    "feed_references", "feed_view", "stream"
   ]
 }
 ```

@@ -1562,7 +1562,7 @@ thread, shared by both participants:
 hub serves: `person`, `profile`, `reply_to`, `sync`, `devices`, `history`,
 `delete`, `long_messages`, `message_limit`, `directory`, `uploads`, `link`,
 `device_keys`, `active`, `lazy_history`, `door`, `unifiedpush` (2.1.0),
-`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), `cancel_send`, `thread_pictures`, `reactions` and `client_kind_system` (2.9.0), `secure_hubs` (2.10.0), `offline` (2.10.1), and `feeds` (2.11.0). A
+`profile_pictures` and `meta` (local 2.2.0-alpha.0), `typing`, `busy`, `dnd`, `status` and `invisible` (2.3.0), `translate` (2.4.0), `stream` (2.5.0, unless `HUB_STREAM_MAX=0`), `webpush` (2.5.1), `last_active`, `blocking` and `lockdown` (2.6.0), `profile_at` and `attachment-copy` (2.6.1), `threads` (2.7.0), `private_read` and `client_kinds` (2.8.0), `cancel_send`, `thread_pictures`, `reactions` and `client_kind_system` (2.9.0), `secure_hubs` (2.10.0), `offline` (2.10.1), and `feeds`, `feed_references` and `feed_view` (2.11.0). A
 v1 hub reports none of them. On the main port, `/healthz` also says where
 the relay-only door listens (`door`, when one runs).
 
