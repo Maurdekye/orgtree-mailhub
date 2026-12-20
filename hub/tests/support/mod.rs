@@ -136,12 +136,13 @@ impl TestPg {
             // Boolean only. Never accept a caller-supplied path, enumerate
             // stale runs or reuse any directory, even on a UUID collision.
             assert_eq!(mode, "1", "HUB_TEST_PG_ISOLATED must be 1 or unset");
-            let root = root.canonicalize().expect("canonical test root");
-            let dir = root.join(format!("isolated-{}", uuid::Uuid::new_v4().simple()));
+            let canonical_root = root.canonicalize().expect("canonical test root");
+            let name = format!("isolated-{}", uuid::Uuid::new_v4().simple());
+            let dir = root.join(&name);
             std::fs::create_dir(&dir).expect("exclusive test directory");
             let resolved = dir.canonicalize().expect("canonical test directory");
-            assert_eq!(resolved.parent(), Some(root.as_path()));
-            assert_eq!(resolved, dir);
+            assert_eq!(resolved.parent(), Some(canonical_root.as_path()));
+            assert_eq!(resolved, canonical_root.join(name));
             assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
             dir
         } else {
