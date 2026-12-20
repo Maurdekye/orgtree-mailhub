@@ -103,7 +103,10 @@ fn push_uses_selected_legs_and_separate_roles() {
             {"address":"to","owner":to,"entries":[{"group":token(1),"selector":token(10+i as u8)}],"ttl_ms":100},
             {"address":"from","owner":from,"entries":[{"group":token(1),"selector":token(20+i as u8)}],"ttl_ms":100}]);
         if i == 1 {
-            v["peers"][0]["entries"][1] = json!({"group":token(2),"selector":token(31)});
+            v["peers"][0]["entries"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"group":token(2),"selector":token(31)}));
         }
         c.apply(&v, 42, 100, 110).unwrap();
         hints.insert(id.to_string(), c);
