@@ -330,11 +330,11 @@ fn read_request(text: &str, last_id: u64) -> Verdict {
     Verdict::Request(RequestFrame { id, sync, body })
 }
 
-fn start(hub: &Arc<Hub>, creds: &HeaderValue, f: RequestFrame) -> Pending {
+fn start(hub: &Arc<Hub>, creds: &HeaderValue, f: RequestFrame, guard: Option<crate::tokens::TokenGuard>) -> Pending {
     let pairs = auth::pairs(Some(creds));
     let hub = hub.clone();
     let (route, fut): (&'static str, Fut) = if f.sync {
-        ("/api/sync", Box::pin(async move { super::sync::sync_core(&hub, pairs, 25.0, f.body, None).await }))
+        ("/api/sync", Box::pin(async move { super::sync::sync_core(&hub, pairs, 25.0, f.body, guard).await }))
     } else {
         let wait = match f.body.get("wait") {
             None | Some(Value::Null) => Ok(25.0),
@@ -353,7 +353,7 @@ fn start(hub: &Arc<Hub>, creds: &HeaderValue, f: RequestFrame) -> Pending {
         let feeds = f.body.get("feeds").cloned();
         let client_kinds = super::mail::parse_client_kinds(f.body.get("client_kinds"));
         ("/api/poll", match (wait, client_kinds) {
-            (Ok(w), Ok(ck)) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w, threads, reactions, cancels, feeds, ck, None).await }),
+            (Ok(w), Ok(ck)) => Box::pin(async move { super::mail::poll_core(&hub, pairs, w, threads, reactions, cancels, feeds, ck, guard, f.body).await }),
             (Err(input), _) => Box::pin(async move { Err(ApiError::Body(StatusCode::UNPROCESSABLE_ENTITY, wire::query_error("wait", true, &input))) }),
             (_, Err(e)) => Box::pin(async move { Err(e) }),
         })
@@ -550,7 +550,7 @@ async fn session(hub: &Arc<Hub>, ws: &mut WebSocket, place: &mut Reservation, he
                                 }
                                 last_id = f.id;
                                 // a newer request replaces the parked one: dropped, never answered
-                                pending = Some(start(hub, &creds, f));
+                                pending = Some(start(hub, &creds, f, cfg!(feature = "route-test").then(|| guard.clone())));
                             }
                         }
                     }

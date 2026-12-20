@@ -672,7 +672,7 @@ async fn sync_check(
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn sync_answer(hub: &Hub, slug: &str, viewer_fp: &str, device: &str, cur: Cursor, b: Batch, start_now: bool, typing: Option<u64>) -> ApiResult {
+async fn sync_answer(hub: &Hub, slug: &str, viewer_fp: &str, device: &str, cur: Cursor, b: Batch, start_now: bool, typing: Option<u64>) -> ApiResult<Value> {
     let c = hub.db.get().await?;
     if !super::mail::owner_matches(&c, slug, viewer_fp).await? {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
@@ -742,7 +742,7 @@ async fn sync_answer(hub: &Hub, slug: &str, viewer_fp: &str, device: &str, cur: 
     if let Some(seen) = typing {
         typing_rows(hub, slug, seen, &mut out, asked);
     }
-    ok(out)
+    Ok(out)
 }
 
 /// The heartbeats an answer relays (typing): the senders of the fresh ones
@@ -785,7 +785,7 @@ fn typing_answer(
     threads_after: Option<i64>,
     reactions_after: Option<i64>,
     feeds_after: Option<&crate::feeds::news::Cursor>,
-) -> ApiResult {
+) -> ApiResult<Value> {
     let sets = hub.presence.now_sets();
     let status = hub.presence.status(slug);
     let asked = threads_after.is_some();
@@ -816,7 +816,7 @@ fn typing_answer(
         out["feeds"] = crate::feeds::news::News::unchanged(after);
     }
     typing_rows(hub, slug, seen, &mut out, asked);
-    ok(out)
+    Ok(out)
 }
 
 /// `typing`: absent or false; true for a device that wants the heartbeats
@@ -910,7 +910,6 @@ pub(crate) async fn sync_core(
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "wait must be a number of seconds"),
     };
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
-    let deadline = Instant::now() + Duration::from_secs_f64(wait);
     let Some(viewer_fp) = callers.iter().find(|c| c.slug == slug).map(|c| c.fingerprint.clone()) else {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
@@ -949,6 +948,9 @@ pub(crate) async fn sync_core(
             watch = Some(hub.feed_viewers.watch(&crate::feeds::view::keys(&c, named).await?));
         }
     };
+    let mut exchange = crate::receiver_routes::Exchange::new(hub, false);
+    exchange.add(&slug, &viewer_fp, Some(&device), guard.as_ref(), &body);
+    let deadline = Instant::now() + Duration::from_secs_f64(exchange.wait(wait));
     let parked = hub.presence.park(std::slice::from_ref(&slug));
     let answer = async {
         let mut stop = false;
@@ -999,7 +1001,7 @@ pub(crate) async fn sync_core(
             // a heartbeat for a device in use that asked for them (typing,
             // 2026-10-13): a fresh one it was not told yet
             let typing_news = || in_use && typing.is_some_and(|seen| hub.typing.news(&slug, seen, Instant::now()));
-            if batch.news() || start_now || stop || online_news() || Instant::now() >= deadline {
+            if batch.news() || start_now || stop || online_news() || Instant::now() >= deadline || exchange.news().await {
                 if let Some(g) = &guard {
                     g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
                 }
@@ -1026,6 +1028,7 @@ pub(crate) async fn sync_core(
                         ));
                     }
                     w = listener.wait() => w,
+                    _ = exchange.changed() => Woke::Changed,
                     // feed_view: a named feed changed (checked by position)
                     _ = async {
                         match &watch {
@@ -1056,7 +1059,14 @@ pub(crate) async fn sync_core(
     }
     .await;
     parked.finish();
-    answer
+    let mut out = answer?;
+    if cfg!(feature = "route-test") {
+        exchange.finish(&mut out).await;
+        if let Some(g) = &guard {
+            g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
+        }
+    }
+    ok(out)
 }
 
 /// The device says it is in use (`POST /api/devices/active`) and that has
@@ -1725,6 +1735,9 @@ pub async fn offline(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     )
     .await?;
     hub.presence.mark_offline(&target);
+    if cfg!(feature = "route-test") {
+        hub.routes.offline(&target);
+    }
     ok(json!({ "offline": target }))
 }
 

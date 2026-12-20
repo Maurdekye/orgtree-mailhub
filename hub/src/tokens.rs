@@ -308,6 +308,13 @@ enum GuardInner {
 }
 
 impl TokenGuard {
+    pub(crate) fn route_id(&self) -> Option<&str> {
+        match &self.inner {
+            GuardInner::Admitted { id, .. } => Some(id),
+            GuardInner::OpenHub { .. } => None,
+        }
+    }
+
     /// Synchronous check before answering a parked call.
     pub fn check_now(&self, hub: &Hub) -> Result<(), TokenRefusal> {
         match effective_secure(&hub.cfg) {

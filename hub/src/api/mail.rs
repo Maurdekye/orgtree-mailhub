@@ -597,21 +597,21 @@ pub async fn poll(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // read its body before: no body, or one that is not a JSON object, is the poll
     // it always was.
     // (v2.11.0: or feed news, `feeds`)
-    let (threads, reactions, cancels, feeds, body_ck) = {
+    let (threads, reactions, cancels, feeds, body_ck, route_body) = {
         let body = std::mem::take(&mut req.body);
         match super::read_limited(body, POLL_BODY_MAX).await {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(mut o)) => {
                     let ck = parse_client_kinds(o.get("client_kinds"))?;
-                    (o.remove("threads"), o.remove("reactions"), o.remove("cancels"), o.remove("feeds"), ck)
+                    (o.remove("threads"), o.remove("reactions"), o.remove("cancels"), o.remove("feeds"), ck, o)
                 }
-                _ => (None, None, None, None, false),
+                _ => (None, None, None, None, false, serde_json::Map::new()),
             },
-            Err(_) => (None, None, None, None, false),
+            Err(_) => (None, None, None, None, false, serde_json::Map::new()),
         }
     };
     let guard = Some(hub.tokens.guard(req.hub_token.as_ref()));
-    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, cancels, feeds, query_ck || body_ck, guard).await
+    poll_core(hub, auth::pairs(req.auth_header()), wait, threads, reactions, cancels, feeds, query_ck || body_ck, guard, route_body).await
 }
 
 /// The largest body a poll reads (its thread cursors; anything larger is
@@ -812,6 +812,7 @@ pub(crate) async fn poll_core(
     feeds: Option<Value>,
     client_kinds: bool,
     guard: Option<crate::tokens::TokenGuard>,
+    route_body: serde_json::Map<String, Value>,
 ) -> ApiResult {
     let callers = authed_callers_of(hub, pairs).await?;
     if callers.is_empty() {
@@ -828,7 +829,12 @@ pub(crate) async fn poll_core(
     let mut asked_cancels = poll_cancels(&slugs, cancels)?;
     let mut asked_feeds = poll_feeds(&slugs, feeds)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
-    let deadline = Instant::now() + Duration::from_secs_f64(wait);
+    let mut exchange = crate::receiver_routes::Exchange::new(hub, true);
+    for (slug, fp) in &owner_fps {
+        exchange.add(slug, fp, None, guard.as_ref(), &route_body);
+    }
+    drop(route_body);
+    let deadline = Instant::now() + Duration::from_secs_f64(exchange.wait(wait));
     let parked = hub.presence.park(&slugs);
     // dropped before it answers, the client hung up (v2.0.2: gone soon)
     let answer = async {
@@ -886,7 +892,7 @@ pub(crate) async fn poll_core(
                 None => None,
             };
             let feed_news = f_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
-            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || cancel_news || feed_news || Instant::now() >= deadline {
+            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || cancel_news || feed_news || Instant::now() >= deadline || exchange.news().await {
                 if let Some(g) = &guard {
                     g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
                 }
@@ -905,6 +911,7 @@ pub(crate) async fn poll_core(
                     ));
                 }
                 _ = listener.wait() => {}
+                _ = exchange.changed() => {}
                 _ = tokio::time::sleep_until(deadline.into()) => {
                     if let Some(g) = &guard {
                         g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
@@ -917,7 +924,14 @@ pub(crate) async fn poll_core(
     }
     .await;
     parked.finish();
-    answer
+    let mut out = answer?;
+    if cfg!(feature = "route-test") {
+        exchange.finish(&mut out).await;
+        if let Some(g) = &guard {
+            g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
+        }
+    }
+    ok(out)
 }
 
 /// What is waiting for these addresses: their queued mail, the receipts
@@ -1114,7 +1128,7 @@ async fn poll_answer(
     c_news: Option<Vec<(String, CancelNews)>>,
     f_news: Option<Vec<(String, crate::feeds::news::News)>>,
     client_kinds: bool,
-) -> ApiResult {
+) -> ApiResult<Value> {
     let c = hub.db.get().await?;
     // Discard any address whose owner changed or unregistered while this poll
     // was pending; if none remain, discard the reply (401) before marking seen
@@ -1229,7 +1243,7 @@ async fn poll_answer(
         }
         out["feeds"] = Value::Object(feeds);
     }
-    ok(out)
+    Ok(out)
 }
 
 // ----------------------------------------------------------------------- ack

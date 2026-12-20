@@ -296,5 +296,11 @@ impl<'a> Scope<'a> {
     }
 }
 
+#[cfg(all(feature = "route-test", not(debug_assertions)))]
+compile_error!("route-test is for isolated receiver fixtures only");
+mod exchange;
+mod pages;
+pub(crate) use exchange::{Exchange, Table};
+
 #[cfg(test)]
 mod tests;

@@ -1200,7 +1200,8 @@ async fn finish_feed(hub: &Hub, wake: &Wake, result: Delivery, marks: &[FeedMark
             let retry_at = now + chrono::Duration::seconds((5i64 << attempts).min(3600));
             db::execute(
                 &c,
-                "UPDATE device_push SET next_attempt = LEAST(COALESCE(next_attempt, $4), $4)
+                "UPDATE device_push SET next_attempt = LEAST(COALESCE(next_attempt, $4), $4), route_synced_at = NULL, route_nonce = NULL,
+                      route_owner = NULL, route_generation = NULL, route_suspended = NULL, route_token = NULL
                   WHERE slug = $1 AND device_id = $2 AND registration = $3",
                 &[&wake.slug, &wake.device, &wake.registration, &retry_at],
             )
@@ -1281,7 +1282,8 @@ async fn finish(hub: &Hub, wake: &Wake, result: Delivery, announced: Announced, 
             let retry_at = now + chrono::Duration::seconds((5i64 << attempts).min(3600));
             db::execute(
                 &c,
-                "UPDATE device_push SET attempts = $4, next_attempt = $5 WHERE slug = $1 AND device_id = $2 AND registration = $3",
+                "UPDATE device_push SET attempts = $4, next_attempt = $5, route_synced_at = NULL, route_nonce = NULL,
+                      route_owner = NULL, route_generation = NULL, route_suspended = NULL, route_token = NULL WHERE slug = $1 AND device_id = $2 AND registration = $3",
                 &[&wake.slug, &wake.device, &wake.registration, &attempts, &retry_at],
             )
             .await?;

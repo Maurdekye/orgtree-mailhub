@@ -60,6 +60,7 @@ pub struct Hub {
     /// Stable non-secret hub identity UUID persisted in `hub_meta` (`hub_id`, v2.10.0).
     pub hub_id: String,
     pub presence: Presence,
+    pub(crate) routes: crate::receiver_routes::Table,
     /// the typing heartbeats of the last seconds (feature `typing`; memory
     /// only)
     pub typing: crate::typing::Typing,
