@@ -88,6 +88,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (30, "direct copy receipts", include_str!("../migrations/0030_copy_receipts.sql")),
     (31, "cancelled copy receipts", include_str!("../migrations/0031_cancelled_copy_facts.sql")),
     (32, "unread membership", include_str!("../migrations/0032_unread_snapshot.sql")),
+    (34, "route metadata journal", include_str!("../migrations/0034_route_news.sql")),
 ];
 
 /// Gives messages that have no change-log entry one (schema 3 does it for

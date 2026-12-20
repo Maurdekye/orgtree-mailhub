@@ -1,0 +1,51 @@
+# Private fixture for route metadata
+
+Use only disposable databases with the debug copy-test feature. Schema 34
+is reserved for this work. The isolated branch omits the separate key
+history migration at 33. Never reuse its database for a combined build.
+Test the combined migrations including 33 before persistent use. No capability
+is advertised.
+
+## Authority and replay
+
+The existing credential proves control of the sender account. The hub
+cannot tell which installation originated a shared-secret send or whether
+another hub has a pending attempt. The originating outbox must resolve
+those attempts and seal its plan durably before publishing. Fixture clients
+that hold the same credential are inside that trust boundary.
+
+POST merges into the sender's live copy or retained cancellation record
+under the same row lock as cancellation. It requires the unchanged local
+fact. Remote reports are structurally checked and must match its tuple.
+Only a separately trusted key can confirm a remote report. A seal requires
+all accumulated facts, then keeps them immutable across generations. A
+local cancellation is final even if a sender report arrives later.
+
+The private fixture limits a manifest to the same 64 KiB as an inline body
+because a poll may include 500 envelopes. It reserves 128 bytes on a live
+copy for a future local cancellation. Reject over-limit input or merged
+state without partial updates. Resolve this fixture limit before public
+negotiation. The original generation and intended leg count identify a
+replay together with the content digest and conversation reference. Keep
+the original push assignment. A pre-34 unsealed copy has no recorded
+leg count. Recover it with GET instead of guessing the count on a send.
+
+## Independent replay stream
+
+Each owner retains the last 1,024 journal pointers. A transaction locks
+these heads in sorted order after ordinary mailbox locks. A new acceptance,
+a changed manifest and a successful cancellation each append one pointer
+per distinct owner. Identical reports do nothing. Notify parked readers
+after commit.
+
+Return the current visible facts at each pointer in order, including
+repeated IDs. A repeatable read checks the owner, revocation, visible
+side and local receipt signature. Skip deleted, replaced and unavailable
+copies while advancing the cursor. A cancelled recipient sees no facts.
+A page scans up to 64 entries per owner. Divide 1 MiB of estimated change
+bytes across requested viewers. An oversized first entry, missing journal
+position, invalid cursor or restart requests the normal GET recovery.
+A shared-credential poll has no device identifier and uses its own scope,
+separate from device-signed polls and sync. Store cursors per receiver.
+On optional metadata failure after a poll claim, preserve ordinary delivery
+and retry from the last committed cursor when the section is absent.

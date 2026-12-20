@@ -113,6 +113,9 @@ pub(super) struct Request<'a> {
     pub(super) selectors: Option<&'a Value>,
 }
 impl<'a> Request<'a> {
+    pub(super) fn plan(&self) -> Value {
+        json!([self.generation, self.legs])
+    }
     pub(super) fn parse(body: &'a Map<String, Value>, named: bool) -> ApiResult<Option<Self>> {
         let Some(copy) = body.get("copy") else {
             return Ok(None);
@@ -257,11 +260,13 @@ impl<'a> Request<'a> {
 pub(super) fn replay(
     copy: Option<&Request<'_>>,
     stored: Option<Value>,
+    plan: Option<Value>,
 ) -> ApiResult<Option<Value>> {
     match (copy, stored) {
         (None, None) => Ok(None),
         (Some(c), Some(v))
-            if v["content_digest"] == c.digest
+            if plan == Some(c.plan())
+                && v["content_digest"] == c.digest
                 && v.get("thread_ref").and_then(Value::as_str) == c.thread_ref =>
         {
             Ok(Some(v))

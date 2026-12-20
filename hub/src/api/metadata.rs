@@ -11,6 +11,11 @@ use orgtree_mailhub_routing::wire::parse_unique;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+// A full manifest is repeated in ordinary envelopes, up to POLL_BATCH
+// times. Keep the private fixture within one inline-body allowance and
+// leave room for the hub's own cancellation even at the boundary.
+const MANIFEST_MAX: usize = super::mail::INLINE_BODY_MAX;
+
 fn invalid() -> ApiError {
     ApiError::Body(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -162,7 +167,8 @@ fn merge(old: &Value, input: &Value, hub_id: &str, tombstone: bool) -> ApiResult
     if !outcomes.is_empty() {
         out["outcomes"] = Value::Array(outcomes)
     }
-    if serde_json::to_vec(&out).map_err(|_| invalid())?.len() > super::MAX_JSON_BODY {
+    let reserve = if tombstone { 0 } else { 128 };
+    if serde_json::to_vec(&out).map_err(|_| invalid())?.len() + reserve > MANIFEST_MAX {
         return Err(invalid());
     }
     Ok(out)
@@ -170,7 +176,7 @@ fn merge(old: &Value, input: &Value, hub_id: &str, tombstone: bool) -> ApiResult
 
 pub(super) async fn publish(hub: &Hub, req: &mut Req, id: &str) -> ApiResult {
     let caller = caller_with_owner(hub, req).await?;
-    let bytes = read_limited(std::mem::take(&mut req.body), super::MAX_JSON_BODY).await?;
+    let bytes = read_limited(std::mem::take(&mut req.body), MANIFEST_MAX).await?;
     let input = parse_unique(&bytes).map_err(|_| invalid())?;
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
@@ -187,8 +193,14 @@ pub(super) async fn publish(hub: &Hub, req: &mut Req, id: &str) -> ApiResult {
     }
     // Lock the same live row as cancel. After waiting for a delete, a new
     // READ COMMITTED statement sees the cancellation tombstone.
-    let live=db::query_opt(&tx,"SELECT copy_envelope->'route_facts', to_slug FROM messages
-        WHERE id=$1 AND from_slug=$2 AND sender_deleted_at IS NULL AND copy_envelope IS NOT NULL FOR UPDATE",&[&id,me]).await?;
+    let live = db::query_opt(
+        &tx,
+        "SELECT copy_envelope->'route_facts', to_slug FROM messages
+         WHERE id=$1 AND from_slug=$2 AND sender_deleted_at IS NULL
+           AND copy_envelope IS NOT NULL FOR UPDATE",
+        &[&id, me],
+    )
+    .await?;
     let tombstone = live.is_none();
     let row = match live {
         Some(r) => r,
@@ -216,7 +228,11 @@ pub(super) async fn publish(hub: &Hub, req: &mut Req, id: &str) -> ApiResult {
             "UPDATE messages SET copy_envelope=jsonb_set(copy_envelope,'{route_facts}',$2) WHERE id=$1"
         };
         db::execute(&tx, sql, &[&id, &next]).await?;
+        super::route_news::append(&tx, hub, id, &next).await?;
     }
     tx.commit().await?;
+    if next != old {
+        hub.presence.wake([me.as_str(), row.get(1)]);
+    }
     ok(json!({"route_facts":next}))
 }

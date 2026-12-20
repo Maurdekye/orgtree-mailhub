@@ -862,6 +862,8 @@ pub(crate) async fn poll_core(
     let mut asked_cancels = poll_cancels(&slugs, cancels)?;
     let mut asked_feeds = poll_feeds(&slugs, feeds)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
+    #[cfg(feature = "copy-test")]
+    let updates = super::route_news::Request::poll(hub, &callers, route_body.get("route_updates"))?;
     let mut exchange = crate::receiver_routes::Exchange::new(hub, true);
     for caller in callers {
         exchange.add(&caller.slug, &caller.fingerprint, caller.device.as_deref(), guard.as_ref(), &route_body);
@@ -902,6 +904,10 @@ pub(crate) async fn poll_core(
             }
             let slots = hub.presence.slots_for(&slugs);
             let listener = Listener::new(&slots);
+            #[cfg(feature = "copy-test")]
+            let route_ready = updates.ready(hub).await?;
+            #[cfg(not(feature = "copy-test"))]
+            let route_ready = false;
             let (messages, receipts, news, rx_news, c_news) =
                 poll_check(hub, &slugs, &owner_fps, asked.as_deref(), asked_rx.as_deref(), asked_cancels.as_deref()).await?;
             let news = asked.is_some().then_some(news);
@@ -925,7 +931,7 @@ pub(crate) async fn poll_core(
                 None => None,
             };
             let feed_news = f_news.as_ref().is_some_and(|n| n.iter().any(|x| x.1.any()));
-            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || cancel_news || feed_news || Instant::now() >= deadline || exchange.news().await {
+            if !messages.is_empty() || !receipts.is_empty() || thread_news || reaction_news || cancel_news || feed_news || Instant::now() >= deadline || route_ready || exchange.news().await {
                 if let Some(g) = &guard {
                     g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
                 }
@@ -958,6 +964,12 @@ pub(crate) async fn poll_core(
     .await;
     parked.finish();
     let mut out = answer?;
+    // Poll may already have claimed mail. A failed optional read must
+    // leave the normal answer intact and the caller's old cursor usable.
+    #[cfg(feature = "copy-test")]
+    if updates.finish(hub, &mut out).await.is_err() {
+        tracing::warn!("route metadata temporarily unavailable");
+    }
     if cfg!(feature = "route-test") {
         exchange.finish(&mut out).await;
         if let Some(g) = &guard {
@@ -1548,7 +1560,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         (true, Some(Value::Null)) | (_, None) | (false, _) => None,
         (true, Some(_)) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
     };
-    let prior = db::query_opt(&tx, "SELECT from_slug, to_slug, thread_n, copy_envelope FROM messages WHERE id = $1", &[&mid]).await?;
+    let prior = db::query_opt(&tx, "SELECT from_slug, to_slug, thread_n, copy_envelope, copy_plan FROM messages WHERE id = $1", &[&mid]).await?;
     let known = prior.as_ref().is_some_and(|r| {
         r.get::<_, String>(0) == frm
             && r.get::<_, String>(1) == to
@@ -1616,7 +1628,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             request.verify(&tx, _sender, &to, thread_n).await?;
         }
         if known {
-            super::copies::replay(copy.as_ref(), prior.as_ref().and_then(|r| r.get(3)))?
+            super::copies::replay(copy.as_ref(), prior.as_ref().and_then(|r| r.get(3)), prior.as_ref().and_then(|r| r.get(4)))?
         } else {
             copy.as_ref().map(|request| request.receipt(hub, received)).transpose()?
         }
@@ -1652,6 +1664,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     let mut reopened = false;
     let mut translating = false;
     let received = if let Some(row) = inserted {
+        #[cfg(feature = "copy-test")]
+        if let Some(request) = &copy {
+            db::execute(&tx, "UPDATE messages SET copy_plan=$2 WHERE id=$1", &[&mid, &request.plan()]).await?;
+        }
         db::execute(&tx, "UPDATE attachments SET message_id = $1 WHERE id = ANY($2)", &[&mid, &lookup]).await?;
         if let Some(l) = &long {
             l.bind(&tx, &mid, &frm).await?;
@@ -1692,6 +1708,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         }
         // G1: both sides' devices see it (last: heads are already locked in sorted order)
         sync::log_changes(&tx, vec![(frm.clone(), row.get(0)), (to.clone(), row.get(0))]).await?;
+        #[cfg(feature = "copy-test")]
+        if let Some(v) = &envelope {
+            super::route_news::append(&tx, hub, &mid, &v["route_facts"]).await?;
+        }
         received
     } else {
         db::query_one(&tx, "SELECT received_at FROM messages WHERE id = $1", &[&mid]).await?.get(0)
@@ -1706,7 +1726,11 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     }
     if fresh {
         hub.presence.wake([to.as_str()]);
-        hub.presence.wake_sync([frm.as_str()]);
+        if envelope.is_some() {
+            hub.presence.wake([frm.as_str()]);
+        } else {
+            hub.presence.wake_sync([frm.as_str()]);
+        }
         // v2.6.0 / v2.8.0: sending a message monotonically advances `active_at`
         // for any non-invisible kind (the message is stored: a failure here is
         // logged, the send stands)

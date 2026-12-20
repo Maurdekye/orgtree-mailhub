@@ -572,6 +572,10 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         thread_name.as_deref(),
     )
     .await?;
+    #[cfg(feature = "copy-test")]
+    if let Some(f) = &facts {
+        super::route_news::append(&tx, hub, id, f).await?;
+    }
     tx.commit().await?;
 
     remove_files(hub, &files).await;
@@ -580,7 +584,11 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
     // `to_slug`, plus the sender's own synced devices.
     hub.presence.wake([to_slug.as_str()]);
     if from_slug != to_slug {
-        hub.presence.wake_sync([from_slug.as_str()]);
+        if facts.is_some() {
+            hub.presence.wake([from_slug.as_str()]);
+        } else {
+            hub.presence.wake_sync([from_slug.as_str()]);
+        }
     }
     ok(json!({ "cancelled": true }))
 }

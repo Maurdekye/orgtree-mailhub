@@ -19,7 +19,7 @@
   boundary. Schema 31 retains signed facts on the cancellation tombstone
   for the original sender only. Authorize metadata against the signed local
   party even after a slug is registered again. The private recovery GET
-  never marks mail seen. Settlement, metadata news and advertisement stay off.
+  never marks mail seen. Settlement and metadata news are copy-test only.
   [verified: hub/src/api/{copies,retention,history}.rs, hub/src/db.rs,
   hub/tests/copy_acceptance.rs, docs/multi-hub-v1.md §5]
 
@@ -30,6 +30,15 @@
   Never mark custody or presence from a membership request. No advertisement.
   [verified: hub/src/api/unread.rs, hub/src/{sweep,threads}.rs,
   hub/tests/copy_acceptance/unread.rs]
+
+- 2026-12-20: Private schema 34. Compose with schema 33 before persistent
+  use. Verify the sender against the local receipt under the cancellation
+  lock. Acquire journal heads last in owner order, only on change. Check
+  current visibility and local signature again when dereferencing a journal
+  entry. Keep the original send plan separate from outcome generations.
+  The originating outbox alone can resolve uncertain sends. No advertisement.
+  [verified: hub/src/api/{metadata,route_news}.rs,
+  hub/tests/copy_acceptance/metadata.rs, docs/private-route-metadata.md]
 
 - 2026-12-20: Direct routing v1 settlement permanently seals the facts for
   the ID. Later cancellation reports cannot open another send. On receive

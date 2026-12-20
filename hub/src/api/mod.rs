@@ -10,6 +10,8 @@ mod retention;
 #[cfg(feature = "copy-test")]
 mod metadata;
 #[cfg(feature = "copy-test")]
+mod route_news;
+#[cfg(feature = "copy-test")]
 mod unread;
 pub mod blocks;
 #[cfg(feature = "copy-test")]

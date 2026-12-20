@@ -918,6 +918,8 @@ pub(crate) async fn sync_core(
     let Some(viewer_fp) = callers.iter().find(|c| c.slug == slug).map(|c| c.fingerprint.clone()) else {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
+    #[cfg(feature = "copy-test")]
+    let updates = super::route_news::Request::sync(hub, &slug, &viewer_fp, &device, body.get("route_updates"))?;
     // feed_view: this request's viewer entries, made before its first check
     // (a change after it wakes the request) and dropped with the request's
     // future, however it ends
@@ -973,6 +975,10 @@ pub(crate) async fn sync_core(
             }
             let slot = hub.presence.slot_of(&slug);
             let mut listener = hub.presence.sync_listener(&slot);
+            #[cfg(feature = "copy-test")]
+            let route_ready = updates.ready(hub).await?;
+            #[cfg(not(feature = "copy-test"))]
+            let route_ready = false;
             // v2.6.0: soft roster changes so far (read before the check)
             let soft = hub.presence.soft_roster();
             let batch = sync_check(hub, &slug, &viewer_fp, cur, threads_after, reactions_after, feeds_after.as_ref(), feeds_view.as_ref(), client_kinds).await?;
@@ -1006,7 +1012,7 @@ pub(crate) async fn sync_core(
             // a heartbeat for a device in use that asked for them (typing,
             // 2026-10-13): a fresh one it was not told yet
             let typing_news = || in_use && typing.is_some_and(|seen| hub.typing.news(&slug, seen, Instant::now()));
-            if batch.news() || start_now || stop || online_news() || Instant::now() >= deadline || exchange.news().await {
+            if batch.news() || start_now || stop || online_news() || Instant::now() >= deadline || route_ready || exchange.news().await {
                 if let Some(g) = &guard {
                     g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
                 }
@@ -1065,6 +1071,8 @@ pub(crate) async fn sync_core(
     .await;
     parked.finish();
     let mut out = answer?;
+    #[cfg(feature = "copy-test")]
+    updates.finish(hub, &mut out).await?;
     if cfg!(feature = "route-test") {
         exchange.finish(&mut out).await;
         if let Some(g) = &guard {

@@ -206,6 +206,9 @@ async fn metadata_replay_is_opt_in_bounded_and_separate_from_mail() {
     let mut retry = v.clone();
     retry["copy"]["generation"] = json!("67");
     assert_eq!(send_copy(&h, &a, retry).await.code(), 409);
+    let mut shrink = v.clone();
+    shrink["copy"]["intended_legs"] = json!(1);
+    assert_eq!(send_copy(&h, &a, shrink).await.code(), 409);
     assert_eq!(send_copy(&h, &a, v).await.json()["route_facts"], f);
     let next = replace(&h, &b).await;
     assert_eq!(updates(&h, &next, "reader", sync).await["reset"], true);
@@ -241,4 +244,62 @@ async fn metadata_cancel_filters_recipient_and_advances_its_cursor() {
     let expired = poll_updates(&h, &a, &sa["cursor"]).await;
     assert_eq!(expired["reset"], true);
     assert_eq!(expired["changes"], json!([]));
+}
+
+#[tokio::test]
+async fn metadata_parked_poll_wakes_without_custody_or_mail_changes() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+        time::Duration,
+    };
+    let (_pg, _url, h) = feed_hub("journal_park", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let v = multi(&h, &a, &b, "retain").await;
+    let mut f = post(&h, &a, "/api/send", v).await["route_facts"].clone();
+    let start = poll_updates(&h, &a, &json!("")).await;
+    let before = receipt_state(&h, &a, &b).await;
+    let invalid = Call::new("POST", "/api/poll?wait=0")
+        .auth(credentials(&b))
+        .json(json!({"route_updates":{(a.0.clone()):""}}))
+        .send(&h)
+        .await;
+    assert_eq!(invalid.code(), 422);
+    assert_eq!(before, receipt_state(&h, &a, &b).await);
+
+    let mut parked = Box::pin(
+        Call::new("POST", "/api/poll?wait=55")
+            .auth(credentials(&a))
+            .json(json!({"route_updates":{(a.0.clone()):start["cursor"]}}))
+            .send(&h),
+    );
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        poll_fn(|cx| {
+            assert!(parked.as_mut().poll(cx).is_pending());
+            if h.presence.fixture_parked(&a.0) == 1 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        f["generation"] = json!("2");
+        assert_eq!(publish(&h, &a, "retain", &f).await.code(), 200);
+        parked.await
+    })
+    .await
+    .expect("metadata failed to wake poll");
+    assert_eq!(response.code(), 200);
+    let answer = response.json();
+    assert_eq!(
+        answer["route_updates"][&a.0]["changes"],
+        json!([{"id":"retain","route_facts":f}])
+    );
+    assert_eq!(answer["messages"], json!([]));
+    assert_eq!(answer["receipts"], json!([]));
+    let after = receipt_state(&h, &a, &b).await;
+    let mut expected = before;
+    expected[0]["copy_envelope"]["route_facts"] = f;
+    assert_eq!(after, expected);
 }
