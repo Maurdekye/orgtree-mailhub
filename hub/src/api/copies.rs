@@ -9,6 +9,30 @@ use http::StatusCode;
 use orgtree_mailhub_routing::wire::{canonical, parse_unique, sha256, valid_route_id, Content};
 use serde_json::{json, Map, Value};
 
+fn seed_parameter(seed: &[u8; 32]) -> impl tokio_postgres::types::ToSql + Sync + '_ {
+    &seed[..]
+}
+
+#[test]
+fn signing_seed_parameter_redacts_driver_debug_and_preserves_bytea() {
+    use tokio_postgres::types::{IsNull, ToSql, Type};
+    // Never create or format a real key in this test. Keep even the synthetic
+    // input out of failure diagnostics.
+    let synthetic = [0x5au8; 32];
+    let param = seed_parameter(&synthetic);
+    let args: &db::Params<'_> = &[&param];
+    assert!(
+        format!("{args:?}") == "[[redacted]]",
+        "unredacted SQL argument"
+    );
+    let mut wire = bytes::BytesMut::new();
+    assert!(matches!(
+        param.to_sql_checked(&Type::BYTEA, &mut wire),
+        Ok(IsNull::No)
+    ));
+    assert!(wire[..] == synthetic);
+}
+
 pub(crate) async fn signing_key(db: &db::Db, id: &str) -> anyhow::Result<SigningKey> {
     let c = db.get().await?;
     let sql = "SELECT seed FROM route_signing WHERE hub_id=$1";
@@ -21,7 +45,7 @@ pub(crate) async fn signing_key(db: &db::Db, id: &str) -> anyhow::Result<Signing
             db::execute(
                 &c,
                 "INSERT INTO route_signing(hub_id,seed) VALUES($1,$2) ON CONFLICT DO NOTHING",
-                &[&id, &&seed[..]],
+                &[&id, &seed_parameter(&seed)],
             )
             .await?;
             db::query_one(&c, sql, &[&id]).await?
