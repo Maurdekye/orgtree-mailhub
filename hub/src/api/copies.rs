@@ -10,7 +10,7 @@ use orgtree_mailhub_routing::wire::{canonical, parse_unique, sha256, valid_route
 use serde_json::{json, Map, Value};
 
 fn seed_parameter(seed: &[u8; 32]) -> impl tokio_postgres::types::ToSql + Sync + '_ {
-    &seed[..]
+    db::SecretParam(&seed[..])
 }
 
 #[test]

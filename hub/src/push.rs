@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use web_push_native::{p256::PublicKey, Auth, WebPushBuilder};
 
 use crate::api::{ok, refuse, ApiResult, Hub, Req};
+use crate::db::SecretParam;
 use crate::{auth, clock, db, webpush};
 
 #[cfg(all(feature = "push-test", not(debug_assertions)))]
@@ -117,32 +118,6 @@ struct Web {
     cancel_send: bool,
     /// the browser opted into reaction notifications (`reactions: true`, v2.9.0)
     reactions: bool,
-}
-
-/// tokio-postgres logs parameters at DEBUG even though our SQL wrapper does
-/// not. Give the driver a redacted Debug view while preserving the wire value.
-struct SecretParam<T>(T);
-
-impl<T> std::fmt::Debug for SecretParam<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("[redacted]")
-    }
-}
-
-impl<T: tokio_postgres::types::ToSql> tokio_postgres::types::ToSql for SecretParam<T> {
-    fn to_sql(
-        &self,
-        ty: &tokio_postgres::types::Type,
-        out: &mut bytes::BytesMut,
-    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        self.0.to_sql(ty, out)
-    }
-
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        T::accepts(ty)
-    }
-
-    tokio_postgres::types::to_sql_checked!();
 }
 
 fn endpoint_url(endpoint: &str) -> Result<reqwest::Url, &'static str> {

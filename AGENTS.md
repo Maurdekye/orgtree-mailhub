@@ -10,7 +10,11 @@
 - 2026-12-20: Schema 30 stores signed direct acceptance on the same row
   as the message. Keys and selector assignments stay private. The isolated
   copy-test feature exercises inline copies without advertising support.
-  Keep unassigned multi-leg push disabled. [verified: hub/src/api/copies.rs]
+  Wrap signing seeds and push secrets in db::SecretParam at the driver
+  boundary. Before enabling settlement or advertising support, retain the
+  original accepted facts through cancellation in owner-scoped metadata.
+  Test recovery on another sender device and isolation after an owner change.
+  [verified: hub/src/api/copies.rs, hub/src/db.rs, docs/multi-hub-v1.md §5]
 
 - 2026-12-20: Direct routing v1 settlement permanently seals the facts for
   the ID. Later cancellation reports cannot open another send. On receive

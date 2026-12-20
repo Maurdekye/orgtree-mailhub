@@ -27,6 +27,32 @@ pub const ROSTER_LOCK: i64 = 0x6d61_696c_6875_6203;
 
 pub type Params<'a> = [&'a (dyn ToSql + Sync)];
 
+/// tokio-postgres logs parameters at DEBUG even though our SQL wrapper does
+/// not. Give the driver a redacted Debug view while preserving the wire value.
+pub(crate) struct SecretParam<T>(pub(crate) T);
+
+impl<T> std::fmt::Debug for SecretParam<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl<T: tokio_postgres::types::ToSql> tokio_postgres::types::ToSql for SecretParam<T> {
+    fn to_sql(
+        &self,
+        ty: &tokio_postgres::types::Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        self.0.to_sql(ty, out)
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        T::accepts(ty)
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
 /// The embedded migrations, in order. A database records the last one it
 /// applied in `hub_meta.schema_version`.
 const MIGRATIONS: &[(i64, &str, &str)] = &[
