@@ -104,3 +104,223 @@ async fn signed_fact_is_stable_scoped_and_replayable() {
     unsigned.remove("copy");
     assert_eq!(send_copy(&h, &a, packet).await.code(), 409);
 }
+
+fn inline(id: &str, a: &str, b: &str, to: &Id, topic: Option<&str>) -> Value {
+    let convo = topic.map_or_else(|| String::from("main"), |t| format!("thread:{t}"));
+    let digest = Content {
+        from_owner: a,
+        to_owner: b,
+        conversation: &convo,
+        id,
+        kind: None,
+        sent_at: SENT,
+        thread_id: None,
+        reply_to: None,
+        meta: &Value::Null,
+        body_sha256: &sha256(b"clip"),
+        files: &[],
+    }
+    .digest()
+    .unwrap();
+    let mut v = json!({"id":id,"to":to.0,"sent_at":SENT,"body":"clip","copy":{
+        "v":1,"conversation":convo,"from_owner":a,"to_owner":b,"generation":"1","intended_legs":1,
+        "content_digest":digest}});
+    if let Some(t) = topic {
+        v["thread_id"] = json!(t)
+    }
+    v
+}
+async fn post(h: &Arc<Hub>, a: &Id, path: &str, body: Value) -> Value {
+    let r = Call::new("POST", path)
+        .auth(pair(&a.0, &a.1))
+        .json(body)
+        .send(h)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    r.json()
+}
+#[tokio::test]
+async fn named_copy_survives_reopen_with_its_original_fact_and_local_reference() {
+    let (_pg, url, h) = feed_hub("copythread", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let t = post(&h, &a, "/api/threads", json!({"with":b.0,"thread":"topic"})).await;
+    let mut v = inline(
+        "named",
+        &owner(&h, &a).await,
+        &owner(&h, &b).await,
+        &b,
+        Some("topic"),
+    );
+    v["thread_ref"] = t["thread"]["id"].clone();
+    let first = post(&h, &a, "/api/threads/send", v.clone()).await;
+    assert_eq!(first["thread_ref"], v["thread_ref"]);
+    let key = Call::new("GET", "/healthz").send(&h).await.json()["route_key"].clone();
+    let data = h.cfg.data_dir.clone();
+    drop(h);
+    let h = hub(&url, &data, &[("HUB_NAME", "new-name")]).await;
+    assert_eq!(
+        Call::new("GET", "/healthz").send(&h).await.json()["route_key"],
+        key
+    );
+    let retry = post(&h, &a, "/api/threads/send", v.clone()).await;
+    assert_eq!(retry["route_facts"], first["route_facts"]);
+    assert_eq!(retry["duplicate"], true);
+    for who in [&a, &b] {
+        let sync = post(&h, who, "/api/sync", json!({"device_id":"test","wait":0})).await;
+        let message = &sync["changes"][0]["message"];
+        assert_eq!(message["thread_ref"], v["thread_ref"]);
+        assert_eq!(message["thread"], "topic");
+        assert_eq!(message["route_facts"], first["route_facts"]);
+    }
+    let poll = post(&h, &b, "/api/poll?wait=0", json!({})).await;
+    assert_eq!(poll["messages"][0]["route_facts"], first["route_facts"]);
+    v["thread_ref"] = json!("other");
+    let r = Call::new("POST", "/api/threads/send")
+        .auth(pair(&a.0, &a.1))
+        .json(v)
+        .send(&h)
+        .await;
+    assert_eq!(r.code(), 409);
+    assert_eq!(r.json()["code"], "thread_changed");
+}
+#[tokio::test]
+async fn invalid_copy_fails_before_storage_and_legacy_stays_compatible() {
+    let (_pg, _url, h) = feed_hub("copyinvalid", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let from = owner(&h, &a).await;
+    let to = owner(&h, &b).await;
+    let packet = inline("untouched", &from, &to, &b, None);
+    for (path, value) in [
+        ("/id", json!("../")),
+        ("/body", json!("c\0lip")),
+        ("/copy/generation", json!("01")),
+        ("/copy/intended_legs", json!(0)),
+        ("/copy/intended_legs", json!(2)),
+        ("/copy/conversation", json!("thread:topic")),
+    ] {
+        let mut v = packet.clone();
+        *v.pointer_mut(path).unwrap() = value;
+        let r = send_copy(&h, &a, v).await;
+        assert_eq!(r.code(), 422, "{}", r.text());
+        assert_eq!(r.json()["code"], "invalid_copy");
+    }
+    let raw = packet.to_string().replace("\"v\":1", "\"v\":0,\"v\":1");
+    let r = Call::new("POST", "/api/send")
+        .auth(pair(&a.0, &a.1))
+        .content(raw)
+        .send(&h)
+        .await;
+    assert_eq!(r.code(), 422);
+    let r = send_copy(
+        &h,
+        &a,
+        inline("untouched", &from, &"0".repeat(64), &b, None),
+    )
+    .await;
+    assert_eq!(r.code(), 409);
+    assert_eq!(r.json()["code"], "owner_changed");
+    let ordinary = post(
+        &h,
+        &a,
+        "/api/send",
+        json!({"to":b.0,"body":"old","id":"untouched"}),
+    )
+    .await;
+    assert_eq!(ordinary["duplicate"], false);
+    assert!(ordinary.get("route_facts").is_none());
+    assert_eq!(send_copy(&h, &a, packet).await.code(), 409);
+}
+async fn browser(h: &Arc<Hub>, id: &Id, reg: &str) {
+    post(h, id, "/api/sync", json!({"device_id":"browser","wait":0})).await;
+    let wire: Value =
+        serde_json::from_str(include_str!("../../docs/routing-wire-v1.json")).unwrap();
+    let key = B64.decode(wire["p256dh"].as_str().unwrap()).unwrap();
+    let c = h.db.get().await.unwrap();
+    db::execute(&c,"INSERT INTO device_push (slug,device_id,registration,endpoint,destination,p256dh,auth,kind,vapid,navigate,notified_until,push_reactions,cancel_send)
+    VALUES ($1,'browser',$4,'https://fixture.invalid/'||$4,$4,$2,$3,'webpush',$5,'https://fixture.invalid/',0,true,true)",
+    &[&id.0,&key,&vec![3u8;16],&reg,&vec![2u8;32]]).await.unwrap();
+}
+async fn pending(h: &Arc<Hub>, id: &Id) -> i64 {
+    let c = h.db.get().await.unwrap();
+    db::query_one(
+        &c,
+        "SELECT pending::bigint FROM device_push WHERE slug=$1",
+        &[&id.0],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+#[tokio::test]
+async fn selector_assignments_are_scoped_hidden_and_frozen_on_replay() {
+    let (_pg, _url, h) = feed_hub("copyselect", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let from = owner(&h, &a).await;
+    let to = owner(&h, &b).await;
+    browser(&h, &a, "one").await;
+    browser(&h, &b, "two").await;
+    let v = post(
+        &h,
+        &a,
+        "/api/sync",
+        json!({"device_id":"browser","wait":0,
+        "push_dedup":{"epoch":mailhub::clock::now().timestamp_millis()/86400000,"want":true}}),
+    )
+    .await;
+    let selector = |id: &Id| {
+        v["push_dedup"]["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["address"] == id.0)
+            .unwrap()["entries"][0]["selector"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let make = |id: &str, selected: &str| {
+        let mut packet = inline(id, &from, &to, &b, None);
+        packet["copy"]["intended_legs"] = json!(2);
+        packet["copy"]["push_selectors"] = json!({"to":[selected],"from":[]});
+        packet
+    };
+    let hit = selector(&b);
+    let miss = selector(&a);
+    let r = post(&h, &a, "/api/send", make("first", &miss)).await;
+    assert_eq!(r["route_facts"]["settled"], false);
+    assert!(!r.to_string().contains(&miss));
+    assert_eq!(pending(&h, &b).await, 0);
+    assert_eq!(
+        post(&h, &a, "/api/send", make("first", &hit)).await["duplicate"],
+        true
+    );
+    assert_eq!(pending(&h, &b).await, 0);
+    post(&h, &a, "/api/send", make("second", &hit)).await;
+    assert_eq!(pending(&h, &b).await, 1);
+    post(
+        &h,
+        &b,
+        "/api/reactions",
+        json!({"message_id":"second","emoji":"👍","op":"add"}),
+    )
+    .await;
+    assert_eq!(pending(&h, &a).await, 0);
+    let c = h.db.get().await.unwrap();
+    db::execute(
+        &c,
+        "UPDATE device_push SET registration='changed',notified_until=999999 WHERE slug=$1",
+        &[&b.0],
+    )
+    .await
+    .unwrap();
+    post(&h, &a, "/api/send", make("third", &hit)).await;
+    assert_eq!(pending(&h, &b).await, 1);
+    post(&h, &a, "/api/messages/first/cancel", json!({})).await;
+    assert_eq!(pending(&h, &b).await, 1);
+    let poll = post(&h, &b, "/api/poll?wait=0", json!({})).await;
+    assert!(!poll.to_string().contains(&hit));
+    assert!(!poll.to_string().contains("copy_targets"));
+}
