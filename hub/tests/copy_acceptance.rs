@@ -629,6 +629,8 @@ mod local_outcomes;
 mod key_history;
 #[path = "copy_acceptance/key_listing.rs"]
 mod key_listing;
+#[path = "copy_acceptance/composition.rs"]
+mod composition;
 
 /// Reconstruct schema 30 in a disposable database, then let ordinary hub
 /// startup migrate both live and already-cancelled signed direct copies.
