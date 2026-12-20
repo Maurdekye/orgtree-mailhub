@@ -14,17 +14,47 @@ pub(super) fn owns(facts: &Value, hub: &Hub, slug: &str, fp: &str, sent: bool) -
         .is_some_and(|f| f[role] == owner)
 }
 
-/// Update just this holder's outcome. In particular, local cancellation
-/// provides no evidence that an incomplete plan has settled.
-pub(super) fn cancelled(facts: &mut Value, hub: &Hub) {
-    let mut outcomes = facts["outcomes"]
-        .take()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    outcomes.retain(|o| o["hub_id"] != hub.hub_id);
-    outcomes.push(json!({"hub_id":hub.hub_id, "state":"cancelled"}));
-    facts["outcomes"] = Value::Array(outcomes);
+pub(super) enum Terminal {
+    Cancelled,
+    #[cfg(feature = "copy-test")]
+    Refused,
+}
+
+/// Caller holds the live message lock. Only publication of a new
+/// generation can reopen a refusal as pending. An outcome transition
+/// never advances the generation or settles the plan.
+pub(super) fn record_terminal(
+    facts: &mut Value,
+    hub: &Hub,
+    terminal: Terminal,
+) -> super::ApiResult<bool> {
+    let state = match terminal {
+        Terminal::Cancelled => "cancelled",
+        #[cfg(feature = "copy-test")]
+        Terminal::Refused => "refused",
+    };
+    if facts.get("outcomes").is_none() {
+        facts["outcomes"] = json!([]);
+    }
+    let conflict = || {
+        super::ApiError::Body(
+            http::StatusCode::CONFLICT,
+            json!({"code":"copy_conflict","detail":"conflicting direct copy"}),
+        )
+    };
+    let outcomes = facts["outcomes"].as_array_mut().ok_or_else(conflict)?;
+    if let Some(local) = outcomes.iter_mut().find(|o| o["hub_id"] == hub.hub_id) {
+        if local["state"] == state {
+            return Ok(false);
+        }
+        if local["state"] != "pending" {
+            return Err(conflict());
+        }
+        local["state"] = json!(state);
+    } else {
+        outcomes.push(json!({"hub_id":hub.hub_id,"state":state}));
+    }
+    Ok(true)
 }
 
 /// A single snapshot sees the live copy or its tombstone even when

@@ -142,12 +142,18 @@ fn merge(old: &Value, input: &Value, hub_id: &str, tombstone: bool) -> ApiResult
             {
                 return Err(invalid());
             }
-            // A report cannot turn a live local row into a cancellation
-            // or supersede the local cancellation record.
-            if id == hub_id
-                && ((!tombstone && state == "cancelled") || (tombstone && state == "refused"))
-            {
-                return Err(mismatch());
+            // For this holder a terminal report can only echo the
+            // result of /cancel. Never let publication act as an oracle
+            // for whether another device has privately seen the message.
+            if id == hub_id && state != "pending" {
+                let expected = if tombstone { "cancelled" } else { "refused" };
+                if state != expected
+                    || !positions
+                        .get(id)
+                        .is_some_and(|&i| outcomes[i]["state"] == state)
+                {
+                    return Err(mismatch());
+                }
             }
             if let Some(&i) = positions.get(id) {
                 match (outcomes[i]["state"].as_str(), state) {
@@ -172,6 +178,23 @@ fn merge(old: &Value, input: &Value, hub_id: &str, tombstone: bool) -> ApiResult
         return Err(invalid());
     }
     Ok(out)
+}
+
+/// Both publication and an actual refusal write through the same locked
+/// row. Keep the receipt and its journal pointers in one transaction.
+pub(super) async fn write_live(
+    tx: &impl deadpool_postgres::GenericClient,
+    hub: &Hub,
+    id: &str,
+    next: &Value,
+) -> ApiResult<()> {
+    db::execute(
+        tx,
+        "UPDATE messages SET copy_envelope=jsonb_set(copy_envelope,'{route_facts}',$2) WHERE id=$1",
+        &[&id, next],
+    )
+    .await?;
+    super::route_news::append(tx, hub, id, next).await
 }
 
 pub(super) async fn publish(hub: &Hub, req: &mut Req, id: &str) -> ApiResult {
@@ -222,13 +245,17 @@ pub(super) async fn publish(hub: &Hub, req: &mut Req, id: &str) -> ApiResult {
     }
     let next = merge(&old, &input, &hub.hub_id, tombstone)?;
     if next != old {
-        let sql = if tombstone {
-            "UPDATE cancelled_messages SET route_facts=$2 WHERE id=$1"
+        if tombstone {
+            db::execute(
+                &tx,
+                "UPDATE cancelled_messages SET route_facts=$2 WHERE id=$1",
+                &[&id, &next],
+            )
+            .await?;
+            super::route_news::append(&tx, hub, id, &next).await?;
         } else {
-            "UPDATE messages SET copy_envelope=jsonb_set(copy_envelope,'{route_facts}',$2) WHERE id=$1"
-        };
-        db::execute(&tx, sql, &[&id, &next]).await?;
-        super::route_news::append(&tx, hub, id, &next).await?;
+            write_live(&tx, hub, id, &next).await?;
+        }
     }
     tx.commit().await?;
     if next != old {

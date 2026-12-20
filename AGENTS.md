@@ -36,6 +36,9 @@
   lock. Acquire journal heads last in owner order, only on change. Check
   current visibility and local signature again when dereferencing a journal
   entry. Keep the original send plan separate from outcome generations.
+  Only /cancel establishes a local terminal outcome. A genuine refusal on
+  a signed copy commits metadata before the 409. Keep terminal results
+  immutable within each generation. See hub/tests/copy_acceptance/local_outcomes.rs.
   The originating outbox alone can resolve uncertain sends. No advertisement.
   [verified: hub/src/api/{metadata,route_news}.rs,
   hub/tests/copy_acceptance/metadata.rs, docs/private-route-metadata.md]

@@ -513,25 +513,38 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         return refuse(StatusCode::NOT_FOUND, "no such message");
     }
     let is_set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
-    if let Some(read_at) = read_at.as_deref().filter(|s| !s.is_empty()) {
-        return Err(ApiError::Body(
-            StatusCode::CONFLICT,
-            json!({
-                "detail": "Already read, so it can't be unsent",
-                "reason": "already_read",
-                "read_at": read_at,
-                "now": clock::now().timestamp_millis(),
-            }),
-        ));
+    let refusal = if let Some(read_at) = read_at.as_deref().filter(|s| !s.is_empty()) {
+        Some(json!({
+            "detail": "Already read, so it can't be unsent",
+            "reason": "already_read",
+            "read_at": read_at,
+            "now": clock::now().timestamp_millis(),
+        }))
+    } else if (is_set(&delivered_at) && delivered_no_rr) || is_set(&seen_at) || polled_at.is_some() {
+        Some(json!({
+            "detail": "Already delivered, so it can't be unsent",
+            "reason": "already_delivered",
+        }))
+    } else {
+        None
+    };
+    if let Some(body) = refusal {
+        // Only an actual cancellation attempt establishes a refusal. Do
+        // not expose the private reason or read timestamp in route news.
+        #[cfg(feature = "copy-test")]
+        if let Some(f) = &mut facts {
+            if super::retention::record_terminal(f, hub, super::retention::Terminal::Refused)? {
+                super::metadata::write_live(&tx, hub, id, f).await?;
+                tx.commit().await?;
+                hub.presence.wake([from_slug.as_str(), to_slug.as_str()]);
+            }
+        }
+        return Err(ApiError::Body(StatusCode::CONFLICT, body));
     }
-    if (is_set(&delivered_at) && delivered_no_rr) || is_set(&seen_at) || polled_at.is_some() {
-        return Err(ApiError::Body(
-            StatusCode::CONFLICT,
-            json!({
-                "detail": "Already delivered, so it can't be unsent",
-                "reason": "already_delivered",
-            }),
-        ));
+    // Reject contradictory retained evidence under the same row lock
+    // before deleting any attachments or changing the message.
+    if let Some(f) = &mut facts {
+        super::retention::record_terminal(f, hub, super::retention::Terminal::Cancelled)?;
     }
 
     // Attachments (and long-body blob) locked in id order before removal.
@@ -546,9 +559,6 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         db::execute(&tx, "DELETE FROM attachments WHERE id = ANY($1)", &[&files]).await?;
     }
     let now = clock::now();
-    if let Some(f) = &mut facts {
-        super::retention::cancelled(f, hub);
-    }
     db::execute(
         &tx,
         "INSERT INTO cancelled_messages (id, from_slug, to_slug, cancelled_at, route_facts)

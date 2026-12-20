@@ -21,6 +21,15 @@ Only a separately trusted key can confirm a remote report. A seal requires
 all accumulated facts, then keeps them immutable across generations. A
 local cancellation is final even if a sender report arrives later.
 
+Only the local cancellation handler can establish this hub's terminal
+outcome. A genuine already-read or already-delivered refusal on a signed
+copy commits the outcome and journal pointers before returning the usual
+409. Store only "refused" in the outcome. Publication can echo that
+result without learning whether an unread copy could still be cancelled.
+A conflicting terminal result returns 409 copy_conflict before deletion.
+To retry a refused cancellation, first publish pending at a higher
+generation. Unsigned mail keeps the ordinary cancellation path.
+
 The private fixture limits a manifest to the same 64 KiB as an inline body
 because a poll may include 500 envelopes. It reserves 128 bytes on a live
 copy for a future local cancellation. Reject over-limit input or merged
@@ -34,7 +43,7 @@ leg count. Recover it with GET instead of guessing the count on a send.
 
 Each owner retains the last 1,024 journal pointers. A transaction locks
 these heads in sorted order after ordinary mailbox locks. A new acceptance,
-a changed manifest and a successful cancellation each append one pointer
+a changed manifest and a new local cancellation outcome each append one pointer
 per distinct owner. Identical reports do nothing. Notify parked readers
 after commit.
 
