@@ -279,7 +279,7 @@ losslessly. Include question options, answers, fallback text and quotes.
 See [wire examples](routing-wire-v1.json) for known byte sequences and hashes.
 
 Record SHA-256 and size of every completed upload, including body parts.
-On capable hubs POST /api/files and resumable completion return `name`
+On capable hubs POST /api/attachments and resumable completion return `name`
 and lowercase `sha256` alongside `id` and `bytes`. Hash and display the exact
 stored name after the existing platform basename, 255-character prefix,
 empty-name fallback and database text normalization. Stage the same safe
