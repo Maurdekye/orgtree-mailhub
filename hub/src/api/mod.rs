@@ -8,6 +8,8 @@
 
 mod retention;
 #[cfg(feature = "copy-test")]
+mod metadata;
+#[cfg(feature = "copy-test")]
 mod unread;
 pub mod blocks;
 #[cfg(feature = "copy-test")]
@@ -499,7 +501,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
                     return None;
                 }
                 #[cfg(feature = "copy-test")]
-                if *method == Method::GET && id.strip_suffix("/routes").is_some_and(orgtree_mailhub_routing::wire::valid_route_id) {
+                if (*method == Method::GET || *method == Method::POST) && id.strip_suffix("/routes").is_some_and(orgtree_mailhub_routing::wire::valid_route_id) {
                     return Some(Ok(MessageRoutes));
                 }
                 match id.strip_suffix("/body") {
@@ -723,7 +725,11 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         #[cfg(feature = "copy-test")]
         Route::MessageRoutes => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/routes")).unwrap_or_default().to_string();
-            retention::get(hub, req, &id).await
+            if req.method == Method::POST {
+                metadata::publish(hub, req, &id).await
+            } else {
+                retention::get(hub, req, &id).await
+            }
         }
         Route::CancelMessage => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/cancel")).unwrap_or_default().to_string();
