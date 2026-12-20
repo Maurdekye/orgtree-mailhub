@@ -131,3 +131,114 @@ async fn sender_merges_two_real_holders_seals_and_keeps_outcomes() {
         404
     );
 }
+
+async fn updates(h: &Arc<Hub>, id: &Id, device: &str, cursor: &Value) -> Value {
+    post(
+        h,
+        id,
+        "/api/sync",
+        json!({"device_id":device,"wait":0,"route_updates":cursor}),
+    )
+    .await["route_updates"]
+        .clone()
+}
+async fn poll_updates(h: &Arc<Hub>, id: &Id, cursor: &Value) -> Value {
+    post(
+        h,
+        id,
+        "/api/poll?wait=0",
+        json!({"route_updates":{(id.0.clone()):cursor}}),
+    )
+    .await["route_updates"][&id.0]
+        .clone()
+}
+
+#[tokio::test]
+async fn metadata_replay_is_opt_in_bounded_and_separate_from_mail() {
+    let (_pg, _url, h) = feed_hub("journal", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let start = updates(&h, &b, "reader", &json!("")).await;
+    assert_eq!(start["reset"], true);
+    assert_eq!(start["changes"], json!([]));
+    let sync = &start["cursor"];
+    let poll = poll_updates(&h, &a, &json!("")).await;
+    assert_eq!(poll["reset"], true);
+    let v = multi(&h, &a, &b, "retain").await;
+    let mut f = post(&h, &a, "/api/send", v.clone()).await["route_facts"].clone();
+    let before = receipt_state(&h, &a, &b).await;
+    for i in 2..=66 {
+        f["generation"] = json!(i.to_string());
+        f["settled"] = json!(i == 66);
+        let r = publish(&h, &a, "retain", &f).await;
+        assert_eq!(r.code(), 200, "{}", r.text());
+    }
+    assert_eq!(publish(&h, &a, "retain", &f).await.code(), 200);
+    let after = receipt_state(&h, &a, &b).await;
+    assert_eq!(before[2], after[2]);
+    let first = updates(&h, &b, "reader", sync).await;
+    assert_eq!(first["reset"], false);
+    assert_eq!(first["more"], true);
+    assert_eq!(first["changes"].as_array().unwrap().len(), 64);
+    assert_eq!(first["changes"][0], json!({"id":"retain","route_facts":f}));
+    assert_eq!(first, updates(&h, &b, "reader", sync).await);
+    let tail = updates(&h, &b, "reader", &first["cursor"]).await;
+    assert_eq!(tail["more"], false);
+    assert_eq!(tail["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        updates(&h, &b, "reader", &tail["cursor"]).await["changes"],
+        json!([])
+    );
+    assert_eq!(updates(&h, &b, "second", sync).await["reset"], true);
+    assert_eq!(updates(&h, &a, "reader", sync).await["reset"], true);
+    assert_eq!(
+        poll_updates(&h, &a, &poll["cursor"]).await["changes"][0]["route_facts"],
+        f
+    );
+    assert_eq!(
+        updates(&h, &a, "reader", &poll["cursor"]).await["reset"],
+        true
+    );
+    assert!(post(&h, &a, "/api/poll?wait=0", json!({}))
+        .await
+        .get("route_updates")
+        .is_none());
+    let mut retry = v.clone();
+    retry["copy"]["generation"] = json!("67");
+    assert_eq!(send_copy(&h, &a, retry).await.code(), 409);
+    assert_eq!(send_copy(&h, &a, v).await.json()["route_facts"], f);
+    let next = replace(&h, &b).await;
+    assert_eq!(updates(&h, &next, "reader", sync).await["reset"], true);
+    assert_eq!(
+        updates(&h, &next, "reader", &json!("bad")).await["changes"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn metadata_cancel_filters_recipient_and_advances_its_cursor() {
+    let (_pg, _url, h) = feed_hub("journal_cancel", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let sa = poll_updates(&h, &a, &json!("")).await;
+    let sb = poll_updates(&h, &b, &json!("")).await;
+    let v = multi(&h, &a, &b, "retain").await;
+    post(&h, &a, "/api/send", v).await;
+    post(&h, &a, "/api/messages/retain/cancel", json!({})).await;
+    let ra = poll_updates(&h, &a, &sa["cursor"]).await;
+    assert_eq!(
+        ra["changes"][0]["route_facts"]["outcomes"][0]["state"],
+        "cancelled"
+    );
+    let rb = poll_updates(&h, &b, &sb["cursor"]).await;
+    assert_eq!(rb["changes"], json!([]));
+    assert_ne!(rb["cursor"], sb["cursor"]);
+    assert_eq!(rb["reset"], false);
+    let c = h.db.get().await.unwrap();
+    c.execute("UPDATE route_update_heads SET seq=seq+1024", &[])
+        .await
+        .unwrap();
+    let expired = poll_updates(&h, &a, &sa["cursor"]).await;
+    assert_eq!(expired["reset"], true);
+    assert_eq!(expired["changes"], json!([]));
+}
