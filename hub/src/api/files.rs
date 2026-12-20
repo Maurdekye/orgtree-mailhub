@@ -15,6 +15,12 @@ use super::mail::{authed_callers, mark_seen};
 use crate::auth::Caller;
 use sha2::{Digest, Sha256};
 
+use super::{ok, refuse, ApiError, ApiResult, Hub, Req};
+use crate::blobs::{self, UploadFiles};
+use crate::clock;
+use crate::db;
+use crate::wire::{latin1, pg_text, py_basename, py_int, py_prefix, py_strip};
+
 pub(super) fn token(caller: &Caller) -> String {
     super::pictures::owner_token(&caller.slug, &caller.fingerprint)
 }
@@ -30,12 +36,6 @@ pub(super) async fn check_owner(c: &impl deadpool_postgres::GenericClient, slug:
     }
     Ok(())
 }
-
-use super::{ok, refuse, ApiError, ApiResult, Hub, Req};
-use crate::blobs::{self, UploadFiles};
-use crate::clock;
-use crate::db;
-use crate::wire::{latin1, pg_text, py_basename, py_int, py_prefix, py_strip};
 
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
@@ -249,8 +249,10 @@ pub async fn message_body(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult 
     } else {
         db::query_opt(
             &c,
-            "SELECT body, body_part, from_slug, copy_envelope FROM messages
-              WHERE id = $1 AND ((from_slug = $2 AND sender_deleted_at IS NULL) OR (to_slug = $2 AND recipient_deleted_at IS NULL))",
+            "SELECT m.body, m.body_part, m.from_slug, m.copy_envelope, a.id, a.upload_owner, a.recipient_owner
+               FROM messages m LEFT JOIN attachments a ON a.id=m.body_part
+              WHERE m.id=$1 AND ((m.from_slug=$2 AND m.sender_deleted_at IS NULL)
+                               OR (m.to_slug=$2 AND m.recipient_deleted_at IS NULL))",
             &[&id, &me],
         )
         .await?
@@ -262,8 +264,16 @@ pub async fn message_body(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult 
             return refuse(StatusCode::FORBIDDEN, "not yours");
         }
     }
-    if let Some(part) = row.get::<_, Option<&str>>(1) {
-        readable(&c, &[who], part).await?;
+    // A committed sweep may still have disk work to do. Preserve the
+    // expired-body response even while a reclaimed file is on disk.
+    if row.get::<_, Option<&str>>(1).is_some() {
+        if row.get::<_, Option<&str>>(4).is_none() {
+            return refuse(StatusCode::GONE, "blob expired");
+        }
+        if row.get::<_, Option<&str>>(5).is_some()
+            && row.get::<_, Option<String>>(if sent { 5 } else { 6 }) != Some(token(&who)) {
+            return refuse(StatusCode::FORBIDDEN, "not yours");
+        }
     }
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
     drop(c);

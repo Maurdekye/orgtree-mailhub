@@ -1447,7 +1447,8 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     }
     // Legacy requests can also name protected uploads. Lock both parties
     // in the same order before binding any new private attachment.
-    let protect = cfg!(feature="copy-test") && (long.is_some() || body.get("attachments").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty())));
+    let protect = cfg!(feature = "copy-test")
+        && (long.is_some() || body.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
     if (into_thread.is_some() || copying || protect) && frm != to {
         let both: &[&str] = &[frm.as_str(), to.as_str()];
         let rows = db::query(&tx, "SELECT slug FROM identities WHERE slug = ANY($1) ORDER BY slug FOR UPDATE", &[&both]).await?;
@@ -1721,8 +1722,12 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             db::execute(&tx, "UPDATE attachments SET recipient_owner=$1 WHERE id=ANY($2) AND upload_owner IS NOT NULL",
                 &[recipient,&locking]).await?;
             if let Some(LongBody { uploaded: false, part, .. }) = &long {
-                db::execute(&tx, "UPDATE attachments SET upload_owner=$2, recipient_owner=$3 WHERE id=$1",
-                    &[part,&proof,recipient]).await?;
+                #[cfg(feature = "copy-test")]
+                let digest = copy.as_ref().map(|request| &request.payload.body_hash);
+                #[cfg(not(feature = "copy-test"))]
+                let digest: Option<&String> = None;
+                db::execute(&tx, "UPDATE attachments SET upload_owner=$2, recipient_owner=$3, verified_sha256=$4 WHERE id=$1",
+                    &[part, &proof, recipient, &digest]).await?;
             }
         }
         // v2.4.0: a translation for its reader, after commit, in the worker;

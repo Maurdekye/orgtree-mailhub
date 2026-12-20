@@ -1,5 +1,14 @@
 # Mail hub development invariants
 
+- 2026-12-20: Private schema 35 on disposable databases only. Keep
+  expected hashes separate from observed bytes. Copy acceptance requires
+  upload-owner proof, full body bytes and ordered file descriptors. Count
+  repeated IDs for quota and digest, lock each once after the message,
+  and reclaim only committed sweep claims. Preserve legacy names and
+  withhold verified descriptors from replacement owners. No advertisement.
+  [verified: hub/src/api/{payload,files,mail,transfers}.rs, hub/src/sweep.rs,
+  hub/tests/copy_acceptance/payload.rs]
+
 - 2026-12-20: Private copy-test CLI route-key list --json reads a public
   history view only. Preserve the read-only snapshot, local database guard
   and generic failure. Do not initialize missing state, boot the hub or
