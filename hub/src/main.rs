@@ -33,6 +33,24 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    // Private comparison fixture. Keep this away from the ordinary CLI
+    // config diagnostics, startup routines, migrations and HTTP clients.
+    #[cfg(feature = "copy-test")]
+    if cmd == "route-key" {
+        if args.len() != 3 || args[1] != "list" || args[2] != "--json" {
+            eprintln!("usage: orgtree-mailhub route-key list --json");
+            return ExitCode::FAILURE;
+        }
+        let view = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .ok().and_then(|rt| rt.block_on(mailhub::route_inspection::listing()));
+        return match view {
+            Some(v) => { println!("{v}"); ExitCode::SUCCESS }
+            None => {
+                eprintln!("orgtree-mailhub: route key history unavailable");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {

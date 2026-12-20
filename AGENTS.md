@@ -1,5 +1,11 @@
 # Mail hub development invariants
 
+- 2026-12-20: Private copy-test CLI route-key list --json reads a public
+  history view only. Preserve the read-only snapshot, local database guard
+  and generic failure. Do not initialize missing state, boot the hub or
+  access signing material. [verified: hub/src/route_inspection.rs,
+  hub/tests/copy_acceptance/key_listing.rs, docs/route-key-comparison.md]
+
 - 2026-12-20: Schema 33 migrates existing v1 signing state into separate
   public history. Only the private copy-test startup creates signing state.
   Serialize on the hub identity and commit seed and public history together.

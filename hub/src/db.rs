@@ -139,10 +139,13 @@ impl Db {
     }
 
     pub fn new(cfg: &Config) -> Result<Db> {
-        let pg = Self::config_for(cfg)?;
+        Self::from_pg(Self::config_for(cfg)?, cfg.pool_size)
+    }
+
+    pub(crate) fn from_pg(pg: tokio_postgres::Config, pool_size: usize) -> Result<Db> {
         let mgr = Manager::from_config(pg, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
         let pool = Pool::builder(mgr)
-            .max_size(cfg.pool_size)
+            .max_size(pool_size)
             .runtime(deadpool_postgres::Runtime::Tokio1)
             .timeouts(Timeouts { wait: Some(Duration::from_secs(30)), create: Some(Duration::from_secs(10)), recycle: Some(Duration::from_secs(5)) })
             .build()

@@ -42,6 +42,9 @@ async fn key_listing_seed_denied_and_public_rotation_vectors() {
         std::env::var_os("HUB_TEST_DATABASE_URL").is_none(),
         "run this role fixture with HUB_TEST_PG only"
     );
+    // Configuration failures must also keep their details out of diagnostics.
+    unavailable("host=local.invalid password=synthetic");
+    unavailable("invalid_field=synthetic");
     let pg = TestPg::start();
     let url = pg.fresh_db("inspect").await;
     let c = sql_client(&url).await;
