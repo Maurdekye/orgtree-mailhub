@@ -232,3 +232,125 @@ async fn legacy_cancel_and_refusal_do_not_write_route_news() {
         assert_eq!(routes(&h, id, credentials(&a)).await.code(), 404);
     }
 }
+
+const LIMIT: usize = 64 * 1024;
+
+fn encoded(v: &Value) -> usize {
+    serde_json::to_vec(v).unwrap().len()
+}
+
+// Structural remote reports let us exercise the exact wire bound without
+// provisioning a hundred hubs. Only the original local signature is trusted.
+fn fill(mut page: Value, target: usize) -> Value {
+    let mut remaining = target - encoded(&page);
+    let mut extra = page["facts"][0].clone();
+    extra["name"] = json!("x");
+    let bytes = encoded(&extra) + 1; // comma
+    let facts = page["facts"].as_array_mut().unwrap();
+    while remaining >= bytes {
+        extra["hub_id"] = json!(uuid::Uuid::new_v4().to_string());
+        facts.push(extra.clone());
+        remaining -= bytes;
+    }
+    for f in &mut facts[1..] {
+        let pad = remaining.min(126);
+        f["name"] = json!("x".repeat(1 + pad));
+        remaining -= pad;
+        if remaining == 0 {
+            break;
+        }
+    }
+    assert_eq!(encoded(&page), target);
+    page
+}
+
+#[tokio::test]
+async fn manifest_replays_prior_limit_refusal_and_retries_at_next_generation() {
+    let (_pg, _url, h) = feed_hub("manifest_retry", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let second = second_device(&h, &a).await;
+    for (id, target) in [("old-limit", LIMIT - 128), ("full-limit", LIMIT)] {
+        let mut v = inline(id, &owner(&h, &a).await, &owner(&h, &b).await, &b, None);
+        v["copy"]["intended_legs"] = json!(200);
+        v["copy"]["push_selectors"] = json!({"to":[],"from":[]});
+        let local = post(&h, &a, "/api/send", v).await["route_facts"].clone();
+        let room = encoded(&reported(&h, &local, "cancelled")) - encoded(&local);
+        let target = if target == LIMIT {
+            LIMIT - room
+        } else {
+            target
+        };
+        let base = fill(local, target);
+        assert_eq!(metadata::publish(&h, &a, id, &base).await.code(), 200);
+        let receipt = json!({"receipts":[{"id":id,"state":"read","at":SENT}]});
+        assert_eq!(post(&h, &b, "/api/receipts", receipt).await["recorded"], 1);
+        assert_eq!(cancel(&h, &a, id).await.json()["reason"], "already_read");
+        let refused = reported(&h, &base, "refused");
+        assert_eq!(observe(&h, &second, id).await, refused);
+        let pos = journal(&h).await;
+        assert_eq!(metadata::publish(&h, &a, id, &refused).await.code(), 200);
+        assert_eq!(journal(&h).await, pos);
+        let mut pending = reported(&h, &base, "pending");
+        pending["generation"] = json!("2");
+        assert_eq!(metadata::publish(&h, &a, id, &pending).await.code(), 200);
+        assert_eq!(observe(&h, &second, id).await, pending);
+        assert_eq!(cancel(&h, &a, id).await.json()["reason"], "already_read");
+        assert_eq!(
+            observe(&h, &second, id).await,
+            reported(&h, &pending, "refused")
+        );
+    }
+}
+
+#[tokio::test]
+async fn manifest_reserves_only_the_missing_bytes_for_local_cancellation() {
+    let (_pg, _url, h) = feed_hub("manifest_cap", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let second = second_device(&h, &a).await;
+    for (id, state) in [
+        ("empty", None),
+        ("other", Some("remote")),
+        ("present", Some("local")),
+    ] {
+        let mut v = inline(id, &owner(&h, &a).await, &owner(&h, &b).await, &b, None);
+        v["copy"]["intended_legs"] = json!(200);
+        v["copy"]["push_selectors"] = json!({"to":[],"from":[]});
+        let original = post(&h, &a, "/api/send", v).await["route_facts"].clone();
+        let mut base = original.clone();
+        if let Some(side) = state {
+            let mut holder = h.hub_id.clone();
+            if side == "remote" {
+                holder = uuid::Uuid::new_v4().to_string();
+                let mut remote = base["facts"][0].clone();
+                remote["hub_id"] = json!(holder);
+                base["facts"].as_array_mut().unwrap().push(remote);
+            }
+            base["outcomes"] = json!([{"hub_id":holder,"state":"pending"}]);
+        }
+        let mut full = reported(&h, &base, "cancelled");
+        if state == Some("remote") {
+            full["outcomes"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, base["outcomes"][0].clone());
+        }
+        let room = encoded(&full) - encoded(&base);
+        let before = journal(&h).await;
+        let over = fill(base.clone(), LIMIT - room + 1);
+        assert!(encoded(&over) <= LIMIT);
+        assert_eq!(metadata::publish(&h, &a, id, &over).await.code(), 422);
+        assert_eq!(journal(&h).await, before);
+        assert_eq!(observe(&h, &second, id).await, original);
+        let exact = fill(base, LIMIT - room);
+        assert_eq!(metadata::publish(&h, &a, id, &exact).await.code(), 200);
+        full["facts"] = exact["facts"].clone();
+        assert_eq!(encoded(&full), LIMIT);
+        assert_eq!(cancel(&h, &a, id).await.code(), 200);
+        assert_eq!(observe(&h, &second, id).await, full);
+        let pos = journal(&h).await;
+        assert_eq!(metadata::publish(&h, &a, id, &full).await.code(), 200);
+        assert_eq!(journal(&h).await, pos);
+    }
+}
