@@ -400,3 +400,189 @@ async fn two_hubs_accept_one_logical_identity_without_relay_or_shared_keys() {
         assert_eq!(v["messages"][0]["route_facts"], *fact);
     }
 }
+
+async fn routes(h: &Arc<Hub>, id: &str, auth: String) -> Resp {
+    Call::new("GET", &format!("/api/messages/{id}/routes"))
+        .auth(auth)
+        .send(h)
+        .await
+}
+
+fn credentials(a: &Id) -> String {
+    pair(&a.0, &a.1)
+}
+
+async fn replace(h: &Arc<Hub>, a: &Id) -> Id {
+    post(h, a, "/api/unregister", json!({})).await;
+    let new = (a.0.clone(), token_hex16());
+    post(
+        h,
+        &new,
+        "/api/register",
+        json!({"slug":new.0,"org_name":"next","username":"next","kind":"person"}),
+    )
+    .await;
+    new
+}
+
+#[tokio::test]
+async fn retained_cancel_recovers_exact_fact_on_another_device() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let (_pg, url, h) = feed_hub("retained", &[]).await;
+    let data = h.cfg.data_dir.clone();
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let other = register(&h, "other").await;
+    let identity = SigningKey::from_bytes(&[47; 32]);
+    let device = SigningKey::from_bytes(&[55; 32]);
+    post(
+        &h,
+        &a,
+        "/api/identity",
+        json!({"identity_key":B64.encode(identity.verifying_key().to_bytes())}),
+    )
+    .await;
+    let pk = B64.encode(device.verifying_key().to_bytes());
+    let cert = mailhub::api::keys::device_certificate(&a.0, "second", &pk, SENT);
+    let r = Call::new("POST", "/api/devices")
+        .json(
+            json!({"slug":a.0,"device_id":"second","public_key":pk,"created":SENT,
+        "signature":B64.encode(identity.sign(cert.as_bytes()).to_bytes()),"name":"second"}),
+        )
+        .send(&h)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let second = || {
+        let ms = chrono::Utc::now().timestamp_millis();
+        let call = mailhub::auth::call_message(&a.0, "second", ms);
+        format!(
+            "{}:dev1.second.{ms}.{}",
+            a.0,
+            B64.encode(device.sign(call.as_bytes()).to_bytes())
+        )
+    };
+    let v = inline(
+        "retain",
+        &owner(&h, &a).await,
+        &owner(&h, &b).await,
+        &b,
+        None,
+    );
+    let mut facts = post(&h, &a, "/api/send", v.clone()).await["route_facts"].clone();
+    let live = routes(&h, "retain", credentials(&b)).await;
+    assert_eq!(live.code(), 200, "{}", live.text());
+    assert_eq!(live.json(), json!({"route_facts":facts}));
+    assert_eq!(routes(&h, "retain", second()).await.json(), live.json());
+    assert_eq!(routes(&h, "retain", credentials(&other)).await.code(), 404);
+    assert_eq!(routes(&h, "retain", String::new()).await.code(), 401);
+    assert_eq!(
+        routes(
+            &h,
+            "retain",
+            format!("{},{}", credentials(&a), credentials(&b))
+        )
+        .await
+        .code(),
+        422
+    );
+    let cancel = "/api/messages/retain/cancel";
+    assert_eq!(post(&h, &a, cancel, json!({})).await["cancelled"], true);
+    assert_eq!(
+        post(&h, &a, cancel, json!({})).await["already_cancelled"],
+        true
+    );
+    drop(h);
+    let h = hub(&url, &data, &[("HUB_NAME", "different")]).await;
+    facts["outcomes"] = json!([{"hub_id":h.hub_id,"state":"cancelled"}]);
+    assert_eq!(
+        routes(&h, "retain", second()).await.json(),
+        json!({"route_facts":facts})
+    );
+    assert_eq!(routes(&h, "retain", credentials(&b)).await.code(), 404);
+    assert_eq!(routes(&h, "retain", credentials(&other)).await.code(), 404);
+    assert_eq!(send_copy(&h, &a, v).await.code(), 409);
+    let c = h.db.get().await.unwrap();
+    assert!(
+        db::query_opt(&c, "SELECT 1 FROM messages WHERE id='retain'", &[])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let next = replace(&h, &a).await;
+    assert_eq!(routes(&h, "retain", second()).await.code(), 401);
+    assert_eq!(routes(&h, "retain", credentials(&next)).await.code(), 404);
+    assert_eq!(
+        Call::new("POST", cancel)
+            .auth(credentials(&next))
+            .json(json!({}))
+            .send(&h)
+            .await
+            .code(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn retained_visibility_scopes_each_owner_and_keeps_partial_unsettled() {
+    let (_pg, _url, h) = feed_hub("retainroles", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let from = owner(&h, &a).await;
+    let to = owner(&h, &b).await;
+    let mut v = inline("partial", &from, &to, &b, None);
+    v["copy"]["intended_legs"] = json!(2);
+    v["copy"]["push_selectors"] = json!({"to":[],"from":[]});
+    let mut facts = post(&h, &a, "/api/send", v).await["route_facts"].clone();
+    assert_eq!(facts["settled"], false);
+    post(&h, &a, "/api/messages/partial/cancel", json!({})).await;
+    facts["outcomes"] = json!([{"hub_id":h.hub_id,"state":"cancelled"}]);
+    assert_eq!(
+        routes(&h, "partial", credentials(&a)).await.json(),
+        json!({"route_facts":facts})
+    );
+    post(
+        &h,
+        &a,
+        "/api/send",
+        json!({"id":"legacy","to":b.0,"body":"legacy"}),
+    )
+    .await;
+    assert_eq!(routes(&h, "legacy", credentials(&a)).await.code(), 404);
+    for id in ["live", "hidden"] {
+        post(&h, &a, "/api/send", inline(id, &from, &to, &b, None)).await;
+    }
+    assert_eq!(
+        Call::new("DELETE", "/api/messages/hidden")
+            .auth(credentials(&a))
+            .send(&h)
+            .await
+            .code(),
+        200
+    );
+    assert_eq!(routes(&h, "hidden", credentials(&a)).await.code(), 404);
+    assert_eq!(routes(&h, "hidden", credentials(&b)).await.code(), 200);
+    let next = replace(&h, &a).await;
+    assert_eq!(routes(&h, "live", credentials(&next)).await.code(), 404);
+    assert_eq!(
+        Call::new("POST", "/api/messages/live/cancel")
+            .auth(credentials(&next))
+            .json(json!({}))
+            .send(&h)
+            .await
+            .code(),
+        404
+    );
+    assert_eq!(routes(&h, "live", credentials(&b)).await.code(), 200);
+    let next_b = replace(&h, &b).await;
+    assert_eq!(routes(&h, "live", credentials(&next_b)).await.code(), 404);
+    for (viewer, peer) in [(&next, &next_b), (&next_b, &next)] {
+        let history = Call::new("GET", &format!("/api/history?with={}", peer.0))
+            .auth(credentials(viewer))
+            .send(&h)
+            .await;
+        assert_eq!(history.code(), 200);
+        assert!(!history.text().contains("route_facts"));
+        let sync = post(&h, viewer, "/api/sync", json!({"device_id":"new","wait":0})).await;
+        assert!(!sync.to_string().contains("route_facts"));
+    }
+}
