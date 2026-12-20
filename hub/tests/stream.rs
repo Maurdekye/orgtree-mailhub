@@ -886,3 +886,21 @@ async fn t_lockdown_the_stream_shows_a_closed_viewer_only_the_lock() {
     r.hub.shutdown.cancel();
     let _ = r.serving.await;
 }
+
+#[cfg(feature = "route-test")]
+#[tokio::test]
+async fn private_route_pages_on_both_frame_types() {
+    let r = rig(&[]).await;
+    let a = register(&r.hub, "ann", "person").await;
+    let mut ws = open(r.full, Some(&pair(&a.0,&a.1))).await;
+    hello(&mut ws,None).await;
+    let want = json!({"want":true,"epoch":mailhub::clock::now().timestamp_millis()/86400000});
+    say(&mut ws,json!({"id":1,"type":"sync","body":{"device_id":"phone","routes":want,"wait":0}})).await;
+    let sync = json_frame(&mut ws).await;
+    assert_eq!(sync["status"],200);
+    assert!(sync["body"]["routes"]["peers"].is_array());
+    say(&mut ws,json!({"id":2,"type":"poll","body":{"routes":{(&a.0):want},"wait":0}})).await;
+    let poll = json_frame(&mut ws).await;
+    assert_eq!(poll["status"],200);
+    assert!(poll["body"]["routes"][&a.0]["peers"].is_array());
+}

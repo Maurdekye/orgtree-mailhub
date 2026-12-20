@@ -148,3 +148,142 @@ async fn poll_only_projects_authenticated_callers_and_valid_epochs() {
     assert!(bad["routes"].get("peers").is_none());
     assert!(bad["cursor"].is_string());
 }
+
+async fn observe(h: &Arc<Hub>, id: &Id) -> Value {
+    let r = Call::new("POST", "/api/sync")
+        .auth(pair(&id.0, &id.1))
+        .json(json!({"device_id":"viewer","routes":want(),"push_dedup":want(),"wait":0}))
+        .send(h)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    r.json()
+}
+fn find_peer(r: &Value, k: &str, id: &Id) -> Value {
+    r[k]["peers"]
+        .as_array()
+        .expect("observation page")
+        .iter()
+        .find(|p| p["address"] == id.0)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+#[tokio::test]
+async fn closed_browser_is_separate_and_blocked_profiles_are_hidden() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let (_pg, _url, h) = feed_hub("routepush", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let c = register(&h, "carol").await;
+    let wire: Value =
+        serde_json::from_str(include_str!("../../docs/routing-wire-v1.json")).unwrap();
+    let key = URL_SAFE_NO_PAD
+        .decode(wire["p256dh"].as_str().unwrap())
+        .unwrap();
+    sync(&h, &b, "browser", ad(1, false)).await;
+    let conn = h.db.get().await.unwrap();
+    db::execute(&conn,"INSERT INTO device_push (slug,device_id,registration,endpoint,destination,p256dh,auth,kind,vapid,navigate,notified_until)
+    VALUES ($1,'browser','fixture-1','https://fixture.invalid/','fixture',$2,$3,'webpush',$4,'https://fixture.invalid/',0)",&[&b.0,&key,&vec![3u8;16],&vec![2u8;32]]).await.unwrap();
+    sync(&h, &b, "browser", ad(1, true)).await;
+    db::execute(
+        &conn,
+        "UPDATE device_push SET route_synced_at=now()-interval '25 hours' WHERE slug=$1",
+        &[&b.0],
+    )
+    .await
+    .unwrap();
+    let first = observe(&h, &a).await;
+    assert_eq!(find_peer(&first, "routes", &b)["devices"], json!([]));
+    let entry = |v: &Value| find_peer(v, "push_dedup", &b)["entries"][0].clone();
+    let old = entry(&first);
+    for field in ["group", "selector"] {
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(old[field].as_str().unwrap())
+                .unwrap()
+                .len(),
+            16
+        );
+        assert_ne!(old[field], entry(&observe(&h, &c).await)[field]);
+    }
+    assert!(!first["push_dedup"]
+        .to_string()
+        .contains(wire["p256dh"].as_str().unwrap()));
+    assert!(!first["push_dedup"].to_string().contains("fixture"));
+    db::execute(
+        &conn,
+        "UPDATE device_push SET registration='fixture-2' WHERE slug=$1",
+        &[&b.0],
+    )
+    .await
+    .unwrap();
+    let next = entry(&observe(&h, &a).await);
+    assert_eq!(next["group"], old["group"]);
+    assert_ne!(next["selector"], old["selector"]);
+    sync(&h, &b, "browser", ad(2, false)).await;
+    let r = Call::new("POST", "/api/status")
+        .auth(pair(&b.0, &b.1))
+        .json(json!({"status":"invisible"}))
+        .send(&h)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let invisible = observe(&h, &a).await;
+    assert_eq!(find_peer(&invisible, "routes", &b)["devices"], json!([]));
+    assert_eq!(entry(&invisible)["group"], old["group"]);
+    block(&h, &b, &a.0).await;
+    for (me, them) in [(&a, &b), (&b, &a)] {
+        let page = observe(&h, me).await;
+        for field in ["routes", "push_dedup"] {
+            assert!(find_peer(&page, field, them).is_null());
+            assert!(!find_peer(&page, field, me).is_null());
+        }
+    }
+    assert_eq!(
+        entry(&observe(&h, &c).await)["group"]
+            .as_str()
+            .unwrap()
+            .len(),
+        22
+    );
+}
+#[tokio::test]
+async fn parked_poll_observes_lease_then_block_without_mail() {
+    use tokio::time::{timeout, Duration};
+    let (_pg, _url, h) = feed_hub("routewait", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let request = |route: Value, wait: u8| {
+        Call::new("POST", &format!("/api/poll?wait={wait}"))
+            .auth(pair(&a.0, &a.1))
+            .json(json!({"routes":{(&a.0):route}}))
+    };
+    let mut rev = request(want(), 0).send(&h).await.json()["routes"][&a.0]["rev"].clone();
+    for first in [true, false] {
+        let mut ask = want();
+        ask["rev"] = rev;
+        let future = request(ask, 20).send(&h);
+        tokio::pin!(future);
+        assert!(timeout(Duration::from_millis(100), &mut future)
+            .await
+            .is_err());
+        if first {
+            sync(&h, &b, "phone", ad(5, false)).await;
+        } else {
+            block(&h, &a, &b.0).await;
+        }
+        let out = timeout(Duration::from_secs(3), future)
+            .await
+            .expect("wake without mail");
+        assert_eq!(out.code(), 200, "{}", out.text());
+        let page = &out.json()["routes"][&a.0];
+        assert_ne!(page["rev"], rev);
+        rev = page["rev"].clone();
+        assert_eq!(
+            page["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["address"] == b.0),
+            first
+        );
+    }
+}
