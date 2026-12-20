@@ -17,6 +17,7 @@ pub struct PollSession {
     config: PollConfig,
     thread_cursors: BTreeMap<String, String>,
     feeds_cursors: Option<BTreeMap<String, String>>,
+    route_start: usize,
 }
 
 impl PollSession {
@@ -28,6 +29,7 @@ impl PollSession {
             config,
             thread_cursors,
             feeds_cursors,
+            route_start: 0,
         }
     }
 
@@ -130,13 +132,16 @@ impl PollSession {
             }
         }
 
+        let extra = crate::route_exchange::poll(exchanges, &auth, &caps, &http_map, self.route_start);
+        if !exchanges.is_empty() {
+            self.route_start = (self.route_start + 1) % exchanges.len();
+        }
         let http_body = if http_map.is_empty() {
             None
         } else {
             Some(Value::Object(http_map))
         };
 
-        let extra = crate::route_exchange::poll(exchanges, &auth, &caps);
         // A final suspension must not park, even if we drop optional fields
         // to fit the request or retry after validation failure.
         let wait = if exchanges.iter().any(|e| e.suspends(&auth)) {
@@ -150,11 +155,9 @@ impl PollSession {
             let mut stream = stream_map.clone();
             stream.extend(extra.clone());
             stream.insert("wait".into(), json!(wait.min(25)));
-            if crate::route_exchange::fits(&stream, "poll") {
-                let mut http = http_body.clone().unwrap_or_else(|| json!({}));
-                http.as_object_mut().unwrap().extend(extra);
-                extended = Some((Value::Object(stream), http));
-            }
+            let mut http = http_body.clone().unwrap_or_else(|| json!({}));
+            http.as_object_mut().unwrap().extend(extra);
+            extended = Some((Value::Object(stream), http));
         }
         let legacy = Value::Object(stream_map);
         let ordinary = || self.client.poll_raw(

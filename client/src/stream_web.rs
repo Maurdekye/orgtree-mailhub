@@ -153,9 +153,7 @@ impl WsSocket {
 
         match welcome {
             Ok(Ok(Some(v))) if v.get("type").and_then(Value::as_str) == Some("welcome") => {
-                let info = WelcomeInfo {
-                    version: v.get("version").and_then(Value::as_str).map(str::to_string),
-                };
+                let info = WelcomeInfo::parse(&v);
                 Ok((sock, info))
             }
             Ok(Err(Some((code, reason)))) => Err(OpenError::Closed { code, reason }),

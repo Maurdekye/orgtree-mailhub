@@ -151,6 +151,20 @@ impl StreamOp {
 #[cfg(feature = "stream")]
 pub(crate) struct WelcomeInfo {
     pub(crate) version: Option<String>,
+    max_request: usize,
+}
+
+#[cfg(feature = "stream")]
+impl WelcomeInfo {
+    pub(crate) fn parse(v: &Value) -> Self {
+        Self {
+            version: v.get("version").and_then(Value::as_str).map(str::to_string),
+            max_request: match v.get("max_request") {
+                None => 65536,
+                Some(n) => n.as_u64().unwrap_or(0).min(65536) as usize,
+            },
+        }
+    }
 }
 
 #[cfg(feature = "stream")]
@@ -178,6 +192,7 @@ pub(crate) enum WsEvent {
 #[cfg(feature = "stream")]
 struct Conn {
     ws: WsSocket,
+    welcome: WelcomeInfo,
     auth_fp: String,
     token_fp: String,
     opened: Instant,
@@ -221,6 +236,7 @@ fn ws_close_4403_error(reason: &str) -> Error {
 #[cfg(feature = "stream")]
 enum Trip {
     Answer(u16, Value),
+    OverBudget,
     Retry,
     Fail(Error),
 }
@@ -410,10 +426,11 @@ impl StreamCarrier {
         match res {
             Ok((ws, welcome)) => {
                 if welcome.version.is_some() && welcome.version != g.version {
-                    g.version = welcome.version;
+                    g.version = welcome.version.clone();
                 }
                 g.conn = Some(Conn {
                     ws,
+                    welcome,
                     auth_fp,
                     token_fp,
                     opened: Instant::now(),
@@ -500,17 +517,20 @@ impl StreamCarrier {
 
     #[cfg(feature = "stream")]
     async fn trip(&self, g: &mut Inner, op: StreamOp, body: &Value, wait_secs: u64) -> Trip {
-        g.next_id += 1;
-        let id = g.next_id;
+        let id = g.next_id + 1;
         let frame = json!({
             "type": op.as_str(),
             "id": id,
             "body": body,
-        });
+        }).to_string();
+        if frame.len() > g.conn.as_ref().expect("open stream").welcome.max_request {
+            return Trip::OverBudget;
+        }
+        g.next_id = id;
         let deadline = Duration::from_secs(wait_secs) + self.cfg.answer_slack;
         let outcome = {
             let conn = g.conn.as_mut().expect("open stream");
-            match conn.ws.send_text(frame.to_string()).await {
+            match conn.ws.send_text(frame).await {
                 Err(code) => Err((code, String::new())),
                 Ok(()) => match rt::timeout(deadline, async {
                     loop {
@@ -713,7 +733,33 @@ impl StreamCarrier {
                     continue;
                 }
 
-                match Box::pin(self.trip(&mut g, op, body, wait_secs)).await {
+                // Never write a frozen set of private fields after opening
+                // a socket to a different version or re-probing a 403.
+                let payload = if crate::route_exchange::extended(body) {
+                    let version = g.conn.as_ref().expect("open stream").welcome.version.as_deref();
+                    let mut caps = Box::pin(probe_caps(false)).await?;
+                    if version != caps.version() {
+                        caps = Box::pin(probe_caps(true)).await?;
+                    }
+                    if !caps.stream {
+                        g.conn = None;
+                        g.probed = false;
+                        continue;
+                    }
+                    crate::route_exchange::negotiated(body,
+                        (version.is_some() && version == caps.version()).then_some(&caps))
+                } else {
+                    std::borrow::Cow::Borrowed(body)
+                };
+                match Box::pin(self.trip(&mut g, op, &payload, wait_secs)).await {
+                    Trip::OverBudget => {
+                        // Nothing was sent. Preserve this socket for smaller requests.
+                        let (val, observed_ver) = Box::pin(http_fallback()).await?;
+                        if observed_ver.is_some() && observed_ver != g.version {
+                            g.probed = false;
+                        }
+                        return Ok(val);
+                    }
                     Trip::Answer(status, answer) => {
                         if (200..300).contains(&status) {
                             return Ok(answer);

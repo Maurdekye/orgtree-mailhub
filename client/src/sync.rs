@@ -145,7 +145,7 @@ impl SyncSession {
             let mut request = body.clone();
             request.extend(extra);
             request.insert("wait".into(), json!(legacy_wait.min(25)));
-            if crate::route_exchange::fits(&request, "sync") {
+            if serde_json::to_vec(&request).is_ok_and(|b| b.len() <= 64 * 1024) {
                 extended = Some(Value::Object(request));
             }
         }

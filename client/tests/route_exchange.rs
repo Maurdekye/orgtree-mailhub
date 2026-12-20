@@ -121,6 +121,21 @@ async fn oversized_poll_rotates_complete_viewers_and_preserves_each_cursor() {
         }
     }
     assert_eq!(served.len(), 4);
+    let slug = ids[0].slug();
+    let empty = json!({"route_updates":{(slug):""}});
+    let exact = 256 * 1024 - serde_json::to_vec(&empty).unwrap().len();
+    for length in [exact, exact + 1] {
+        let cursor = "x".repeat(length);
+        session
+            .next_batch_with_routes(&[Exchange::new(&ids[0], 42).route_updates(&cursor)])
+            .await
+            .unwrap();
+        let body = hub.poll_bodies().pop().unwrap();
+        assert_eq!(body.get("route_updates").is_some(), length == exact);
+        if length == exact {
+            assert_eq!(serde_json::to_vec(&body).unwrap().len(), 256 * 1024);
+        }
+    }
 }
 
 #[cfg(feature = "stream")]
@@ -152,6 +167,25 @@ async fn oversized_frame_uses_http_and_leaves_the_stream_available() {
         );
     }
     assert_eq!((hub.http_poll_calls(), hub.ws_poll_calls()), (1, 1));
+    let mut sample = hub.poll_bodies().pop().unwrap();
+    sample["route_updates"][id.slug()] = json!("");
+    let exact = 8192
+        - serde_json::to_vec(&json!({"type":"poll","id":2,"body":sample}))
+            .unwrap()
+            .len();
+    for length in [exact, exact + 1] {
+        let cursor = "x".repeat(length);
+        session
+            .next_batch_with_routes(&[Exchange::new(&id, 42).route_updates(&cursor)])
+            .await
+            .unwrap();
+        assert_eq!(hub.ws_poll_calls(), 2);
+        assert_eq!(
+            hub.poll_bodies().pop().unwrap()["route_updates"][id.slug()].as_str(),
+            Some(cursor.as_str())
+        );
+    }
+    assert_eq!(hub.http_poll_calls(), 2);
 }
 
 #[test]

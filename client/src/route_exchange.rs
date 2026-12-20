@@ -164,11 +164,45 @@ pub(crate) fn poll(
     requests: &[Exchange<'_>],
     auth: &Auth,
     caps: &Capabilities,
+    ordinary: &Map<String, Value>,
+    start: usize,
 ) -> Map<String, Value> {
     let mut map = Map::new();
-    for req in requests.iter().filter(|r| r.matches(auth)) {
-        for (name, v) in req.fields(caps) {
-            map.entry(name).or_insert_with(|| json!({}))[req.viewer.slug()] = v;
+    if requests.is_empty() {
+        return map;
+    }
+    // Pack for the HTTP fallback. The carrier independently measures the
+    // complete stream frame. Keep each viewer atomic (nonce + safety flag).
+    // Account for JSON escaping and punctuation without serializing the
+    // accumulated map once per viewer.
+    let mut used = serde_json::to_vec(ordinary).unwrap().len();
+    let mut seen = std::collections::HashSet::new();
+    let (left, right) = requests.split_at(start % requests.len());
+    for req in right.iter().chain(left).filter(|r| r.matches(auth)) {
+        let slug = req.viewer.slug();
+        if !seen.insert(slug) {
+            continue;
+        }
+        let fields = req.fields(caps);
+        let key_len = serde_json::to_vec(slug).unwrap().len();
+        let mut nonempty = !ordinary.is_empty() || !map.is_empty();
+        let mut cost = 0;
+        for (name, v) in &fields {
+            // "slug":value and either a comma or a new "section":{...}.
+            cost += key_len + 1 + serde_json::to_vec(v).unwrap().len();
+            if map.contains_key(name) {
+                cost += 1;
+            } else {
+                cost += name.len() + 5 + usize::from(nonempty);
+                nonempty = true;
+            }
+        }
+        if used + cost > 256 * 1024 {
+            continue;
+        }
+        used += cost;
+        for (name, v) in fields {
+            map.entry(name).or_insert_with(|| json!({}))[slug] = v;
         }
     }
     map
@@ -181,9 +215,28 @@ pub(crate) fn optional_rejection(err: &Error) -> bool {
     )
 }
 
-// Reserve enough space for the largest possible u64 request ID. Defer
-// optional hints rather than invalidating a working legacy long poll.
-pub(crate) fn fits(body: &Map<String, Value>, op: &str) -> bool {
-    serde_json::to_vec(&json!({"type":op,"id":u64::MAX,"body":body}))
-        .is_ok_and(|b| b.len() <= 65536)
+const PRIVATE: [(&str, &str); 4] = [
+    ("routes", "device_routes_v1"),
+    ("receiver_dedup_v1", "device_routes_v1"),
+    ("push_dedup", "push_ids_v1"),
+    ("route_updates", "route_facts_v1"),
+];
+
+pub(crate) fn extended(body: &Value) -> bool {
+    PRIVATE.iter().any(|(field, _)| body.get(*field).is_some())
+}
+
+/// Recheck just before dispatch. Never add fields that were absent when
+/// the caller authorized this receive, even after a capability upgrade.
+pub(crate) fn negotiated<'a>(
+    body: &'a Value,
+    caps: Option<&Capabilities>,
+) -> std::borrow::Cow<'a, Value> {
+    let mut current = std::borrow::Cow::Borrowed(body);
+    for (field, feature) in PRIVATE {
+        if body.get(field).is_some() && !caps.is_some_and(|c| c.has(feature)) {
+            current.to_mut().as_object_mut().unwrap().remove(field);
+        }
+    }
+    current
 }

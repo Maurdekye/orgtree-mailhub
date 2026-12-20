@@ -1521,6 +1521,16 @@ impl HubClient {
         .await
     }
 
+    // The carrier can refresh /healthz after the session prepared a body.
+    // Rebuild private sections against that result before HTTP serialization.
+    async fn receive_body<'a>(&self, body: &'a Value) -> Result<std::borrow::Cow<'a, Value>> {
+        if !crate::route_exchange::extended(body) {
+            return Ok(std::borrow::Cow::Borrowed(body));
+        }
+        let caps = self.capabilities().await?;
+        Ok(crate::route_exchange::negotiated(body, Some(&caps)))
+    }
+
     /// Execute one `POST /api/sync` call via `/api/stream` (or automatic HTTP long-poll fallback).
     pub(crate) async fn sync_raw(&self, body: &Value, wait_secs: u64, auth: &Auth) -> Result<SyncBatch> {
         self.run_cancellable(async {
@@ -1553,7 +1563,7 @@ impl HubClient {
                             .post(self.address.join("/api/sync"))
                             .header("X-Org-Auth", auth_header)
                             .timeout(http_timeout)
-                            .json(body);
+                            .json(self.receive_body(body).await?.as_ref());
                         let val: Value = self.transport.execute_json(req).await?;
                         let ver = val.get("version").and_then(Value::as_str).map(str::to_string);
                         Ok((val, ver))
@@ -1615,7 +1625,7 @@ impl HubClient {
                             .header("X-Org-Auth", auth_header)
                             .timeout(http_timeout);
                         if let Some(b) = http_body {
-                            req = req.json(b);
+                            req = req.json(self.receive_body(b).await?.as_ref());
                         }
                         let val: Value = self.transport.execute_json(req).await?;
                         let ver = val.get("version").and_then(Value::as_str).map(str::to_string);
