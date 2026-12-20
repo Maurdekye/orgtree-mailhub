@@ -616,3 +616,85 @@ async fn receipt_state(h: &Hub, a: &Id, b: &Id) -> Value {
 
 #[path = "copy_acceptance/unread.rs"]
 mod unread;
+
+/// Reconstruct schema 30 in a disposable database, then let ordinary hub
+/// startup migrate both live and already-cancelled signed direct copies.
+#[tokio::test]
+async fn populated_schema_30_preserves_live_receipts_without_inventing_lost_ones() {
+    let (_pg, url, h) = feed_hub("receiptupgrade", &[]).await;
+    let data = h.cfg.data_dir.clone();
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let from = owner(&h, &a).await;
+    let to = owner(&h, &b).await;
+    let live = inline("upgrade-live", &from, &to, &b, None);
+    let lost = inline("upgrade-lost", &from, &to, &b, None);
+    let original = post(&h, &a, "/api/send", live.clone()).await["route_facts"].clone();
+    assert_eq!(original["settled"], true);
+    post(&h, &a, "/api/send", lost.clone()).await;
+    post(&h, &a, "/api/messages/upgrade-lost/cancel", json!({})).await;
+    drop(h);
+
+    let sql = sql_client(&url).await;
+    sql.batch_execute(
+        "BEGIN;
+        DROP INDEX messages_unread_membership;
+        DROP TABLE unread_epochs;
+        ALTER TABLE cancelled_messages DROP COLUMN route_facts;
+        UPDATE hub_meta SET v = to_jsonb(30::bigint) WHERE k = 'schema_version';
+        COMMIT;",
+    )
+    .await
+    .unwrap();
+    let before = sql
+        .query_one(
+            "SELECT
+        (SELECT count(*) FROM messages WHERE copy_envelope IS NOT NULL),
+        (SELECT count(*) FROM cancelled_messages),
+        (SELECT (v #>> '{}')::bigint FROM hub_meta WHERE k='schema_version')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            before.get::<_, i64>(0),
+            before.get::<_, i64>(1),
+            before.get::<_, i64>(2)
+        ),
+        (1, 1, 30)
+    );
+
+    let h = hub(&url, &data, &[]).await;
+    let after=sql.query_one("SELECT (v #>> '{}')::bigint, (SELECT route_facts IS NULL FROM cancelled_messages WHERE id='upgrade-lost')
+        FROM hub_meta WHERE k='schema_version'",&[]).await.unwrap();
+    assert_eq!(after.get::<_, i64>(0), db::latest_schema());
+    assert!(after.get::<_, bool>(1));
+    assert_eq!(
+        routes(&h, "upgrade-lost", credentials(&a)).await.code(),
+        404
+    );
+    assert_eq!(send_copy(&h, &a, lost).await.code(), 409);
+    for party in [&a, &b] {
+        assert_eq!(
+            routes(&h, "upgrade-live", credentials(party)).await.json(),
+            json!({"route_facts":original})
+        );
+    }
+    let replay = post(&h, &a, "/api/send", live).await;
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["route_facts"], original);
+    post(&h, &a, "/api/messages/upgrade-live/cancel", json!({})).await;
+    drop(h);
+    let h = hub(&url, &data, &[]).await;
+    let mut expected = original;
+    expected["outcomes"] = json!([{"hub_id":h.hub_id,"state":"cancelled"}]);
+    assert_eq!(
+        routes(&h, "upgrade-live", credentials(&a)).await.json(),
+        json!({"route_facts":expected})
+    );
+    assert_eq!(
+        routes(&h, "upgrade-live", credentials(&b)).await.code(),
+        404
+    );
+}
