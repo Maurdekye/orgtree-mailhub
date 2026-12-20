@@ -640,6 +640,8 @@ async fn populated_schema_30_preserves_live_receipts_without_inventing_lost_ones
     let sql = sql_client(&url).await;
     sql.batch_execute(
         "BEGIN;
+        DROP VIEW route_key_listing;
+        DROP TABLE route_public_keys;
         DROP INDEX messages_unread_membership;
         DROP TABLE unread_epochs;
         ALTER TABLE cancelled_messages DROP COLUMN route_facts;

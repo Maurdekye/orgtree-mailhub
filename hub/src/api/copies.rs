@@ -4,61 +4,16 @@ use super::{pictures::owner_token, ApiError, ApiResult, Hub};
 use crate::{auth::Caller, clock, db};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use deadpool_postgres::GenericClient;
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::Signer;
 use http::StatusCode;
 use orgtree_mailhub_routing::wire::{canonical, parse_unique, sha256, valid_route_id, Content};
 use serde_json::{json, Map, Value};
 
-fn seed_parameter(seed: &[u8; 32]) -> impl tokio_postgres::types::ToSql + Sync + '_ {
-    db::SecretParam(&seed[..])
-}
-
-#[test]
-fn signing_seed_parameter_redacts_driver_debug_and_preserves_bytea() {
-    use tokio_postgres::types::{IsNull, ToSql, Type};
-    // Never create or format a real key in this test. Keep even the synthetic
-    // input out of failure diagnostics.
-    let synthetic = [0x5au8; 32];
-    let param = seed_parameter(&synthetic);
-    let args: &db::Params<'_> = &[&param];
-    assert!(
-        format!("{args:?}") == "[[redacted]]",
-        "unredacted SQL argument"
-    );
-    let mut wire = bytes::BytesMut::new();
-    assert!(matches!(
-        param.to_sql_checked(&Type::BYTEA, &mut wire),
-        Ok(IsNull::No)
-    ));
-    assert!(wire[..] == synthetic);
-}
-
-pub(crate) async fn signing_key(db: &db::Db, id: &str) -> anyhow::Result<SigningKey> {
-    let c = db.get().await?;
-    let sql = "SELECT seed FROM route_signing WHERE hub_id=$1";
-    let row = match db::query_opt(&c, sql, &[&id]).await? {
-        Some(r) => r,
-        None => {
-            let mut seed = [0; 32];
-            getrandom::getrandom(&mut seed)
-                .map_err(|_| anyhow::anyhow!("route key unavailable"))?;
-            db::execute(
-                &c,
-                "INSERT INTO route_signing(hub_id,seed) VALUES($1,$2) ON CONFLICT DO NOTHING",
-                &[&id, &seed_parameter(&seed)],
-            )
-            .await?;
-            db::query_one(&c, sql, &[&id]).await?
-        }
-    };
-    let bytes: &[u8] = row.get(0);
-    Ok(SigningKey::from_bytes(bytes.try_into()?))
-}
-
 pub(super) fn health(hub: &Hub, out: &mut Value) {
-    let key = json!({"version":"1","public_key":URL_SAFE_NO_PAD.encode(hub.route_key.verifying_key().as_bytes())});
-    out["route_keys"] = json!([key]);
-    out["route_key"] = key;
+    let history = &hub.route_key.history;
+    out["route_keys"] = json!(history);
+    out["route_key"] = json!({"version":hub.route_key.version,
+        "public_key":URL_SAFE_NO_PAD.encode(hub.route_key.key.verifying_key().as_bytes())});
 }
 fn invalid() -> ApiError {
     ApiError::Body(
@@ -237,15 +192,15 @@ impl<'a> Request<'a> {
             self.to,
             self.digest,
             at,
-            "1"
+            h.route_key.version
         ]))
         .map_err(|_| invalid())?;
-        let signature = URL_SAFE_NO_PAD.encode(h.route_key.sign(&input).to_bytes());
+        let signature = URL_SAFE_NO_PAD.encode(h.route_key.key.sign(&input).to_bytes());
         let mut out = json!({"content_digest": self.digest,"conversation":self.conversation,
         "route_facts":{"generation":self.generation,"settled":self.legs==1,"facts":[{
             "hub_id":h.hub_id,"name":name,"id":self.id,"from_owner":self.from,
             "to_owner":self.to,"content_digest":self.digest,"accepted_at":at,
-            "key_version":"1","signature":signature
+            "key_version":h.route_key.version,"signature":signature
         }]}});
         if let Some(r) = self.thread_ref {
             out["thread_ref"] = json!(r);

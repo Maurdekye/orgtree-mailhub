@@ -88,6 +88,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (30, "direct copy receipts", include_str!("../migrations/0030_copy_receipts.sql")),
     (31, "cancelled copy receipts", include_str!("../migrations/0031_cancelled_copy_facts.sql")),
     (32, "unread membership", include_str!("../migrations/0032_unread_snapshot.sql")),
+    (33, "public route key history", include_str!("../migrations/0033_route_public_keys.sql")),
 ];
 
 /// Gives messages that have no change-log entry one (schema 3 does it for
@@ -177,6 +178,9 @@ impl Db {
         let from = version;
         for (v, name, sql) in MIGRATIONS.iter().filter(|m| m.0 > from) {
             tx.batch_execute(sql).await.with_context(|| format!("schema migration {v} ({name}) failed"))?;
+            if *v == 33 {
+                crate::route_history::backfill(&tx).await?;
+            }
             tx.execute(
                 "INSERT INTO hub_meta (k, v) VALUES ('schema_version', to_jsonb($1::bigint))
                  ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
