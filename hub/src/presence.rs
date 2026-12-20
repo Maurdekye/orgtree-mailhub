@@ -722,6 +722,11 @@ impl Presence {
     }
 
     /// Park a poll for these addresses (one count per pair presented, as v1).
+    #[cfg(feature = "route-test")]
+    pub fn fixture_parked(&self,slug:&str)->i64{
+        self.slot(slug).parked.load(Ordering::Acquire)
+    }
+
     pub fn park(&self, slugs: &[String]) -> Parked {
         let slots: Vec<Arc<Slot>> = slugs.iter().map(|s| self.slot(s)).collect();
         for s in &slots {

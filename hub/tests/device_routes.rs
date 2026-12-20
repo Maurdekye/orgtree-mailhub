@@ -294,3 +294,109 @@ async fn parked_poll_observes_lease_then_block_without_mail() {
         );
     }
 }
+
+async fn invisible(h: &Arc<Hub>, b: &Id) {
+    let r = Call::new("POST", "/api/status")
+        .auth(pair(&b.0, &b.1))
+        .json(json!({"status":"invisible"}))
+        .send(h)
+        .await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+}
+#[tokio::test]
+async fn authenticated_in_flight_legacy_overlap_survives_latest_disconnect() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    let (_pg, _url, h) = feed_hub("legacypark", &[]).await;
+    let a = register(&h, "viewer").await;
+    let b = register(&h, "bob").await;
+    let (hub, id) = (&h, &b);
+    let park = |count| async move {
+        let (h, b) = (hub, id);
+        let mut f = Box::pin(
+            Call::new("POST", "/api/poll?wait=55")
+                .auth(pair(&b.0, &b.1))
+                .send(h),
+        );
+        // Drive only until the actual park guard exists. No sleeps or live listener.
+        poll_fn(|cx| {
+            assert!(f.as_mut().poll(cx).is_pending());
+            if h.presence.fixture_parked(&b.0) == count {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        f
+    };
+    let first = park(1).await;
+    let visible = peer(&h, &a, &b).await;
+    assert_eq!(visible["devices"], json!([]));
+    assert_eq!(visible["legacy_present"], true);
+    assert_eq!(visible["all_duplicate_safe"], false);
+    let second = park(2).await;
+    drop(second);
+    assert_eq!(h.presence.fixture_parked(&b.0), 1);
+    let still = peer(&h, &a, &b).await;
+    assert_eq!(still["legacy_present"], true);
+    assert!(still["ttl_ms"].as_u64().unwrap() > 10_000);
+    invisible(&h, &b).await;
+    assert_eq!(peer(&h, &a, &b).await["legacy_present"], false);
+    drop(first);
+    assert_eq!(h.presence.fixture_parked(&b.0), 0);
+}
+#[tokio::test]
+async fn invalid_extension_keeps_ordinary_unsafe_evidence_without_alias() {
+    let (_pg, _url, h) = feed_hub("legacybad", &[]).await;
+    let a = register(&h, "viewer").await;
+    for (i, invalid) in [
+        json!({"routes":ad(1,false)}),
+        json!({"receiver_dedup_v1":true,"routes":{"advertise":N,"generation":"1","want":42}}),
+        json!({"receiver_dedup_v1":true,"routes":{"advertise":"bad","generation":"1"}}),
+        json!({"receiver_dedup_v1":true,"routes":ad(1,false),"push_dedup":false}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let b = register(&h, &format!("peer{i}")).await;
+        let mut req = invalid;
+        req["device_id"] = json!("test");
+        req["wait"] = json!(0);
+        let r = Call::new("POST", "/api/sync")
+            .auth(pair(&b.0, &b.1))
+            .json(req)
+            .send(&h)
+            .await;
+        assert_eq!(r.code(), 200, "{}", r.text());
+        assert!(r.json()["cursor"].is_string());
+        let row = peer(&h, &a, &b).await;
+        assert_eq!(row["legacy_present"], true);
+        assert_eq!(row["all_duplicate_safe"], false);
+        assert_eq!(row["devices"], json!([]));
+        invisible(&h, &b).await;
+        assert_eq!(peer(&h, &a, &b).await["legacy_present"], false);
+    }
+}
+#[tokio::test]
+async fn churn_including_suspends_fails_closed_only_when_visible() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let (_pg, _url, h) = feed_hub("routechurn", &[]).await;
+    let a = register(&h, "viewer").await;
+    let b = register(&h, "bob").await;
+    for i in 0..130u128 {
+        let mut r = ad(1, true);
+        r["advertise"] = json!(URL_SAFE_NO_PAD.encode(i.to_be_bytes()));
+        sync(&h, &b, "phone", r).await;
+    }
+    let r = sync(&h, &a, "reader", want()).await;
+    assert_eq!(r["routes"]["error"], "overflow");
+    invisible(&h, &b).await;
+    let hidden = peer(&h, &a, &b).await;
+    assert_eq!(hidden["legacy_present"], false);
+    assert_eq!(hidden["devices"], json!([]));
+    block(&h, &a, &b.0).await;
+    assert!(peer(&h, &a, &b).await.is_null());
+}
