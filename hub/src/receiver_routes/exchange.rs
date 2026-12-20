@@ -18,12 +18,55 @@ use std::{
 use tokio::sync::watch;
 
 include!("storage.rs");
-type Key = (String, [u8; 32]);
+// Installations need generation fences for up to a day, even for suspend-only
+// traffic. Keep at most 128 keys per owner plus one overflow marker.
+// Successful legacy receives need only the ordinary 90 s window.
+const MAX_KEYS: usize = 128;
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+    Nonce([u8; 32]),
+    Legacy([u8; 32]),
+    Overflow,
+}
+type Key = (String, Slot);
+type Park = std::sync::Arc<()>;
 struct Entry {
+    // Each admitted legacy receive holds a clone until its own completion
+    // or drop. No per-request list, and no last-writer-wins shared handle.
+    parked: Park,
     slug: String,
     lease: Lease,
     last: u64,
     live: Option<Live>,
+}
+impl Entry {
+    fn ttl(&self, now: u64) -> u64 {
+        if Park::strong_count(&self.parked) > 1 {
+            LIVE
+        } else {
+            self.lease.ttl(now)
+        }
+    }
+    fn retain(&self, slot: &Slot, now: u64) -> bool {
+        self.ttl(now) > 0 || matches!(slot, Slot::Nonce(_)) && now.saturating_sub(self.last) < DAY
+    }
+    fn clear(&mut self) {
+        self.live = None;
+        self.lease.latest = None;
+        self.lease.until = 0;
+        self.parked = Park::default();
+    }
+    fn release(&mut self, park: &Park, now: u64, success: bool) {
+        if Park::ptr_eq(park, &self.parked) {
+            if success {
+                self.lease.until = now.saturating_add(LIVE);
+            } else if Park::strong_count(park) == 2 {
+                // Another successful call sharing credentials could still
+                // be active. A disconnect cannot shorten its independent TTL.
+                self.lease.until = self.lease.until.max(now.saturating_add(DISCONNECT));
+            }
+        }
+    }
 }
 struct Live {
     nonce: Option<Nonce>,
@@ -71,9 +114,7 @@ impl Table {
         let mut entries = self.lock();
         for entry in entries.values_mut().filter(|e| e.slug == slug) {
             if entry.live.as_ref().and_then(|v| v.device.as_deref()) == Some(device) {
-                entry.live = None;
-                entry.lease.until = 0;
-                entry.lease.latest = None;
+                entry.clear();
             }
         }
         self.signal();
@@ -84,24 +125,42 @@ impl Table {
         }
         let mut m = self.lock();
         for entry in m.values_mut().filter(|v| slugs.contains(&v.slug)) {
-            entry.live = None;
-            entry.lease.latest = None;
-            entry.lease.until = 0;
+            entry.clear();
         }
         self.signal()
     }
     pub(crate) fn prune(&self) {
         let now = self.now();
-        self.lock().retain(|_, v| {
-            if v.lease.ttl(now) == 0 {
+        self.lock().retain(|(_, slot), v| {
+            if v.ttl(now) == 0 {
                 v.live = None
             }
-            now.saturating_sub(v.last) < DAY
+            v.retain(slot, now)
         });
     }
 }
 
+fn valid_request(v: &Value) -> bool {
+    let Some(o) = v.as_object() else { return false };
+    if o.get("want").is_some_and(|v| !v.is_boolean()) {
+        return false;
+    }
+    let want = o.get("want") == Some(&Value::Bool(true));
+    if !want {
+        return !["rev", "next", "epoch"].iter().any(|k| o.contains_key(*k));
+    }
+    if !o.get("epoch").is_some_and(Value::is_u64) {
+        return false;
+    }
+    match (o.get("rev"), o.get("next")) {
+        (None, None) => true,
+        (Some(Value::String(r)), None) => !r.is_empty() && r.len() <= 64,
+        (None, Some(Value::String(n))) => n.len() == 48 && URL_SAFE_NO_PAD.decode(n).is_ok(),
+        _ => false,
+    }
+}
 struct Session {
+    park: Option<Park>,
     slug: String,
     owner: String,
     device: Option<String>,
@@ -163,8 +222,19 @@ impl<'a> Exchange<'a> {
         let parsed = section
             .map(|r| Advertisement::parse(r, safe))
             .unwrap_or(Ok(None));
-        let mut bad = parsed.is_err();
-        let ad = parsed.ok().flatten();
+        let malformed_map = self.poll
+            && ["routes", "push_dedup", "receiver_dedup_v1"]
+                .iter()
+                .any(|name| body.get(*name).is_some_and(|v| !v.is_object()));
+        let mut bad = parsed.is_err()
+            || malformed_map
+            || field("receiver_dedup_v1").is_some_and(|v| !v.is_boolean())
+            || [section, field("push_dedup")]
+                .into_iter()
+                .flatten()
+                .any(|r| !valid_request(r));
+        let ad = if bad { None } else { parsed.ok().flatten() };
+        let safe = safe && !bad;
         let owner = owner_token(slug, fp);
         let token = guard.and_then(TokenGuard::route_id).map(str::to_owned);
         let legacy = || {
@@ -180,21 +250,61 @@ impl<'a> Exchange<'a> {
             );
             h.finalize().into()
         };
-        let key = (
+        let mut key = (
             owner.clone(),
-            ad.as_ref().map(|a| a.nonce.key()).unwrap_or_else(legacy),
+            ad.as_ref()
+                .map(|a| Slot::Nonce(a.nonce.key()))
+                .unwrap_or_else(|| Slot::Legacy(legacy())),
         );
         let table = &self.hub.routes;
         let now = table.now();
         let mut entries = table.lock();
+        if !entries.contains_key(&key) {
+            let range = || (owner.clone(), Slot::Nonce([0; 32]))..(owner.clone(), Slot::Overflow);
+            if entries.range(range()).count() >= MAX_KEYS {
+                let cold: Vec<_> = entries
+                    .range(range())
+                    .filter(|(k, e)| !e.retain(&k.1, now))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if cold.is_empty() {
+                    key.1 = Slot::Overflow;
+                    bad = true;
+                } else {
+                    for k in cold {
+                        entries.remove(&k);
+                    }
+                }
+            }
+        }
         let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+            parked: Park::default(),
             slug: slug.into(),
             lease: Lease::default(),
             last: now,
             live: None,
         });
         entry.last = now;
+        let mut park = None;
         let handle = match &ad {
+            _ if !matches!(key.1, Slot::Nonce(_)) => {
+                let new = entry.ttl(now) == 0 || entry.live.is_none();
+                entry.live = Some(Live {
+                    nonce: None,
+                    // Overflow summarizes many credentials. Revoking one
+                    // device must not clear the other sessions' warning.
+                    device: device
+                        .filter(|_| key.1 != Slot::Overflow)
+                        .map(str::to_owned),
+                    token: token.clone().filter(|_| key.1 != Slot::Overflow),
+                    safe,
+                });
+                park = Some(entry.parked.clone());
+                if new {
+                    table.signal()
+                }
+                None
+            }
             Some(a) if a.suspend => {
                 if entry.lease.suspend(a.generation) {
                     entry.live = None;
@@ -205,12 +315,13 @@ impl<'a> Exchange<'a> {
                 None
             }
             Some(a) => entry.lease.begin(a.generation),
-            None => entry.lease.begin(1),
+            None => unreachable!("nonce key requires advertisement"),
         };
-        if handle.is_none() && !ad.as_ref().is_some_and(|a| a.suspend) {
+        if park.is_none() && handle.is_none() && !ad.as_ref().is_some_and(|a| a.suspend) {
             bad = true
         }
         self.sessions.push(Session {
+            park,
             slug: slug.into(),
             owner,
             device: device.map(str::to_owned),
@@ -288,6 +399,14 @@ impl<'a> Exchange<'a> {
         }
         let table = &self.hub.routes;
         for s in &mut self.sessions {
+            if let Some(park) = s.park.take() {
+                let mut entries = table.lock();
+                if let Some(e) = entries.get_mut(&s.key) {
+                    e.release(&park, table.now(), authorized(self.hub, s.token.as_deref()));
+                }
+                drop(park);
+                continue;
+            }
             if s.bad || !authorized(self.hub, s.token.as_deref()) {
                 s.bad = true;
                 continue;
@@ -385,7 +504,14 @@ impl Drop for Exchange<'_> {
         }
         let table = &self.hub.routes;
         let mut m = table.lock();
-        for s in &self.sessions {
+        for s in &mut self.sessions {
+            if let Some(park) = s.park.take() {
+                if let Some(e) = m.get_mut(&s.key) {
+                    e.release(&park, table.now(), false);
+                }
+                drop(park);
+                table.signal();
+            }
             if let (Some(h), Some(e)) = (&s.handle, m.get_mut(&s.key)) {
                 if e.lease.disconnect(h, table.now()) {
                     table.signal()

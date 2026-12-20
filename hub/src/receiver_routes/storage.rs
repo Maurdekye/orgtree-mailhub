@@ -55,6 +55,7 @@ impl Session {
 }
 #[derive(Default)]
 struct Peer {
+    overflow: bool,
     owner: String,
     active: BTreeSet<String>,
     receivers: Vec<(Nonce, u64)>,
@@ -121,12 +122,18 @@ impl View {
             }
         }
         let now = h.routes.now();
-        for ((owner, _), entry) in h.routes.lock().iter() {
+        for ((owner, slot), entry) in h.routes.lock().iter() {
             let Some(peer) = self.0.get_mut(&entry.slug) else {
                 continue;
             };
             let Some(live) = &entry.live else { continue };
-            let ttl = entry.lease.ttl(now);
+            let ttl = entry.ttl(now);
+            if matches!(slot, Slot::Overflow) {
+                // Applies to all excess sessions, independent of the last
+                // token or device. Filter before exposing the error below.
+                peer.overflow |= ttl > 0 && peer.owner == *owner;
+                continue;
+            }
             if ttl == 0
                 || peer.owner != *owner
                 || !authorized(h, live.token.as_deref())
@@ -204,6 +211,9 @@ impl View {
                     .collect();
                 rows.push(json!({"address":slug,"owner":peer.owner,"entries":entries,"ttl_ms":LIVE-slot%LIVE}));
                 continue;
+            }
+            if peer.overflow && matches!(visibility, Visibility::Visible) {
+                return Err(json!({"error":"overflow"}));
             }
             let entries: Vec<_> = peer
                 .receivers
