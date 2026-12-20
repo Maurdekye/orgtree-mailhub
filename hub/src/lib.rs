@@ -34,6 +34,9 @@ pub mod presence;
 pub mod profile_times;
 pub mod push;
 pub mod reactions;
+// Private routing primitives stay dormant until the authenticated exchange lands.
+#[allow(dead_code)]
+mod receiver_routes;
 pub mod server;
 pub mod sweep;
 pub mod threads;

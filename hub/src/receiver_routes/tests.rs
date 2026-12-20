@@ -71,28 +71,28 @@ fn stale_disconnect_completion_and_suspend_cannot_modify_live_route() {
     let mut lease = Lease::default();
     let old = lease.begin(1).unwrap();
     let current = lease.begin(1).unwrap();
-    assert!(!lease.finish(old, 100));
+    assert!(!lease.finish(&old, 100));
     assert_eq!(lease.ttl(100), 0);
-    assert!(lease.finish(current, 100));
-    assert!(!lease.disconnect(old, 150));
+    assert!(lease.finish(&current, 100));
+    assert!(!lease.disconnect(&old, 150));
     assert_eq!(lease.ttl(150), 89950);
     let second = lease.begin(2).unwrap();
     assert!(!lease.suspend(1));
     assert!(lease.begin(1).is_none());
-    assert!(lease.finish(second, 200));
-    assert!(!lease.disconnect(current, 201));
-    assert!(lease.disconnect(second, 210));
-    assert!(!lease.finish(second, 211));
+    assert!(lease.finish(&second, 200));
+    assert!(!lease.disconnect(&current, 201));
+    assert!(lease.disconnect(&second, 210));
+    assert!(!lease.finish(&second, 211));
     assert_eq!(lease.ttl(211), 9999);
     assert_eq!(lease.ttl(10210), 0);
     let resumed = lease.begin(2).unwrap();
-    assert!(lease.finish(resumed, 12000));
+    assert!(lease.finish(&resumed, 12000));
     assert!(lease.suspend(2));
     assert_eq!(lease.ttl(12001), 0);
     assert!(lease.begin(2).is_none());
     let fresh = lease.begin(3).unwrap();
-    assert!(lease.finish(fresh, 13000));
-    assert!(!lease.finish(fresh, 14000));
+    assert!(lease.finish(&fresh, 13000));
+    assert!(!lease.finish(&fresh, 14000));
     assert_eq!(lease.ttl(103000), 0);
 }
 

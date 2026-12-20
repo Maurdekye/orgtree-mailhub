@@ -1393,6 +1393,7 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "hex",
+ "hmac 0.12.1",
  "http",
  "http-body",
  "http-body-util",

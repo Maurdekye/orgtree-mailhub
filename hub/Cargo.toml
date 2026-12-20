@@ -41,6 +41,7 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 getrandom = "0.2"
 sha2 = "0.10"
+hmac = "0.12"
 hex = "0.4"
 papaya = "0.2"
 tracing = "0.1"
