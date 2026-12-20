@@ -1,6 +1,6 @@
 use super::*;
 
-async fn publish(h: &Arc<Hub>, a: &Id, id: &str, f: &Value) -> Resp {
+pub(super) async fn publish(h: &Arc<Hub>, a: &Id, id: &str, f: &Value) -> Resp {
     Call::new("POST", &format!("/api/messages/{id}/routes"))
         .auth(credentials(a))
         .json(f.clone())

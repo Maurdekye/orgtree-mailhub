@@ -425,19 +425,13 @@ async fn replace(h: &Arc<Hub>, a: &Id) -> Id {
     new
 }
 
-#[tokio::test]
-async fn retained_cancel_recovers_exact_fact_on_another_device() {
+async fn second_device(h: &Arc<Hub>, a: &Id) -> impl Fn() -> String {
     use ed25519_dalek::{Signer, SigningKey};
-    let (_pg, url, h) = feed_hub("retained", &[]).await;
-    let data = h.cfg.data_dir.clone();
-    let a = register(&h, "alice").await;
-    let b = register(&h, "bob").await;
-    let other = register(&h, "other").await;
     let identity = SigningKey::from_bytes(&[47; 32]);
     let device = SigningKey::from_bytes(&[55; 32]);
     post(
-        &h,
-        &a,
+        h,
+        a,
         "/api/identity",
         json!({"identity_key":B64.encode(identity.verifying_key().to_bytes())}),
     )
@@ -449,18 +443,29 @@ async fn retained_cancel_recovers_exact_fact_on_another_device() {
             json!({"slug":a.0,"device_id":"second","public_key":pk,"created":SENT,
         "signature":B64.encode(identity.sign(cert.as_bytes()).to_bytes()),"name":"second"}),
         )
-        .send(&h)
+        .send(h)
         .await;
     assert_eq!(r.code(), 200, "{}", r.text());
-    let second = || {
+    let slug = a.0.clone();
+    move || {
         let ms = chrono::Utc::now().timestamp_millis();
-        let call = mailhub::auth::call_message(&a.0, "second", ms);
+        let call = mailhub::auth::call_message(&slug, "second", ms);
         format!(
             "{}:dev1.second.{ms}.{}",
-            a.0,
+            slug,
             B64.encode(device.sign(call.as_bytes()).to_bytes())
         )
-    };
+    }
+}
+
+#[tokio::test]
+async fn retained_cancel_recovers_exact_fact_on_another_device() {
+    let (_pg, url, h) = feed_hub("retained", &[]).await;
+    let data = h.cfg.data_dir.clone();
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let other = register(&h, "other").await;
+    let second = second_device(&h, &a).await;
     let v = inline(
         "retain",
         &owner(&h, &a).await,
@@ -618,6 +623,8 @@ async fn receipt_state(h: &Hub, a: &Id, b: &Id) -> Value {
 mod unread;
 #[path = "copy_acceptance/metadata.rs"]
 mod metadata;
+#[path = "copy_acceptance/local_outcomes.rs"]
+mod local_outcomes;
 
 /// Reconstruct schema 30 in a disposable database, then let ordinary hub
 /// startup migrate both live and already-cancelled signed direct copies.

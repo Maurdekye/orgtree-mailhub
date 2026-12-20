@@ -1,0 +1,223 @@
+use super::*;
+
+async fn cancel(h: &Arc<Hub>, sender: &Id, id: &str) -> Resp {
+    Call::new("POST", &format!("/api/messages/{id}/cancel"))
+        .auth(credentials(sender))
+        .send(h)
+        .await
+}
+
+fn reported(h: &Hub, facts: &Value, state: &str) -> Value {
+    let mut next = facts.clone();
+    next["outcomes"] = json!([{"hub_id":h.hub_id, "state":state}]);
+    next
+}
+
+async fn observe(h: &Arc<Hub>, second: &impl Fn() -> String, id: &str) -> Value {
+    let answer = routes(h, id, second()).await;
+    assert_eq!(answer.code(), 200);
+    answer.json()["route_facts"].clone()
+}
+
+async fn journal(h: &Hub) -> Value {
+    let c = h.db.get().await.unwrap();
+    db::query_one(
+        &c,
+        "SELECT jsonb_agg(to_jsonb(u) ORDER BY owner) FROM route_update_heads u",
+        &[],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+#[tokio::test]
+async fn local_refusal_cannot_be_invented_before_or_after_cancel() {
+    let (_pg, _url, h) = feed_hub("refusal_order", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let second = second_device(&h, &a).await;
+    let from = owner(&h, &a).await;
+    let to = owner(&h, &b).await;
+    for id in ["retain", "cancel-first"] {
+        let facts = post(&h, &a, "/api/send", inline(id, &from, &to, &b, None)).await
+            ["route_facts"]
+            .clone();
+        let refused = reported(&h, &facts, "refused");
+        if id == "retain" {
+            let before = receipt_state(&h, &a, &b).await;
+            let pos = journal(&h).await;
+            let fake = metadata::publish(&h, &a, id, &refused).await;
+            assert_eq!(fake.code(), 409);
+            assert_eq!(fake.json()["code"], "copy_conflict");
+            assert_eq!(observe(&h, &second, id).await, facts);
+            assert_eq!(receipt_state(&h, &a, &b).await, before);
+            assert_eq!(journal(&h).await, pos);
+        }
+        assert_eq!(cancel(&h, &a, id).await.code(), 200);
+        let cancelled = reported(&h, &facts, "cancelled");
+        assert_eq!(observe(&h, &second, id).await, cancelled);
+        let pos = journal(&h).await;
+        let late = metadata::publish(&h, &a, id, &refused).await;
+        assert_eq!(late.code(), 409);
+        assert_eq!(late.json()["code"], "copy_conflict");
+        assert_eq!(metadata::publish(&h, &a, id, &cancelled).await.code(), 200);
+        assert_eq!(observe(&h, &second, id).await, cancelled);
+        assert_eq!(journal(&h).await, pos);
+    }
+}
+
+#[tokio::test]
+async fn genuine_refusals_are_recorded_once_and_visible_to_the_other_sender_device() {
+    let (_pg, _url, h) = feed_hub("refusal_read", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let second = second_device(&h, &a).await;
+    let from = owner(&h, &a).await;
+    let to = owner(&h, &b).await;
+    for (id, state, reason) in [
+        ("retain", "read", "already_read"),
+        ("norr", "delivered", "already_delivered"),
+    ] {
+        let facts = post(&h, &a, "/api/send", inline(id, &from, &to, &b, None)).await
+            ["route_facts"]
+            .clone();
+        let pending = reported(&h, &facts, "pending");
+        assert_eq!(metadata::publish(&h, &a, id, &pending).await.code(), 200);
+        let mut receipt = json!({"id":id,"state":state,"at":SENT});
+        if state == "delivered" {
+            receipt["read_receipts"] = json!(false);
+        }
+        assert_eq!(
+            post(&h, &b, "/api/receipts", json!({"receipts":[receipt]})).await["recorded"],
+            1
+        );
+        let before = receipt_state(&h, &a, &b).await;
+        let pos = journal(&h).await;
+        let refused = reported(&h, &facts, "refused");
+        // Claiming a refusal must not act as a read probe.
+        assert_eq!(metadata::publish(&h, &a, id, &refused).await.code(), 409);
+        assert_eq!(observe(&h, &second, id).await, pending);
+        assert_eq!(journal(&h).await, pos);
+        let result = cancel(&h, &a, id).await;
+        assert_eq!(result.code(), 409);
+        let body = result.json();
+        assert_eq!(body["reason"], reason);
+        if state == "read" {
+            assert_eq!(body["read_at"], SENT);
+            assert!(body["now"].is_i64());
+        } else {
+            assert!(body.get("read_at").is_none());
+        }
+        assert_eq!(observe(&h, &second, id).await, refused);
+        let recorded = journal(&h).await;
+        for (old, new) in pos
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(recorded.as_array().unwrap())
+        {
+            assert_eq!(old["owner"], new["owner"]);
+            assert_eq!(
+                old["seq"].as_i64().unwrap() + 1,
+                new["seq"].as_i64().unwrap()
+            );
+        }
+        assert_eq!(metadata::publish(&h, &a, id, &refused).await.code(), 200);
+        assert_eq!(
+            metadata::publish(&h, &a, id, &pending).await.json()["route_facts"],
+            refused
+        );
+        let conflicting = reported(&h, &facts, "cancelled");
+        assert_eq!(
+            metadata::publish(&h, &a, id, &conflicting).await.code(),
+            409
+        );
+        assert_eq!(cancel(&h, &a, id).await.json()["reason"], reason);
+        assert_eq!(observe(&h, &second, id).await, refused);
+        assert_eq!(journal(&h).await, recorded);
+        assert_eq!(receipt_state(&h, &a, &b).await[2], before[2]);
+    }
+}
+
+#[tokio::test]
+async fn retained_prior_refusal_needs_a_new_explicit_attempt_before_deletion() {
+    let (_pg, _url, h) = feed_hub("refusal_prior", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let second = second_device(&h, &a).await;
+    let v = inline(
+        "retain",
+        &owner(&h, &a).await,
+        &owner(&h, &b).await,
+        &b,
+        None,
+    );
+    let facts = post(&h, &a, "/api/send", v).await["route_facts"].clone();
+    // Reconstruct the previously accepted report on a cancellable live copy.
+    let refused = reported(&h, &facts, "refused");
+    {
+        let c = h.db.get().await.unwrap();
+        assert_eq!(db::execute(&c,"UPDATE messages SET copy_envelope=jsonb_set(copy_envelope,'{route_facts}',$1) WHERE id='retain'",&[&refused]).await.unwrap(),1);
+    }
+    let before = receipt_state(&h, &a, &b).await;
+    let pos = journal(&h).await;
+    assert_eq!(observe(&h, &second, "retain").await, refused);
+    let answer = cancel(&h, &a, "retain").await;
+    assert_eq!(answer.code(), 409);
+    assert_eq!(answer.json()["code"], "copy_conflict");
+    assert_eq!(observe(&h, &second, "retain").await, refused);
+    assert_eq!(receipt_state(&h, &a, &b).await, before);
+    assert_eq!(journal(&h).await, pos);
+    let mut next = reported(&h, &facts, "pending");
+    next["generation"] = json!("2");
+    assert_eq!(metadata::publish(&h, &a, "retain", &next).await.code(), 200);
+    assert_eq!(observe(&h, &second, "retain").await, next);
+    assert_eq!(cancel(&h, &a, "retain").await.code(), 200);
+    assert_eq!(
+        observe(&h, &second, "retain").await,
+        reported(&h, &next, "cancelled")
+    );
+}
+
+#[tokio::test]
+async fn legacy_cancel_and_refusal_do_not_write_route_news() {
+    let (_pg, _url, h) = feed_hub("legacy_outcomes", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    for id in ["ordinary", "read"] {
+        post(
+            &h,
+            &a,
+            "/api/send",
+            json!({"id":id,"to":b.0,"body":"ordinary"}),
+        )
+        .await;
+    }
+    assert_eq!(
+        post(
+            &h,
+            &b,
+            "/api/receipts",
+            json!({"receipts":[{"id":"read","state":"read","at":SENT}]})
+        )
+        .await["recorded"],
+        1
+    );
+    let answer = cancel(&h, &a, "read").await;
+    assert_eq!(answer.code(), 409);
+    assert_eq!(answer.json()["reason"], "already_read");
+    assert_eq!(answer.json()["read_at"], SENT);
+    assert_eq!(
+        cancel(&h, &a, "ordinary").await.json(),
+        json!({"cancelled":true})
+    );
+    assert_eq!(
+        cancel(&h, &a, "ordinary").await.json()["already_cancelled"],
+        true
+    );
+    assert!(journal(&h).await.is_null());
+    for id in ["ordinary", "read"] {
+        assert_eq!(routes(&h, id, credentials(&a)).await.code(), 404);
+    }
+}
