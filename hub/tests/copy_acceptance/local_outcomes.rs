@@ -247,12 +247,14 @@ fn fill(mut page: Value, target: usize) -> Value {
     extra["name"] = json!("x");
     let bytes = encoded(&extra) + 1; // comma
     let facts = page["facts"].as_array_mut().unwrap();
+    let original = facts.len();
     while remaining >= bytes {
         extra["hub_id"] = json!(uuid::Uuid::new_v4().to_string());
         facts.push(extra.clone());
         remaining -= bytes;
     }
-    for f in &mut facts[1..] {
+    // Only the appended names started with the single byte charged above.
+    for f in &mut facts[original..] {
         let pad = remaining.min(126);
         f["name"] = json!("x".repeat(1 + pad));
         remaining -= pad;
