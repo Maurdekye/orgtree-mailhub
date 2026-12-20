@@ -106,9 +106,15 @@ fn exhaustive_small() {
                 route(&serde_json::json!({"hub":id,"devices":devices}))
             })
             .collect();
-        for unsafe_mask in 0..8u32 {
+        // Cross both party masks and single-only eligibility independently.
+        for flags in 0..512u32 {
+            let unsafe_mask = flags & 7;
+            let echo_mask = (flags >> 3) & 7;
+            let single_mask = flags >> 6;
             for (i, path) in routes.iter_mut().enumerate() {
                 path.safety.unsafe_to = unsafe_mask & (1 << i) != 0;
+                path.safety.unsafe_from = echo_mask & (1 << i) != 0;
+                path.safety.single_only = single_mask & (1 << i) != 0;
             }
             for priority in [None, Some(0usize), Some(1), Some(2)] {
                 let lock = priority.filter(|&p| masks[p] != 0);
@@ -119,6 +125,8 @@ fn exhaustive_small() {
                             .fold(0, |s, i| s | masks[i]);
                         union == all
                             && (subset & unsafe_mask).count_ones() <= 1
+                            && (subset & echo_mask).count_ones() <= 1
+                            && (subset.count_ones() == 1 || (subset & single_mask) == 0)
                             && lock.map_or(true, |p| subset & (1 << p) != 0)
                     })
                     .map(|s| (0..3).filter(|i| s & (1 << i) != 0).collect::<Vec<usize>>())
@@ -142,7 +150,7 @@ fn exhaustive_small() {
                         .map(|r| r.hub.as_str())
                         .collect::<Vec<_>>(),
                     expected.iter().map(|&i| ids[i]).collect::<Vec<_>>(),
-                    "{bits} {unsafe_mask} {priority:?}"
+                    "{bits} {flags} {priority:?}"
                 );
             }
         }

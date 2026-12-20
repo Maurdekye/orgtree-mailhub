@@ -71,6 +71,12 @@ Never share a viewer section with a different principal in the same batch.
   push failure (including 404/410). Treat temporary failure as uncertain until
   fresh authenticated confirmation. Revalidate after restart. Never infer an
   online indicator, read receipt or delivery from route evidence.
+* To suspend, send `routes:{"advertise":"<nonce>","generation":"7","suspend":true}`
+  with the receiver flag on a final authenticated zero-wait exchange. This
+  ends only that live lease. Preserve independently valid push evidence.
+  Reject stale generations, and require a greater generation on resumption.
+  If this final request cannot be made the ordinary disconnect/expiry rules
+  apply. Deregistration or logout still invalidates both kinds of evidence.
 * `want:true` requests observations. Add optional `rev` from the last complete
   snapshot, or `next` from the previous page to resume. Cursors are opaque
   and scoped to hub, section, viewer, epoch and policy generation. Request
@@ -207,11 +213,27 @@ and one immutable logical envelope across attempts. The following is symbolic.
  "push_selectors":{"to":["selector-on-this-hub"],"from":[]}}}
 ```
 
-`conversation` is `main` or `thread:` plus a stable opaque logical
-incarnation shared across verified holders. A thread send also requires the
-hub's actual current `thread_ref`. Continue to use `messages.thread_n` for
-membership. Neither opaque main `thread_id`, logical token nor name is
-authority. `intended_legs` is the positive number of planned destinations,
+The server requires `copy.conversation` exactly `main` on /api/send, and
+`thread:` followed by the exact canonical stored thread name on
+/api/threads/send. Require a matching current hub-local `thread_ref` on
+the latter under the thread lock. Check the same reference on retries.
+Reject inconsistent conversation strings with 422 `invalid_copy`. A changed
+incarnation is a conflict. The existing main `thread_id` never sets membership.
+
+Echo `conversation` and `content_digest` as top-level fields on each capable
+copy's send result and message envelope (including sender sync, poll and
+history). Also emit `thread` and `thread_ref` from the original
+`messages.thread_n` on named copies. Keep the original local reference on
+the copy record for conflict checks even if a name is reused. Each attached
+file descriptor includes its `sha256`. Never expose selectors. Recipients
+can reconstruct the digest with those fields and the fact's owner tokens.
+The conversation string binds the name, **not** the incarnation. Before
+associating copies or replaying a reference, map (hub UUID, owner pair,
+thread_ref) through the locally verified holder catalog. Require the same
+logical incarnation. If unknown, defer reconciliation until verified. Never
+join or recreate conversations on a name match alone.
+
+`intended_legs` is the positive number of planned destinations,
 including prior attempts in the plan. Never shrink it to one on retry.
 Stage the body and files independently on each hub. Use the same logical
 reply ID and immutable quote metadata. Local reply resolution is optional.
@@ -233,16 +255,27 @@ and file bytes at finalization. No preview, translation, re-encoding, remote
 locator or received time. All SHA-256 values including the digest over the
 UTF-8 encoded array are 64 lowercase hex. Canonical v1 JSON has no spaces
 outside strings. Sort object keys by UTF-8 bytes recursively, preserving all
-meta keys and array order. Reject duplicate keys. Encode strings literally
-without normalization, escaping only quote and backslash with a backslash,
-and controls U+0000..001F as lowercase six-byte unicode escapes. Keep v2
-validation, including its NUL refusal. Only safe integers within ±(2^53−1)
+meta keys and array order. For copy sends check raw JSON for duplicate
+keys recursively before conversion to a map, including nested copy and meta
+values (also on any carrier decoding raw requests). Reject duplicates with
+422 `invalid_copy`. Use JSON string escaping as in RFC 8785. Escape the quote
+and backslash, use `\b`, `\t`, `\n`, `\f`, `\r` for these five controls and
+lowercase `\u00xx` for the rest of U+0000..001F. No other escaping or Unicode
+normalization. Key order is **UTF-8 bytes**, unlike RFC 8785's UTF-16 order.
+Reject U+0000 anywhere in copy text (including inline and uploaded bodies,
+keys, kind, names, opaque thread_id and sent_at) with 422 `invalid_copy`
+before legacy text conversion can strip it. Ordinary v2 is unchanged. Only safe integers within ±(2^53−1)
 are supported in v1 canonical input. Encode as minimal decimal, zero as 0.
 Use ordinary single-route v2 before planning if metadata cannot be represented
 losslessly. Include question options, answers, fallback text and quotes.
 See [wire examples](routing-wire-v1.json) for known byte sequences and hashes.
 
 Record SHA-256 and size of every completed upload, including body parts.
+On capable hubs POST /api/files and resumable completion return `name`
+and lowercase `sha256` alongside `id` and `bytes`. Hash and display the exact
+stored name after the existing platform basename, 255-character prefix,
+empty-name fallback and database text normalization. Stage the same safe
+basename on all hubs and refuse to combine divergent normalized descriptors.
 Bind handles to their owner. Verify all contents before acceptance, using
 actual bytes for any missing legacy hashes. Under the existing send locks
 verify current owners, thread incarnation and all admission checks. A retry
@@ -261,6 +294,9 @@ same-epoch browser observations by group. Give each group to its highest
 ranked eligible member. Pass that member's selectors only on its copy.
 `to` covers mail and reactions to recipient, `from` only reactions to sender.
 For multiple legs require both arrays. Empty means suppress for this role.
+For one intended leg omit push_selectors for ordinary push. Explicit arrays
+still bind, including empty suppression on a recovery leg. Null is invalid.
+A recorded assignment always wins over a retry.
 A stale or invalid selector suppresses its own assignment without rejecting
 mail. Check viewer, owner, registration generation and hub on acceptance.
 Never transfer assignments on ambiguous failure. Only definite non-acceptance
@@ -287,7 +323,7 @@ poll and stream envelopes. For example, with symbolic values:
 ```json
 {"route_facts":{"generation":"1","settled":false,"facts":[
  {"hub_id":"UUID","name":"Public","id":"m1","from_owner":"S",
-  "to_owner":"R","content_digest":"digest","accepted_at":"2026-12-20T00:00:00Z",
+  "to_owner":"R","content_digest":"digest","accepted_at":"2026-12-20T00:00:00.000Z",
   "key_version":"1","signature":"base64url"}
 ]}}
 ```
@@ -297,10 +333,26 @@ public display name to at most 128 UTF-8 bytes without control characters,
 local URLs or private labels. Keep original accepted time and name on retry,
 rename or removal from local configuration. Sign the canonical array
 `["mailhub/fact/v1",hub_id,name,id,from_owner,to_owner,content_digest,accepted_at,key_version]`
-using Ed25519. Store keypair with the instance, rotate to a strictly newer
-version with old-key endorsement and retain verification keys. Expose
-`route_key:{version,public_key}` on trusted health (32 raw public bytes,
-base64url). Pin UUID and key against local configuration. A clone requires
+using Ed25519. Sign the canonical UTF-8 bytes directly. Use the original
+RFC 3339 UTC accepted_at with three fractional digits and literal Z, lowercase
+hyphenated hub UUID and positive decimal u64 string key_version with no leading
+zeros. All signatures are 64 raw bytes and public keys 32 raw bytes encoded
+with unpadded base64url. Store the signing key with this hub's identity.
+
+On `GET /healthz` only when not redacted (a secure hub requires valid hub
+admission), expose `route_key:{version,public_key}` for the current key and
+`route_keys:[{version,public_key}, {version,public_key,previous,endorsement}, ...]`
+in strictly increasing version order, ending at that current key. Retain
+historical keys. Version and previous use the same string rules as key_version.
+For each rotation the immediately preceding key signs the canonical array
+`["mailhub/rotation/v1",hub_id,previous,version,public_key]` where public_key
+is the successor. Verify each link from the pinned key forward, never regress
+the active version. On a new device obtain trusted historical pins from
+local configuration or verify the authenticated key history on enrollment
+under the operator's trust policy. Carried keys alone cannot establish trust.
+The wire fixture includes fact and rotation verification cases.
+
+Pin UUID and key against local configuration. A clone requires
 new identity. Suspend attribution and alias merging on unexpected changes
 pending operator confirmation. A reported fact alone gives no network or
 authorization rights. Label unverified public names as reported by sender.
@@ -319,10 +371,48 @@ verified facts prove acceptance. Keep third-party reports separate until
 verified. Never replace a local fact with one carried by a peer. Merge by
 hub UUID. Stale generations cannot remove facts or settle a newer plan.
 Only the originating sender publishes settlement after all attempts resolve.
-Replicate changes to both parties over private sync and per-slug poll news
-(`route_updates` array of `{id,route_facts}` with existing replay cursors).
-Reconcile from history on reset. A device seeing one holder can learn the
-other acceptances once propagated. Show incomplete status until then.
+A newer generation may reopen settlement while reconciling new work. Within
+one generation settlement is sticky. An optional `outcomes` member inside
+route_facts (including POST, GET, envelopes and news) is an array of
+`{"hub_id":"UUID","state":"pending"}` for known facts only. Per hub the
+sender reports pending, then cancelled or refused. Terminal results cannot
+be reversed by delayed pending updates. A later explicit attempt after
+refusal needs a new generation. Cancellation is final. Conflicting terminal
+reports for a generation give 409 `copy_conflict`. Never override local
+evidence with a report. Reject stale writes with 409 `stale_generation`.
+Identical updates succeed without new news.
+
+### Replay metadata without consuming mail
+
+Negotiate `route_facts_v1`. Add optional `route_updates:""` to sync, or
+`route_updates:{"alice.123456":""}` to poll (same stream bodies). Empty
+starts recovery. Otherwise pass the last durably applied opaque cursor for
+this hub, account incarnation and device. Only authenticated slugs in this
+request may be named. A sync response adds a **top-level** section as below.
+A poll response places one such section per requested authenticated slug
+under `route_updates[slug]`. No opt-in means no section.
+
+```json
+{"route_updates":{"cursor":"opaque","more":false,"reset":false,
+  "changes":[{"id":"m1","route_facts":{"generation":"1","settled":false,
+    "facts":[],"outcomes":[]}}]}}
+```
+
+The empty facts above abbreviate the full current object. Append to a
+separate ordered log for each party in the same transaction as a fact or
+outcome change. Wake parked readers after commit. Return up to 64 changes
+in sequence order. Advance over filtered rows. `more` requests an immediate
+next page. Never insert an ordinary mail change or touch queue claim/ack,
+mail, feed, thread or reaction cursors merely to carry metadata. A lost
+response replays from the last durable cursor. On empty, invalid, compacted
+or out-of-scope cursor return reset true, empty changes, more false and a
+fresh high-water cursor for this account only. Reconcile retained local
+IDs on that hub by authenticated `GET /api/messages/{id}/routes` before
+advancing past the reset, then continue from that high water. GET returns
+`{"route_facts":...}` for the still-visible matching sender or recipient
+under the usual owner and message access checks. Unavailable or hidden gives
+404. A missing local message may later obtain facts via its normal envelope.
+A metadata change alone never materializes a message or generates an alert.
 
 ## 6. Consumer and retry obligations
 
@@ -346,8 +436,7 @@ other acceptances once propagated. Show incomplete status until then.
 * On unsend freeze outstanding sends and resolve ambiguous attempts. Attempt
   existing authenticated cancellation on every possible holder. Preserve
   each outcome and expose partial failures. Allow an optional `outcomes`
-  array alongside facts with `{hub_id,state}` where state is `cancelled`,
-  `pending` or `refused`, reported by the sender to surviving holders.
+  array inside route_facts as defined in section 5.
   Report global success and restore the draft only after every copy is gone.
   Keep replay tombstones, including for user-local deletion. Never resubmit
   a cancelled ID, erase another valid copy or treat a report as authority.

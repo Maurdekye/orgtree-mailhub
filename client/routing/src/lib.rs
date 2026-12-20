@@ -441,3 +441,58 @@ impl Search {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_search_stays_pending_then_resumes_exactly() {
+        let routes: Vec<_> = (0..3)
+            .map(|i| Route {
+                hub: i.to_string(),
+                endpoint: i.to_string(),
+                rank: Rank::default(),
+                eligible: true,
+                safety: Safety {
+                    single_only: false,
+                    unsafe_to: false,
+                    unsafe_from: false,
+                },
+                snapshot: Some(Snapshot {
+                    epoch: 1,
+                    expires_ms: 2,
+                    devices: (0..3).filter(|&d| d != i).map(|d| d.to_string()).collect(),
+                }),
+            })
+            .collect();
+        let mut p = Planner::new(&routes, None, 1, 0);
+        // Inject just the counter. Use the real frontier and real transitions.
+        p.visited = 999_998;
+        assert!(matches!(
+            p.step(1),
+            Progress::Pending {
+                visited: 999_999,
+                solver_capped: false
+            }
+        ));
+        assert!(matches!(
+            p.step(1),
+            Progress::Pending {
+                visited: 1_000_000,
+                solver_capped: true
+            }
+        ));
+        let Progress::Ready(plan) = p.step(50_000) else {
+            panic!("lost frontier")
+        };
+        assert_eq!(plan.mode, Mode::Cover);
+        assert_eq!(
+            plan.selected
+                .iter()
+                .map(|t| t.hub.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "1"]
+        );
+    }
+}
