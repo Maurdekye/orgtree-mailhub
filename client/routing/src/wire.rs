@@ -136,6 +136,16 @@ pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// A literal path segment for v1 facts. Apply before minting a copy or
+/// reconciling an ID from history. Do not apply this rule to v2 mail.
+pub fn valid_route_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
 pub struct FileDigest<'a> {
     pub name: &'a str,
     pub bytes: u64,
@@ -165,7 +175,7 @@ impl Content<'_> {
             .strip_prefix("thread:")
             .is_some_and(|s| !s.is_empty());
         if (self.conversation != "main" && (!named || self.thread_id.is_some()))
-            || self.id.is_empty()
+            || !valid_route_id(self.id)
             || self.sent_at.is_empty()
             || [self.from_owner, self.to_owner, self.body_sha256]
                 .into_iter()

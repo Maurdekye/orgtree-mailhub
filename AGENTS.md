@@ -1,5 +1,11 @@
 # Mail hub development invariants
 
+- 2026-12-20: Direct routing v1 settlement permanently seals the facts for
+  the ID. Later cancellation reports cannot open another send. On receive
+  recheck private fields after capability refresh. Size stream requests as
+  complete frames against the welcome and keep HTTP sync and poll limits
+  distinct. [verified: client/routing/tests/wire.rs, client/tests/route_exchange.rs]
+
 - 2026-12-20: Exchange is explicit per receive. Only send private fields
   for the authenticated viewer. Consume a suspend response as ordinary mail.
   Route updates have a separate caller-owned cursor. Persist it only after

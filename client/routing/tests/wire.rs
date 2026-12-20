@@ -32,12 +32,76 @@ fn wire_fixtures() {
             files: &files,
         };
         assert_eq!(content.digest().unwrap(), case["content_digest"]);
+        for invalid in [".", "..", "bad/id", "a%2Fb"] {
+            content.id = invalid;
+            assert!(content.digest().is_err());
+        }
+        content.id = "m1";
         content.meta = &Value::Null;
         assert_ne!(content.digest().unwrap(), case["content_digest"]);
         content.thread_id = Some("opaque");
         assert_eq!(content.digest().is_err(), content.conversation != "main");
         content.body_sha256 = "not a hash";
         assert!(content.digest().is_err());
+    }
+}
+
+#[test]
+fn route_id_and_settlement_vectors() {
+    use orgtree_mailhub_routing::{
+        settlement::{Manifest, Rejection},
+        wire::valid_route_id,
+    };
+    use std::{collections::BTreeMap, num::NonZeroU64};
+    let vectors = parse_unique(include_bytes!("../../../docs/routing-settlement-v1.json")).unwrap();
+    for (key, expected) in [("allowed_ids", true), ("rejected_ids", false)] {
+        for id in vectors[key].as_array().unwrap() {
+            assert_eq!(valid_route_id(id.as_str().unwrap()), expected);
+        }
+    }
+    assert!(valid_route_id(&"a".repeat(128)));
+    assert!(!valid_route_id(&"a".repeat(129)));
+    let facts = |ids: &Value| -> BTreeMap<String, u8> {
+        ids.as_array()
+            .unwrap()
+            .iter()
+            .map(|id| (id.as_str().unwrap().to_owned(), 1))
+            .collect()
+    };
+    for row in vectors["cases"].as_array().unwrap() {
+        let generation = |k: &str| NonZeroU64::new(row[k].as_u64().unwrap()).unwrap();
+        let sealed = row.get("sealed").map(facts);
+        let state = Manifest {
+            generation: generation("generation"),
+            sealed: sealed.as_ref(),
+        };
+        let next = generation("next");
+        let result = match row["op"].as_str().unwrap() {
+            "send" => state.dispatch(next),
+            "publish" => state.publish(
+                next,
+                &facts(&row["facts"]),
+                row["settled"].as_bool().unwrap(),
+                row["unresolved"] == true,
+            ),
+            _ => panic!("unknown operation"),
+        };
+        let code = match result {
+            Ok(()) => "ok",
+            Err(Rejection::StaleGeneration) => "stale_generation",
+            Err(Rejection::CopyConflict) => "copy_conflict",
+            Err(Rejection::Unresolved) => "unresolved",
+        };
+        assert_eq!(code, row["expected"], "{}", row["name"]);
+        if row.get("outcomes").is_some() {
+            let mut changed = facts(&row["facts"]);
+            changed.insert("A".to_owned(), 2);
+            assert_eq!(
+                state.publish(next, &changed, true, false),
+                Err(Rejection::CopyConflict)
+            );
+            assert_eq!(state.dispatch(next), Err(Rejection::CopyConflict));
+        }
     }
 }
 
