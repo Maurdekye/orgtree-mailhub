@@ -83,16 +83,14 @@ async fn populated_33_upgrade_keeps_identity_facts_and_replays_34_outcomes() {
     assert_eq!(original["signer"], h.hub_id);
     assert_eq!(original["history"][0]["is_current"], true);
     drop(h);
-    c.batch_execute(
+    c.batch_execute(&format!(
         "BEGIN;
-        DROP TABLE reclaimed_blobs;
-        ALTER TABLE attachments DROP COLUMN upload_owner, DROP COLUMN recipient_owner, DROP COLUMN verified_sha256, DROP COLUMN name_tainted;
-        ALTER TABLE uploads DROP COLUMN upload_owner, DROP COLUMN name_tainted;
+        {DROP_SCHEMA_35}
         DROP TABLE route_update_log, route_update_heads;
         ALTER TABLE messages DROP COLUMN copy_plan;
         UPDATE hub_meta SET v=to_jsonb(33::bigint) WHERE k='schema_version';
-        COMMIT;",
-    )
+        COMMIT;"
+    ))
     .await
     .unwrap();
     assert!(c

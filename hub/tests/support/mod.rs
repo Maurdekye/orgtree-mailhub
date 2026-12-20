@@ -20,6 +20,13 @@
 /// The feed suites' shared helpers (tests/feeds_*.rs).
 pub mod feeds;
 
+/// Strict inverse of migration 35 for fixtures reconstructing pre-35 data.
+/// Keep the production migration strict so a partial restore fails closed.
+pub const DROP_SCHEMA_35: &str = "DROP TABLE reclaimed_blobs;
+    ALTER TABLE attachments DROP COLUMN upload_owner, DROP COLUMN recipient_owner,
+        DROP COLUMN verified_sha256, DROP COLUMN name_tainted;
+    ALTER TABLE uploads DROP COLUMN upload_owner, DROP COLUMN name_tainted;";
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -124,6 +131,8 @@ fn alive(pid: u32) -> bool {
 impl TestPg {
     pub fn start() -> TestPg {
         if let Ok(url) = std::env::var("HUB_TEST_DATABASE_URL") {
+            assert!(std::env::var_os("HUB_TEST_PG_ISOLATED").is_none(),
+                "isolated tests require their own cluster");
             return TestPg { admin_url: url, child: None, run_dir: None, bin: None };
         }
         let root = PathBuf::from(std::env::var("HUB_TEST_PG").expect(
@@ -184,6 +193,9 @@ impl TestPg {
 
     /// A fresh, empty database on this server; returns its URL.
     pub async fn fresh_db(&self, name: &str) -> String {
+        let expected_data = self.run_dir.as_ref().map(|dir| {
+            dir.canonicalize().expect("test run directory").join("data")
+        });
         let deadline = Instant::now() + Duration::from_secs(60);
         let (client, conn) = loop {
             // Each attempt is bounded: a connect that never answers (the port taken by something else between
@@ -203,6 +215,17 @@ impl TestPg {
             let _ = conn.await;
         });
         trace(|| "pg: connected".to_string());
+        // A free port may have been taken by a different disposable server.
+        // Check the actual connected server on each CREATE connection. Do
+        // not reconnect or allow a redirected data directory after the check.
+        if let Some(expected) = expected_data {
+            let row = tokio::time::timeout(Duration::from_secs(5), client.query_one("SHOW data_directory", &[]))
+                .await.expect("data directory deadline").expect("verify database server");
+            let actual = PathBuf::from(row.get::<_, String>(0));
+            assert!(actual.is_absolute() && actual.canonicalize().expect("server data directory") == expected
+                && expected.canonicalize().expect("fixture data directory") == expected,
+                "wrong test cluster, refusing database creation");
+        }
         let db = format!("{name}_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         tokio::time::timeout(Duration::from_secs(60), client.batch_execute(&format!("CREATE DATABASE {db}")))
             .await

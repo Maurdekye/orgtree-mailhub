@@ -613,6 +613,7 @@ async fn the_upgrade_fills_last_active_from_what_the_hub_has() {
     // the database as a 2.5.1 hub left it: Ivy went Invisible an hour ago and
     // kept using the app since; schema 14, no active_at, legacy kind values
     let sql = sql_client(&url).await;
+    sql.batch_execute(support::DROP_SCHEMA_35).await.unwrap();
     sql.batch_execute(support::feeds::DROP_SCHEMA_27).await.unwrap();
     sql.batch_execute(&format!(
         "UPDATE identities SET status_since = now() - interval '1 hour' WHERE slug = '{ivy}';
