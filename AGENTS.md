@@ -1,5 +1,10 @@
 # Mail hub development invariants
 
+- 2026-12-20: Count authenticated legacy receives for duplicate safety
+  while parked. Invalid optional fields cannot publish an alias. Keep
+  independent guards on overlaps and cap each owner at 128 keys plus
+  one visibility-filtered overflow marker. [verified: hub/tests/device_routes.rs]
+
 - 2026-12-20: Private receiver exchange fixtures use the debug-only
   route-test feature. Keep all capabilities off pending rollout. Live
   handles stay in memory. Schema 29 binds a separate 24 h proof to the

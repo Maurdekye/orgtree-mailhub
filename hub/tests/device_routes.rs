@@ -313,11 +313,12 @@ async fn authenticated_in_flight_legacy_overlap_survives_latest_disconnect() {
     let a = register(&h, "viewer").await;
     let b = register(&h, "bob").await;
     let (hub, id) = (&h, &b);
-    let park = |count| async move {
+    let park = |count, body: Value| async move {
         let (h, b) = (hub, id);
         let mut f = Box::pin(
             Call::new("POST", "/api/poll?wait=55")
                 .auth(pair(&b.0, &b.1))
+                .json(body)
                 .send(h),
         );
         // Drive only until the actual park guard exists. No sleeps or live listener.
@@ -332,12 +333,19 @@ async fn authenticated_in_flight_legacy_overlap_survives_latest_disconnect() {
         .await;
         f
     };
-    let first = park(1).await;
+    let announcing = park(
+        1,
+        json!({"receiver_dedup_v1":{(&b.0):true},"routes":{(&b.0):ad(1,false)}}),
+    )
+    .await;
+    assert_eq!(count(&h, &a, &b).await, 0);
+    drop(announcing);
+    let first = park(1, json!({})).await;
     let visible = peer(&h, &a, &b).await;
     assert_eq!(visible["devices"], json!([]));
     assert_eq!(visible["legacy_present"], true);
     assert_eq!(visible["all_duplicate_safe"], false);
-    let second = park(2).await;
+    let second = park(2, json!({})).await;
     drop(second);
     assert_eq!(h.presence.fixture_parked(&b.0), 1);
     let still = peer(&h, &a, &b).await;
