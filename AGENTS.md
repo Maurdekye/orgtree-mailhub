@@ -11,10 +11,12 @@
   as the message. Keys and selector assignments stay private. The isolated
   copy-test feature exercises inline copies without advertising support.
   Wrap signing seeds and push secrets in db::SecretParam at the driver
-  boundary. Before enabling settlement or advertising support, retain the
-  original accepted facts through cancellation in owner-scoped metadata.
-  Test recovery on another sender device and isolation after an owner change.
-  [verified: hub/src/api/copies.rs, hub/src/db.rs, docs/multi-hub-v1.md §5]
+  boundary. Schema 31 retains signed facts on the cancellation tombstone
+  for the original sender only. Authorize metadata against the signed local
+  party even after a slug is registered again. The private recovery GET
+  never marks mail seen. Settlement, metadata news and advertisement stay off.
+  [verified: hub/src/api/{copies,retention,history}.rs, hub/src/db.rs,
+  hub/tests/copy_acceptance.rs, docs/multi-hub-v1.md §5]
 
 - 2026-12-20: Direct routing v1 settlement permanently seals the facts for
   the ID. Later cancellation reports cannot open another send. On receive

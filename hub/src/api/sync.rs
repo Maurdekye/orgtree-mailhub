@@ -21,7 +21,7 @@ use deadpool_postgres::GenericClient;
 use http::StatusCode;
 use serde_json::{json, Value};
 
-use super::mail::{authed, authed_callers, envelope_v2, mark_seen, one_address, put_seen, put_thread, roster_json, thread_name, valid_slug, ENVELOPE_COLS, POLL_CEILING, SHOWN_ACTIVE, SHOWN_SEEN};
+use super::mail::{authed, authed_callers, envelope_v2, mark_seen, one_address, put_seen, put_thread_for, roster_json, thread_name, valid_slug, ENVELOPE_COLS, POLL_CEILING, SHOWN_ACTIVE, SHOWN_SEEN};
 use super::{ok, refuse, ApiResult, Hub, Req};
 use crate::clock;
 use crate::db;
@@ -590,7 +590,7 @@ async fn sync_check(
             continue;
         }
         let mut m = envelope_v2(r);
-        put_thread(&mut m, r);
+        put_thread_for(&mut m, r, hub, slug, viewer_fp);
         m.insert("delivered_at".into(), json!(r.get::<_, Option<String>>("delivered_at")));
         m.insert("read_at".into(), json!(r.get::<_, Option<String>>("read_at")));
         // v2.8.0: read on its reader's own devices only, for its reader only

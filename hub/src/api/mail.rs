@@ -59,9 +59,22 @@ pub fn thread_name(alias: &str) -> String {
 /// one. `thread_id` beside it stays what the sender wrote.
 pub fn put_thread(m: &mut serde_json::Map<String, Value>, r: &tokio_postgres::Row) {
     put_thread_name(m, r);
+}
+
+// An address can return under a different owner. Never project the old
+// account's route metadata onto that owner's ordinary legacy envelope.
+pub(super) fn put_thread_for(
+    m: &mut serde_json::Map<String, Value>, r: &tokio_postgres::Row,
+    _hub: &Hub, _slug: &str, _fp: &str,
+) {
+    put_thread(m, r);
     #[cfg(feature = "copy-test")]
     if let Some(Value::Object(fields)) = r.get::<_, Option<Value>>("copy_envelope") {
-        m.extend(fields);
+        let sent = r.get::<_, &str>("from_slug") == _slug;
+        if (sent || r.get::<_, &str>("to_slug") == _slug)
+            && fields.get("route_facts").is_some_and(|f| super::retention::owns(f, _hub, _slug, _fp, sent)) {
+            m.extend(fields);
+        }
     }
 }
 
@@ -280,14 +293,24 @@ pub(crate) fn authed_callers_of<'a>(hub: &'a Hub, pairs: Vec<auth::Pair>) -> imp
 /// signs in several). The request is read before the future starts, so the
 /// future does not borrow it.
 pub(super) fn caller<'a>(hub: &'a Hub, req: &Req) -> impl std::future::Future<Output = ApiResult<String>> + Send + 'a {
+    let auth = caller_with_owner(hub, req);
+    async move { Ok(auth.await?.slug) }
+}
+
+pub(super) fn caller_with_owner<'a>(hub: &'a Hub, req: &Req) -> impl std::future::Future<Output = ApiResult<auth::Caller>> + Send + 'a {
     let asked = req.query("slug").map(|s| Value::String(s.to_string()));
-    let auth = authed(hub, req);
+    let auth = authed_callers(hub, req);
     async move {
-        let slugs = auth.await?;
+        let callers = auth.await?;
+        let slugs: Vec<_> = callers.iter().map(|c| c.slug.clone()).collect();
         if slugs.is_empty() {
             return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
         }
-        one_address(&slugs, asked.as_ref())
+        let me = one_address(&slugs, asked.as_ref())?;
+        match callers.into_iter().find(|c| c.slug == me) {
+            Some(c) => Ok(c),
+            None => refuse(StatusCode::UNAUTHORIZED, "no valid org credentials"),
+        }
     }
 }
 
@@ -1028,7 +1051,12 @@ async fn poll_check(
         .iter()
         .map(|r| {
             let mut m = envelope(r);
-            put_thread(&mut m, r);
+            let to: &str = r.get("to_slug");
+            if let Some(fp) = owner_fps.get(to) {
+                put_thread_for(&mut m, r, hub, to, fp);
+            } else {
+                put_thread(&mut m, r);
+            }
             Value::Object(m)
         })
         .collect();

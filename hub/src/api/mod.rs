@@ -6,6 +6,7 @@
 //! for unknown routes, and a 307 to the slash-twin of a path that only
 //! differs by its trailing slash.
 
+mod retention;
 pub mod blocks;
 #[cfg(feature = "copy-test")]
 pub(crate) mod copies;
@@ -364,6 +365,8 @@ enum Route {
     History,
     DeleteMessage,
     CancelMessage,
+    #[cfg(feature = "copy-test")]
+    MessageRoutes,
     MessageBody,
     DeleteConversation,
     UploadStart,
@@ -488,6 +491,10 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
                 // v2.9.0: `.../cancel` with POST cancels an unread sent message)
                 if id.is_empty() {
                     return None;
+                }
+                #[cfg(feature = "copy-test")]
+                if *method == Method::GET && id.strip_suffix("/routes").is_some_and(orgtree_mailhub_routing::wire::valid_route_id) {
+                    return Some(Ok(MessageRoutes));
                 }
                 match id.strip_suffix("/body") {
                     Some(mid) if !mid.is_empty() && *method == Method::GET => (MessageBody, Method::GET),
@@ -704,6 +711,11 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         Route::DeleteMessage => {
             let id = req.path.strip_prefix("/api/messages/").unwrap_or_default().to_string();
             history::delete_message(hub, req, &id).await
+        }
+        #[cfg(feature = "copy-test")]
+        Route::MessageRoutes => {
+            let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/routes")).unwrap_or_default().to_string();
+            retention::get(hub, req, &id).await
         }
         Route::CancelMessage => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/cancel")).unwrap_or_default().to_string();

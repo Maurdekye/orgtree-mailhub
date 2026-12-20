@@ -19,7 +19,7 @@ use deadpool_postgres::GenericClient;
 use http::StatusCode;
 use serde_json::{json, Map, Value};
 
-use super::mail::{caller, envelope_v2, mark_seen, put_seen, put_thread, thread_name, ENVELOPE_COLS};
+use super::mail::{caller, envelope_v2, mark_seen, put_seen, put_thread_for, thread_name, ENVELOPE_COLS};
 use super::{ok, refuse, sync, ApiError, ApiResult, Hub, Req};
 use crate::blobs::blob_path;
 use crate::clock;
@@ -131,7 +131,8 @@ pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "give thread or main, not both");
     }
     let marked = main || thread.is_some() || asks_threads(req.query("threads"));
-    let me = caller(hub, req).await?;
+    let viewer = super::mail::caller_with_owner(hub, req).await?;
+    let me = viewer.slug;
     let c = hub.db.get().await?;
     mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
     // what narrows a row's count and its newest message: nothing, mail in no thread, or mail in the row's
@@ -220,7 +221,7 @@ pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .iter()
         .map(|r| {
             let mut m = with_ladder(r);
-            put_thread(&mut m, r);
+            put_thread_for(&mut m, r, hub, &me, &viewer.fingerprint);
             put_seen(&mut m, r, &me);
             (r.get::<_, i64>("n"), Value::Object(m))
         })
@@ -269,7 +270,8 @@ fn parse_before(v: Option<&str>) -> ApiResult<Option<(DateTime<Utc>, i64)>> {
 /// with `&threads=1`, envelopes carry `thread`.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
-    let me = caller(hub, req).await?;
+    let viewer = super::mail::caller_with_owner(hub, req).await?;
+    let me = viewer.slug;
     let with = match req.query("with") {
         Some(w) if !w.is_empty() && !w.contains('\0') => w.to_string(),
         _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "with is required: the address of the conversation"),
@@ -328,7 +330,7 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .iter()
         .map(|r| {
             let mut m = with_ladder(r);
-            put_thread(&mut m, r);
+            put_thread_for(&mut m, r, hub, &me, &viewer.fingerprint);
             put_seen(&mut m, r, &me);
             // v2.4.0: its translation, for its reader only
             if r.get::<_, String>("to_slug") == me {
@@ -458,7 +460,8 @@ pub async fn delete_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
 ///   and logs sync `deleted` tombstones for both sender and recipient.
 #[tracing::instrument(level = "debug", skip(hub, req), ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult {
-    let me = caller(hub, req).await?;
+    let viewer = super::mail::caller_with_owner(hub, req).await?;
+    let me = viewer.slug;
     if id.is_empty() || id.contains('\0') {
         return refuse(StatusCode::NOT_FOUND, "no such message");
     }
@@ -469,7 +472,7 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         "SELECT m.n, m.from_slug, m.to_slug, m.sender_deleted_at, m.recipient_deleted_at,
                 m.delivered_at, m.delivered_no_read_receipts, m.read_at, m.seen_at, m.polled_at,
                 (SELECT th.thread FROM threads th WHERE th.n = m.thread_n) AS thread_name,
-                m.copy_targets IS NOT NULL
+                m.copy_targets IS NOT NULL, m.copy_envelope -> 'route_facts'
            FROM messages m WHERE m.id = $1 FOR UPDATE",
         &[&id],
     )
@@ -477,11 +480,14 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
     else {
         let prev = db::query_opt(
             &tx,
-            "SELECT late_read_at FROM cancelled_messages WHERE id = $1 AND from_slug = $2",
+            "SELECT late_read_at, route_facts FROM cancelled_messages WHERE id = $1 AND from_slug = $2",
             &[&id, &me],
         )
         .await?;
         if let Some(prev) = prev {
+            if prev.get::<_, Option<Value>>(1).is_some_and(|f| !super::retention::owns(&f, hub, &me, &viewer.fingerprint, true)) {
+                return refuse(StatusCode::NOT_FOUND, "no such message");
+            }
             let mut ans = json!({ "cancelled": true, "already_cancelled": true });
             if let Some(late) = prev.get::<_, Option<String>>(0).filter(|s| !s.is_empty()) {
                 ans["late_read_at"] = json!(late);
@@ -502,7 +508,8 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
     let polled_at: Option<DateTime<Utc>> = row.get(9);
     let thread_name: Option<String> = row.get(10);
 
-    if from_slug != me || sender_deleted {
+    let mut facts: Option<Value> = row.get(12);
+    if from_slug != me || sender_deleted || facts.as_ref().is_some_and(|f| !super::retention::owns(f, hub, &me, &viewer.fingerprint, true)) {
         return refuse(StatusCode::NOT_FOUND, "no such message");
     }
     let is_set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
@@ -539,10 +546,14 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         db::execute(&tx, "DELETE FROM attachments WHERE id = ANY($1)", &[&files]).await?;
     }
     let now = clock::now();
+    if let Some(f) = &mut facts {
+        super::retention::cancelled(f, hub);
+    }
     db::execute(
         &tx,
-        "INSERT INTO cancelled_messages (id, from_slug, to_slug, cancelled_at) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
-        &[&id, &from_slug, &to_slug, &now],
+        "INSERT INTO cancelled_messages (id, from_slug, to_slug, cancelled_at, route_facts)
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+        &[&id, &from_slug, &to_slug, &now, &facts],
     )
     .await?;
     // Cascades to translate_jobs, message_translations, and message_reactions.

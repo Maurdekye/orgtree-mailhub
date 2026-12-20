@@ -248,12 +248,8 @@ fn parse_after(v: Option<&str>) -> ApiResult<(String, String)> {
 /// and the other side's status.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
-    let slugs = authed(hub, req).await?;
-    if slugs.is_empty() {
-        return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
-    }
-    let asked = req.query("slug").map(|s| Value::String(s.to_string()));
-    let me = one_address(&slugs, asked.as_ref())?;
+    let viewer = super::mail::caller_with_owner(hub, req).await?;
+    let me = viewer.slug;
     let with = match req.query("with") {
         None | Some("") => None,
         Some(w) if valid_slug(w) => Some(w.to_string()),
@@ -334,7 +330,7 @@ pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .await?;
         for r in &found {
             let mut m = super::history::with_ladder(r);
-            super::mail::put_thread(&mut m, r);
+            super::mail::put_thread_for(&mut m, r, hub, &me, &viewer.fingerprint);
             super::mail::put_seen(&mut m, r, &me);
             // its translation, for its reader only (v2.4.0)
             if r.get::<_, String>("to_slug") == me {
