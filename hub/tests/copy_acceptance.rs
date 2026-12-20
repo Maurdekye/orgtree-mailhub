@@ -618,6 +618,8 @@ async fn receipt_state(h: &Hub, a: &Id, b: &Id) -> Value {
 mod unread;
 #[path = "copy_acceptance/key_history.rs"]
 mod key_history;
+#[path = "copy_acceptance/key_listing.rs"]
+mod key_listing;
 
 /// Reconstruct schema 30 in a disposable database, then let ordinary hub
 /// startup migrate both live and already-cancelled signed direct copies.
