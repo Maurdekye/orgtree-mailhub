@@ -13,6 +13,8 @@ mod metadata;
 mod route_news;
 #[cfg(feature = "copy-test")]
 mod unread;
+#[cfg(feature = "copy-test")]
+mod payload;
 pub mod blocks;
 #[cfg(feature = "copy-test")]
 pub(crate) mod copies;

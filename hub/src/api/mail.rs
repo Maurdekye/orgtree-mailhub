@@ -1372,8 +1372,6 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     let Some(_sender) = callers.iter().find(|c| c.slug == frm) else {
         return refuse(StatusCode::UNAUTHORIZED, "sender credentials required");
     };
-    #[cfg(feature = "copy-test")]
-    let copy = super::copies::Request::parse(&body, named)?;
     let copying = cfg!(feature = "copy-test") && body.contains_key("copy");
     // v2.7.0: the thread a named send goes into, checked before anything is
     // written
@@ -1409,6 +1407,9 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             }
         }
     }
+    #[cfg(feature = "copy-test")]
+    let copy = super::copies::Request::parse(hub, _sender, &body, named).await?;
+    let proof = super::files::token(_sender);
     // G6: the body is kept whole. One too long for its row goes to a file
     // first (or comes from an upload, `body_part`), before any lock is held.
     let mut long = match body.get("body_part") {
@@ -1424,7 +1425,13 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             if body.get("body").is_some_and(|b| !b.is_null() && b != &json!("")) {
                 return refuse(StatusCode::UNPROCESSABLE_ENTITY, "give body or body_part, not both");
             }
-            Some(LongBody::uploaded(hub, &frm, part).await?)
+            let uploaded = LongBody::uploaded(hub, &frm, &proof, part).await;
+            #[cfg(feature = "copy-test")]
+            let uploaded = uploaded.map_err(|err| match err {
+                ApiError::Http(StatusCode::UNPROCESSABLE_ENTITY, _) if copying => super::copies::invalid(),
+                other => other,
+            });
+            Some(uploaded?)
         }
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "body_part must be an upload id (a string)"),
     };
@@ -1438,7 +1445,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     if to.contains('\0') {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("no org registered as {}", py_repr_str(&to)));
     }
-    if (into_thread.is_some() || copying) && frm != to {
+    // Legacy requests can also name protected uploads. Lock both parties
+    // in the same order before binding any new private attachment.
+    let protect = cfg!(feature="copy-test") && (long.is_some() || body.get("attachments").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty())));
+    if (into_thread.is_some() || copying || protect) && frm != to {
         let both: &[&str] = &[frm.as_str(), to.as_str()];
         let rows = db::query(&tx, "SELECT slug FROM identities WHERE slug = ANY($1) ORDER BY slug FOR UPDATE", &[&both]).await?;
         if !rows.iter().any(|r| r.get::<_, String>(0) == frm) {
@@ -1478,12 +1488,46 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         }
         locking.push(part.clone());
     }
+    let recipient = if protect {
+        if !owner_matches(&tx, &frm, &_sender.fingerprint).await? {
+            return refuse(StatusCode::UNAUTHORIZED, "sender changed");
+        }
+        let r = db::query_one(&tx, "SELECT fingerprint FROM identities WHERE slug=$1", &[&to]).await?;
+        Some(super::pictures::owner_token(&to, r.get(0)))
+    } else { None };
+    // Same lock order as cancellation. Never hold a blob row while
+    // waiting on an existing message.
+    let prior = db::query_opt(&tx, "SELECT from_slug, to_slug, thread_n, copy_envelope, copy_plan FROM messages WHERE id = $1 FOR UPDATE", &[&mid]).await?;
+    let known = prior.as_ref().is_some_and(|r| {
+        r.get::<_, String>(0) == frm
+            && r.get::<_, String>(1) == to
+            && r.get::<_, Option<i64>>(2) == thread_n
+            && (into_thread.is_none() || thread_n.is_some())
+    });
+    let taken = prior.is_some() && !known;
     let rows = db::query(
         &tx,
-        "SELECT id, name, bytes, owner_slug, message_id FROM attachments WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        "SELECT id, name, bytes, owner_slug, message_id, upload_owner, name_tainted, verified_sha256 FROM attachments WHERE id = ANY($1) ORDER BY id FOR UPDATE",
         &[&locking],
     )
     .await?;
+    #[cfg(feature = "copy-test")]
+    if let Some(request) = &copy {
+        request.payload.check_locked(&rows, _sender, known.then_some(mid.as_str()))?;
+    }
+    for r in &rows {
+        if let Some(saved) = r.get::<_, Option<&str>>("upload_owner") {
+            if saved != proof || recipient.is_none() || r.get::<_,&str>("owner_slug") != frm {
+                return refuse(StatusCode::UNPROCESSABLE_ENTITY, "unknown upload");
+            }
+        }
+    }
+    if let Some(LongBody { uploaded: true, part, .. }) = &long {
+        if !rows.iter().any(|r| r.get::<_, &str>(0) == part && r.get::<_, &str>(3) == frm
+            && r.get::<_, Option<&str>>(4).is_none_or(|v| v.is_empty() || v == mid)) {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, "unavailable body_part");
+        }
+    }
     let found: std::collections::HashMap<String, &tokio_postgres::Row> = rows.iter().map(|r| (r.get::<_, String>(0), r)).collect();
     let mut metas = Vec::with_capacity(att_ids.len());
     for aid in &att_ids {
@@ -1560,14 +1604,6 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         (true, Some(Value::Null)) | (_, None) | (false, _) => None,
         (true, Some(_)) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
     };
-    let prior = db::query_opt(&tx, "SELECT from_slug, to_slug, thread_n, copy_envelope, copy_plan FROM messages WHERE id = $1", &[&mid]).await?;
-    let known = prior.as_ref().is_some_and(|r| {
-        r.get::<_, String>(0) == frm
-            && r.get::<_, String>(1) == to
-            && r.get::<_, Option<i64>>(2) == thread_n
-            && (into_thread.is_none() || thread_n.is_some())
-    });
-    let taken = prior.is_some() && !known;
     if !known {
         // v2.6.0: blocking. Asked under the recipient's row lock, which a
         // block's write takes too, so a block that committed first is seen;
@@ -1610,9 +1646,13 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         let Ok(limit) = crate::blobs::attachment_limit(&hub.cfg) else {
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "attachment limit configuration is invalid");
         };
-        let files: i64 = metas.iter().map(|m| m["bytes"].as_i64().unwrap_or(0)).sum();
-        let total = body_bytes.unwrap_or(text.len() as i64) + files;
-        if total as u64 > limit {
+        // Repetitions cost their full size. Never wrap even for a corrupt
+        // stored length. Accepted replays bypass only this fresh-send cap.
+        let total = metas.iter().try_fold(body_bytes.map_or(Some(text.len() as u64), |n| u64::try_from(n).ok())
+            .ok_or_else(|| ApiError::Http(StatusCode::PAYLOAD_TOO_LARGE, "invalid body size".into()))?,
+            |sum, m| sum.checked_add(m["bytes"].as_u64()?))
+            .ok_or_else(|| ApiError::Http(StatusCode::PAYLOAD_TOO_LARGE, "message size out of range".into()))?;
+        if total > limit {
             return Err(ApiError::Body(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({
@@ -1630,7 +1670,11 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         if known {
             super::copies::replay(copy.as_ref(), prior.as_ref().and_then(|r| r.get(3)), prior.as_ref().and_then(|r| r.get(4)))?
         } else {
-            copy.as_ref().map(|request| request.receipt(hub, received)).transpose()?
+            copy.as_ref().map(|request| {
+                let mut envelope = request.receipt(hub, received)?;
+                request.payload.project(&mut envelope);
+                Ok::<_,ApiError>(envelope)
+            }).transpose()?
         }
     };
     #[cfg(not(feature = "copy-test"))]
@@ -1666,11 +1710,20 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     let received = if let Some(row) = inserted {
         #[cfg(feature = "copy-test")]
         if let Some(request) = &copy {
+            request.payload.publish(&tx).await?;
             db::execute(&tx, "UPDATE messages SET copy_plan=$2 WHERE id=$1", &[&mid, &request.plan()]).await?;
         }
         db::execute(&tx, "UPDATE attachments SET message_id = $1 WHERE id = ANY($2)", &[&mid, &lookup]).await?;
         if let Some(l) = &long {
             l.bind(&tx, &mid, &frm).await?;
+        }
+        if let Some(recipient) = &recipient {
+            db::execute(&tx, "UPDATE attachments SET recipient_owner=$1 WHERE id=ANY($2) AND upload_owner IS NOT NULL",
+                &[recipient,&locking]).await?;
+            if let Some(LongBody { uploaded: false, part, .. }) = &long {
+                db::execute(&tx, "UPDATE attachments SET upload_owner=$2, recipient_owner=$3 WHERE id=$1",
+                    &[part,&proof,recipient]).await?;
+            }
         }
         // v2.4.0: a translation for its reader, after commit, in the worker;
         // their push wake waits for it a few seconds
@@ -1742,7 +1795,8 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         hub.translate.wake.notify_one();
     }
     let mut result = json!({ "id": mid, "received_at": clock::iso(received), "duplicate": !fresh });
-    if let Some(Value::Object(fields)) = envelope {
+    if let Some(Value::Object(mut fields)) = envelope {
+        fields.remove("attachments");
         result.as_object_mut().unwrap().extend(fields);
     }
     ok(result)
@@ -1798,14 +1852,14 @@ impl LongBody {
 
     /// An upload named as the body: the sender's own, not bound to another
     /// message, UTF-8 text without NUL (read through once, never whole).
-    #[tracing::instrument(level = "debug", skip(hub), err(level = "debug", Debug))]
-    async fn uploaded(hub: &Hub, owner: &str, part: &str) -> ApiResult<LongBody> {
+    #[tracing::instrument(level = "debug", skip(hub, proof), err(level = "debug", Debug))]
+    async fn uploaded(hub: &Hub, owner: &str, proof: &str, part: &str) -> ApiResult<LongBody> {
         let unknown = || refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("unknown body_part {}", py_repr_str(part)));
         if part.contains('\0') {
             return unknown();
         }
         let c = hub.db.get().await?;
-        let Some(row) = db::query_opt(&c, "SELECT owner_slug, bytes FROM attachments WHERE id = $1", &[&part]).await? else {
+        let Some(row) = db::query_opt(&c, "SELECT owner_slug, bytes FROM attachments WHERE id = $1 AND (upload_owner IS NULL OR upload_owner=$2)", &[&part,&proof]).await? else {
             return unknown();
         };
         drop(c);

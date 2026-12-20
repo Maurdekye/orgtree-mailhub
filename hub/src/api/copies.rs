@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use deadpool_postgres::GenericClient;
 use ed25519_dalek::Signer;
 use http::StatusCode;
-use orgtree_mailhub_routing::wire::{canonical, parse_unique, sha256, valid_route_id, Content};
+use orgtree_mailhub_routing::wire::{canonical, parse_unique, valid_route_id, Content};
 use serde_json::{json, Map, Value};
 
 pub(super) fn health(hub: &Hub, out: &mut Value) {
@@ -15,7 +15,7 @@ pub(super) fn health(hub: &Hub, out: &mut Value) {
     out["route_key"] = json!({"version":hub.route_key.version,
         "public_key":URL_SAFE_NO_PAD.encode(hub.route_key.key.verifying_key().as_bytes())});
 }
-fn invalid() -> ApiError {
+pub(super) fn invalid() -> ApiError {
     ApiError::Body(
         StatusCode::UNPROCESSABLE_ENTITY,
         json!({"code":"invalid_copy","detail":"invalid direct copy"}),
@@ -57,6 +57,7 @@ fn public_name(hub: &Hub) -> &str {
     }
 }
 pub(super) struct Request<'a> {
+    pub(super) payload: super::payload::Payload<'a>,
     id: &'a str,
     pub(super) from: &'a str,
     pub(super) to: &'a str,
@@ -71,7 +72,12 @@ impl<'a> Request<'a> {
     pub(super) fn plan(&self) -> Value {
         json!([self.generation, self.legs])
     }
-    pub(super) fn parse(body: &'a Map<String, Value>, named: bool) -> ApiResult<Option<Self>> {
+    pub(super) async fn parse(
+        hub: &Hub,
+        sender: &Caller,
+        body: &'a Map<String, Value>,
+        named: bool,
+    ) -> ApiResult<Option<Self>> {
         let Some(copy) = body.get("copy") else {
             return Ok(None);
         };
@@ -105,13 +111,15 @@ impl<'a> Request<'a> {
                 }) => {}
             _ => return Err(invalid()),
         }
-        if !valid_route_id(id) || copy["v"].as_u64()!=Some(1) || !positive(generation)
-            || conversation!=expected || text("to")?.trim()!=text("to")?
+        if !valid_route_id(id)
+            || copy["v"].as_u64() != Some(1)
+            || !positive(generation)
+            || conversation != expected
+            || text("to")?.trim() != text("to")?
             || opt("from")?.is_some_and(str::is_empty)
-            // File verification belongs to the next isolated slice.
-            || opt("body_part")?.is_some()
-            || body.get("attachments").is_some_and(|a| !a.is_null() && a != &json!([]))
-            || body.get("meta").is_some_and(|m| !m.is_null() && !m.is_object())
+            || body
+                .get("meta")
+                .is_some_and(|m| !m.is_null() && !m.is_object())
         {
             return Err(invalid());
         }
@@ -121,6 +129,15 @@ impl<'a> Request<'a> {
         }
         let from = attr("from_owner")?;
         let to = attr("to_owner")?;
+        let payload = super::payload::Payload::inspect(
+            hub,
+            sender,
+            id,
+            opt("body_part")?,
+            opt("body")?.unwrap_or_default(),
+            body.get("attachments"),
+        )
+        .await?;
         let digest = Content {
             id,
             from_owner: from,
@@ -131,8 +148,8 @@ impl<'a> Request<'a> {
             thread_id: if named { None } else { opt("thread_id")? },
             reply_to: opt("reply_to")?,
             meta: body.get("meta").unwrap_or(&Value::Null),
-            body_sha256: &sha256(opt("body")?.unwrap_or_default().as_bytes()),
-            files: &[],
+            body_sha256: &payload.body_hash,
+            files: &payload.files(),
         }
         .digest()
         .map_err(|_| invalid())?;
@@ -140,6 +157,7 @@ impl<'a> Request<'a> {
             return Err(invalid());
         }
         Ok(Some(Self {
+            payload,
             id,
             from,
             to,
