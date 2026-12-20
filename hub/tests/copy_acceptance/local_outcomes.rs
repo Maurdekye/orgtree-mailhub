@@ -23,7 +23,7 @@ async fn journal(h: &Hub) -> Value {
     let c = h.db.get().await.unwrap();
     db::query_one(
         &c,
-        "SELECT jsonb_agg(to_jsonb(u) ORDER BY owner) FROM route_update_heads u",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(u) ORDER BY owner),'[]'::jsonb) FROM route_update_heads u",
         &[],
     )
     .await
@@ -39,7 +39,7 @@ async fn local_refusal_cannot_be_invented_before_or_after_cancel() {
     let second = second_device(&h, &a).await;
     let from = owner(&h, &a).await;
     let to = owner(&h, &b).await;
-    for id in ["retain", "cancel-first"] {
+    for id in ["cancel-first", "retain"] {
         let facts = post(&h, &a, "/api/send", inline(id, &from, &to, &b, None)).await
             ["route_facts"]
             .clone();
@@ -78,6 +78,7 @@ async fn genuine_refusals_are_recorded_once_and_visible_to_the_other_sender_devi
     for (id, state, reason) in [
         ("retain", "read", "already_read"),
         ("norr", "delivered", "already_delivered"),
+        ("private", "seen", "already_delivered"),
     ] {
         let facts = post(&h, &a, "/api/send", inline(id, &from, &to, &b, None)).await
             ["route_facts"]
@@ -111,6 +112,8 @@ async fn genuine_refusals_are_recorded_once_and_visible_to_the_other_sender_devi
         }
         assert_eq!(observe(&h, &second, id).await, refused);
         let recorded = journal(&h).await;
+        assert_eq!(pos.as_array().unwrap().len(), 2);
+        assert_eq!(recorded.as_array().unwrap().len(), 2);
         for (old, new) in pos
             .as_array()
             .unwrap()
@@ -158,7 +161,15 @@ async fn retained_prior_refusal_needs_a_new_explicit_attempt_before_deletion() {
     let refused = reported(&h, &facts, "refused");
     {
         let c = h.db.get().await.unwrap();
-        assert_eq!(db::execute(&c,"UPDATE messages SET copy_envelope=jsonb_set(copy_envelope,'{route_facts}',$1) WHERE id='retain'",&[&refused]).await.unwrap(),1);
+        let changed = db::execute(
+            &c,
+            "UPDATE messages SET copy_envelope=jsonb_set(copy_envelope,'{route_facts}',$1)
+             WHERE id='retain'",
+            &[&refused],
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed, 1);
     }
     let before = receipt_state(&h, &a, &b).await;
     let pos = journal(&h).await;
@@ -216,7 +227,7 @@ async fn legacy_cancel_and_refusal_do_not_write_route_news() {
         cancel(&h, &a, "ordinary").await.json()["already_cancelled"],
         true
     );
-    assert!(journal(&h).await.is_null());
+    assert_eq!(journal(&h).await, json!([]));
     for id in ["ordinary", "read"] {
         assert_eq!(routes(&h, id, credentials(&a)).await.code(), 404);
     }
