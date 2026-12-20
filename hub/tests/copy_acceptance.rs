@@ -479,7 +479,7 @@ async fn retained_cancel_recovers_exact_fact_on_another_device() {
         routes(
             &h,
             "retain",
-            format!("{},{}", credentials(&a), credentials(&b))
+            format!("{} {}", credentials(&a), credentials(&b))
         )
         .await
         .code(),
