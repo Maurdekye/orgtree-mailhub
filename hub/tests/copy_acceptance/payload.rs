@@ -55,6 +55,9 @@ async fn packet(
     v
 }
 fn resign(v: &mut Value, body: &str, files: &[&Value]) {
+    resign_bytes(v, body.as_bytes(), files)
+}
+fn resign_bytes(v: &mut Value, body: &[u8], files: &[&Value]) {
     let c = &v["copy"];
     let input = json!([
         "mailhub/content/v1",
@@ -67,7 +70,7 @@ fn resign(v: &mut Value, body: &str, files: &[&Value]) {
         null,
         null,
         null,
-        sha256(body.as_bytes()),
+        sha256(body),
         files
             .iter()
             .map(|f| json!([f["name"], f["bytes"], f["sha256"]]))
@@ -139,6 +142,26 @@ mod completion {
         assert_eq!(
             json!([end["sha256"], empty["sha256"]]),
             json!([sha256(b"abc"), sha256(b"")])
+        );
+    }
+    #[tokio::test]
+    async fn completed_without_declared_hash() {
+        let (_pg, _, h, a, b) = fixture("nohash").await;
+        let u = post(&h, &a, "/api/uploads", json!({"name":"x","bytes":3})).await;
+        let done = patch(&h, &a, id(&u), 0, b"abc").await;
+        assert_eq!(done.code(), 200);
+        let status = get(&h, &a, &format!("/api/uploads/{}", id(&u)))
+            .await
+            .json();
+        assert_eq!(done.json(), status);
+        assert_eq!(status["sha256"], sha256(b"abc"));
+        let v = packet(&h, &a, &b, "complete", "", None, &[&status]).await;
+        post(&h, &a, "/api/send", v).await;
+        assert_eq!(
+            get(&h, &b, &format!("/api/attachments/{}", id(&u)))
+                .await
+                .text(),
+            "abc"
         );
     }
     #[tokio::test]
@@ -273,6 +296,64 @@ mod identity {
         assert_ne!(id(&out[0].1), id(&out[1].1));
     }
     #[tokio::test]
+    async fn named_same_digest_distinct_local_handles_and_references() {
+        let (pg, _, left, a, b) = fixture("namedleft").await;
+        let url = pg.fresh_db("namedright").await;
+        let data = left.cfg.data_dir.join("namedright");
+        std::fs::create_dir_all(&data).unwrap();
+        let right = hub(&url, &data, &[]).await;
+        for who in [&a, &b] {
+            post(
+                &right,
+                who,
+                "/api/register",
+                json!({"slug":who.0,"org_name":"fixture","username":"fixture","kind":"person"}),
+            )
+            .await;
+        }
+        post(
+            &right,
+            &a,
+            "/api/threads",
+            json!({"with":b.0,"thread":"spare"}),
+        )
+        .await;
+        let mut outcomes = Vec::new();
+        let mut handles = Vec::new();
+        for h in [&left, &right] {
+            let t = post(h, &a, "/api/threads", json!({"with":b.0,"thread":"topic"})).await;
+            let f = descriptor(&upload(h, &a, "x", b"x").await, "x", b"x");
+            let mut v = packet(h, &a, &b, "same", "", None, &[&f]).await;
+            v["copy"]["conversation"] = json!("thread:topic");
+            v["copy"]["intended_legs"] = json!(2);
+            v["copy"]["push_selectors"] = json!({"from":[],"to":[]});
+            v["thread_id"] = json!("topic");
+            v["thread_ref"] = t["thread"]["id"].clone();
+            resign(&mut v, "", &[&f]);
+            let accepted = post(h, &a, "/api/threads/send", v.clone()).await;
+            assert_eq!(accepted["thread_ref"], v["thread_ref"]);
+            let sync = post(h, &b, "/api/sync", json!({"device_id":"fixture","wait":0})).await;
+            let msg = &sync["changes"][0]["message"];
+            assert_eq!(msg["thread_ref"], v["thread_ref"]);
+            assert_eq!(msg["attachments"], json!([f]));
+            assert!(!accepted["route_facts"].to_string().contains(id(&f)));
+            outcomes.push(accepted);
+            handles.push(f);
+        }
+        assert_ne!(outcomes[0]["thread_ref"], outcomes[1]["thread_ref"]);
+        assert_eq!(outcomes[0]["content_digest"], outcomes[1]["content_digest"]);
+        assert_ne!(id(&handles[0]), id(&handles[1]));
+        for f in &handles {
+            let r = send_copy(
+                &right,
+                &a,
+                packet(&right, &a, &b, "reuse", "", None, &[f]).await,
+            )
+            .await;
+            assert_eq!(r.code(), 422);
+        }
+    }
+    #[tokio::test]
     async fn named_and_replacement_projection() {
         let (_pg, _, h, a, b) = fixture("namedfile").await;
         let t = post(&h, &a, "/api/threads", json!({"with":b.0,"thread":"topic"})).await;
@@ -329,6 +410,33 @@ mod identity {
 }
 mod replay {
     use super::*;
+    #[tokio::test]
+    async fn same_preview_changed_suffix_and_tombstone() {
+        let (_pg, _, h, a, b) = fixture("bodyretry").await;
+        let prefix = "x".repeat(65536);
+        let text = format!("{prefix}1");
+        let part = upload(&h, &a, "body", text.as_bytes()).await;
+        let v = packet(&h, &a, &b, "bodydup", &text, Some(&part), &[]).await;
+        let original = post(&h, &a, "/api/send", v.clone()).await;
+        let replay = post(
+            &h,
+            &a,
+            "/api/send",
+            packet(&h, &a, &b, "bodydup", &text, None, &[]).await,
+        )
+        .await;
+        assert_eq!(replay["duplicate"], true);
+        assert_eq!(replay["route_facts"], original["route_facts"]);
+        let n = journal_count(&h).await;
+        let other = packet(&h, &a, &b, "bodydup", &format!("{prefix}2"), None, &[]).await;
+        assert_eq!(send_copy(&h, &a, other.clone()).await.code(), 409);
+        assert_eq!(journal_count(&h).await, n);
+        post(&h, &a, "/api/messages/bodydup/cancel", json!({})).await;
+        let routes = get(&h, &a, "/api/messages/bodydup/routes").await;
+        assert_eq!(routes.code(), 200);
+        assert!(!routes.text().contains(id(&part)));
+        assert_eq!(send_copy(&h, &a, other).await.code(), 409);
+    }
     #[tokio::test]
     async fn identical_concurrent_and_restaged_retry() {
         let (_pg, _, h, a, b) = fixture("filedupe").await;
@@ -466,7 +574,10 @@ mod lifetime {
             let mut raw = vec![b'a'; 65535];
             raw.push(suffix);
             let part = upload(&h, &a, "body", &raw).await;
-            let v = packet(&h, &a, &b, "badbody", &"a".repeat(65536), Some(&part), &[]).await;
+            let mut v = packet(&h, &a, &b, "badbody", &"a".repeat(65536), Some(&part), &[]).await;
+            if suffix != b'b' {
+                resign_bytes(&mut v, &raw, &[]);
+            }
             let r = send_copy(&h, &a, v).await;
             statuses.push((r.code(), r.json()["code"].clone()));
         }
