@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "viewer": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "epoch": 42,
+  "nonce": "AAECAwQFBgcICQoLDA0ODw",
+  "p256dh": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+  "alias": "lzmy8yx3l15XYMdhHkzq2Q",
+  "group": "ZmC72TR84D6d6NpOKXsBwg",
+  "body": "Hello ☃",
+  "file_base64url": "YWJj",
+  "input": [
+    "mailhub/content/v1",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "main",
+    "m1",
+    "message",
+    "2026-12-20T00:00:00Z",
+    null,
+    "m0",
+    {
+      "z": [
+        "x",
+        "y"
+      ],
+      "a": {
+        "type": "question",
+        "n": 1
+      }
+    },
+    "7f4e1ed0296f1c111d6361eaae3e7480d608619d10fdc9b37ebc617a0e22b56f",
+    [
+      [
+        "one.txt",
+        3,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      ]
+    ]
+  ],
+  "canonical": "[\"mailhub/content/v1\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"main\",\"m1\",\"message\",\"2026-12-20T00:00:00Z\",null,\"m0\",{\"a\":{\"n\":1,\"type\":\"question\"},\"z\":[\"x\",\"y\"]},\"7f4e1ed0296f1c111d6361eaae3e7480d608619d10fdc9b37ebc617a0e22b56f\",[[\"one.txt\",3,\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"]]]",
+  "content_digest": "61a5a506c80a57eb3eab5673c43e07e32bffc4a45351753673c6e3fab13687da"
+}

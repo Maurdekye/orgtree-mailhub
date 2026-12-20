@@ -1,5 +1,11 @@
 # Mail hub development invariants
 
+- 2026-12-20: Optional direct routing v1, docs/multi-hub-v1.md.
+  client/src/routing.rs is a pure planner. Give it one authorized,
+  epoch-consistent view and revalidate before dispatch. A pending search
+  never authorizes a send. No wire feature is active from the planner alone.
+  [verified: client/tests/routing_v1.rs, docs/routing-v1.json]
+
 - 2026-12-19: The viewing room (feature `feed_view`, 2.11.0, no schema
   change; docs/v2-additions.md "Viewing room"; the feeds design's
   feed-view-addendum.md revision 2, K66). A parked `sync` names open feeds

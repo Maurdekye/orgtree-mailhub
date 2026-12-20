@@ -148,3 +148,45 @@ fn exhaustive_small() {
         }
     }
 }
+
+#[test]
+fn covers_across_word_boundaries_and_resumes() {
+    let mut routes: Vec<_> = (0..3)
+        .map(|i| {
+            let devices: Vec<_> = (0..150)
+                .filter(|n| n % 3 != i)
+                .map(|n| n.to_string())
+                .collect();
+            route(&serde_json::json!({"hub":i.to_string(),"devices":devices}))
+        })
+        .collect();
+    // A changed connection must invalidate the plan at the caller, never
+    // change the inputs of the search already in progress.
+    let mut p = Planner::new(&routes, None, 42, 100);
+    routes.clear();
+    assert!(matches!(
+        p.step(0),
+        Progress::Pending {
+            visited: 0,
+            solver_capped: false
+        }
+    ));
+    assert!(matches!(
+        p.step(1),
+        Progress::Pending {
+            visited: 1,
+            solver_capped: false
+        }
+    ));
+    let answer = finish(p);
+    assert_eq!(answer.mode, Mode::Cover);
+    assert_eq!(
+        answer
+            .selected
+            .iter()
+            .map(|r| r.hub.as_str())
+            .collect::<Vec<_>>(),
+        ["0", "1"]
+    );
+    assert!(answer.uncovered.is_empty());
+}
