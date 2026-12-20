@@ -170,12 +170,25 @@ fn merge(old: &Value, input: &Value, hub_id: &str, tombstone: bool) -> ApiResult
         }
     }
     let mut out = json!({"settled":seal,"generation":generation.to_string(),"facts":next});
-    if !outcomes.is_empty() {
-        out["outcomes"] = Value::Array(outcomes)
+    // Size the largest local replacement in the merged document. A prior
+    // refusal already occupies the slot, including its UUID and delimiters.
+    // This projection is only for sizing and never changes a terminal state.
+    let mut projected = outcomes.clone();
+    if !tombstone {
+        if let Some(local) = projected.iter_mut().find(|o| o["hub_id"] == hub_id) {
+            local["state"] = json!("cancelled");
+        } else {
+            projected.push(json!({"hub_id":hub_id,"state":"cancelled"}));
+        }
     }
-    let reserve = if tombstone { 0 } else { 128 };
-    if serde_json::to_vec(&out).map_err(|_| invalid())?.len() + reserve > MANIFEST_MAX {
+    out["outcomes"] = Value::Array(projected);
+    if serde_json::to_vec(&out).map_err(|_| invalid())?.len() > MANIFEST_MAX {
         return Err(invalid());
+    }
+    if outcomes.is_empty() {
+        out.as_object_mut().unwrap().remove("outcomes");
+    } else {
+        out["outcomes"] = Value::Array(outcomes);
     }
     Ok(out)
 }

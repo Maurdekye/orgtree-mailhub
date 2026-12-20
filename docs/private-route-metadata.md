@@ -31,9 +31,12 @@ To retry a refused cancellation, first publish pending at a higher
 generation. Unsigned mail keeps the ordinary cancellation path.
 
 The private fixture limits a manifest to the same 64 KiB as an inline body
-because a poll may include 500 envelopes. It reserves 128 bytes on a live
-copy for a future local cancellation. Reject over-limit input or merged
-state without partial updates. Resolve this fixture limit before public
+because a poll may include 500 envelopes. On a live copy, measure the
+merged document with one local cancelled outcome, replacing the local
+entry if present. This leaves space for the longest local result without
+charging twice for a refusal or its retry. A tombstone already has its
+final local outcome. Reject over-limit input or merged state without
+partial updates. Resolve this fixture limit before public
 negotiation. The original generation and intended leg count identify a
 replay together with the content digest and conversation reference. Keep
 the original push assignment. A pre-34 unsealed copy has no recorded
