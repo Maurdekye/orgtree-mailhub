@@ -469,6 +469,7 @@ async fn retained_cancel_recovers_exact_fact_on_another_device() {
         None,
     );
     let mut facts = post(&h, &a, "/api/send", v.clone()).await["route_facts"].clone();
+    let before = receipt_state(&h, &a, &b).await;
     let live = routes(&h, "retain", credentials(&b)).await;
     assert_eq!(live.code(), 200, "{}", live.text());
     assert_eq!(live.json(), json!({"route_facts":facts}));
@@ -485,6 +486,7 @@ async fn retained_cancel_recovers_exact_fact_on_another_device() {
         .code(),
         422
     );
+    assert_eq!(before, receipt_state(&h, &a, &b).await);
     let cancel = "/api/messages/retain/cancel";
     assert_eq!(post(&h, &a, cancel, json!({})).await["cancelled"], true);
     assert_eq!(
@@ -494,12 +496,14 @@ async fn retained_cancel_recovers_exact_fact_on_another_device() {
     drop(h);
     let h = hub(&url, &data, &[("HUB_NAME", "different")]).await;
     facts["outcomes"] = json!([{"hub_id":h.hub_id,"state":"cancelled"}]);
+    let cancelled = receipt_state(&h, &a, &b).await;
     assert_eq!(
         routes(&h, "retain", second()).await.json(),
         json!({"route_facts":facts})
     );
     assert_eq!(routes(&h, "retain", credentials(&b)).await.code(), 404);
     assert_eq!(routes(&h, "retain", credentials(&other)).await.code(), 404);
+    assert_eq!(cancelled, receipt_state(&h, &a, &b).await);
     assert_eq!(send_copy(&h, &a, v).await.code(), 409);
     let c = h.db.get().await.unwrap();
     assert!(
@@ -584,5 +588,28 @@ async fn retained_visibility_scopes_each_owner_and_keeps_partial_unsettled() {
         assert!(!history.text().contains("route_facts"));
         let sync = post(&h, viewer, "/api/sync", json!({"device_id":"new","wait":0})).await;
         assert!(!sync.to_string().contains("route_facts"));
+        let conversations = Call::new("GET", "/api/conversations")
+            .auth(credentials(viewer))
+            .send(&h)
+            .await;
+        assert_eq!(conversations.code(), 200);
+        assert!(!conversations.text().contains("route_facts"));
     }
+    let poll = post(&h, &next_b, "/api/poll?wait=0", json!({})).await;
+    assert!(!poll.to_string().contains("route_facts"));
+}
+
+async fn receipt_state(h: &Hub, a: &Id, b: &Id) -> Value {
+    let c = h.db.get().await.unwrap();
+    db::query_one(
+        &c,
+        "SELECT jsonb_build_array(
+        (SELECT to_jsonb(m) FROM messages m WHERE id='retain'),
+        (SELECT to_jsonb(t) FROM cancelled_messages t WHERE id='retain'),
+        (SELECT jsonb_agg(to_jsonb(h) ORDER BY slug) FROM mailbox_heads h WHERE slug IN ($1,$2)))",
+        &[&a.0, &b.0],
+    )
+    .await
+    .unwrap()
+    .get(0)
 }
