@@ -553,12 +553,18 @@ pub async fn queue(tx: &impl GenericClient, slug: &str) -> Result<(), tokio_post
 /// `queue`, but a wake not already due goes no earlier than `at` (v2.4.0: a
 /// message waiting for its translation holds it up to `translate::HOLD`).
 pub async fn queue_at(tx: &impl GenericClient, slug: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), tokio_postgres::Error> {
+    queue_selected(tx, slug, at, None).await
+}
+
+/// SQL NULL is ordinary v2 push. Empty arrays never authorize a browser.
+pub(crate) async fn queue_selected(tx: &impl GenericClient, slug: &str, at: chrono::DateTime<chrono::Utc>, targets: Option<&Value>) -> Result<(), tokio_postgres::Error> {
     db::execute(
         tx,
         "UPDATE device_push SET pending = pending + 1,
            next_attempt = COALESCE(next_attempt, GREATEST($2::timestamptz, last_sent + interval '5 seconds')),
-           attempts = CASE WHEN next_attempt IS NULL THEN 0 ELSE attempts END WHERE slug = $1",
-        &[&slug, &at],
+           attempts = CASE WHEN next_attempt IS NULL THEN 0 ELSE attempts END WHERE slug = $1
+           AND (kind <> 'webpush' OR $3::jsonb IS NULL OR ($3->'to') ? registration)",
+        &[&slug, &at, &targets],
     )
     .await?;
     Ok(())
@@ -566,14 +572,17 @@ pub async fn queue_at(tx: &impl GenericClient, slug: &str, at: chrono::DateTime<
 
 /// Called inside `POST /api/reactions` on peer add only, before mailbox head
 /// locks: wakes ONLY devices whose owner opted into reaction push (`push_reactions = true`).
-pub async fn queue_reaction(tx: &impl GenericClient, slug: &str) -> Result<(), tokio_postgres::Error> {
+pub async fn queue_reaction(tx: &impl GenericClient, slug: &str, message_n: i64) -> Result<(), tokio_postgres::Error> {
     db::execute(
         tx,
         "UPDATE device_push SET pending = pending + 1,
            next_attempt = COALESCE(next_attempt, GREATEST($2::timestamptz, last_sent + interval '5 seconds')),
            attempts = CASE WHEN next_attempt IS NULL THEN 0 ELSE attempts END
-          WHERE slug = $1 AND push_reactions = true",
-        &[&slug, &clock::now()],
+          WHERE slug = $1 AND push_reactions = true
+            AND (kind <> 'webpush' OR EXISTS (
+                 SELECT 1 FROM messages m WHERE m.n = $3 AND
+                 (m.copy_targets IS NULL OR (m.copy_targets -> CASE WHEN m.from_slug=$1 THEN 'from' ELSE 'to' END) ? registration)))",
+        &[&slug, &clock::now(), &message_n],
     )
     .await?;
     Ok(())
@@ -602,6 +611,7 @@ pub async fn queue_cancel(
     msg_n: i64,
     from_slug: &str,
     thread: Option<&str>,
+    assigned: bool,
 ) -> Result<(), tokio_postgres::Error> {
     let now = clock::now();
     db::execute(
@@ -613,6 +623,11 @@ pub async fn queue_cancel(
         &[&slug, &now],
     )
     .await?;
+    // A later unrelated alert on this hub is no evidence of announcement.
+    // Assigned copies use sync cleanup, never v2 silent clear by high-water.
+    if assigned {
+        return Ok(());
+    }
     let entry = json!({ "from": from_slug, "thread": thread });
     db::execute(
         tx,
@@ -749,9 +764,10 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
            LEFT JOIN identities i ON i.slug = m.from_slug
            LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
           WHERE m.to_slug = $1 AND m.from_slug <> $1 AND m.n > $2
+            AND (m.copy_targets IS NULL OR (m.copy_targets->'to') ? $3::text)
             AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
           ORDER BY m.n DESC LIMIT 50",
-        &[&wake.slug, &wake.notified_until.unwrap_or(0)],
+        &[&wake.slug, &wake.notified_until.unwrap_or(0), &wake.registration],
     )
     .await?;
     let newest_msg = rows.first().map(|r| r.get::<_, i64>(0));
@@ -767,11 +783,13 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
                LEFT JOIN identities i ON i.slug = r.actor_slug
                LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated' AND m.to_slug = $1
               WHERE r.n > $2
+                AND (m.copy_targets IS NULL OR
+                     (m.copy_targets -> CASE WHEN m.from_slug=$1 THEN 'from' ELSE 'to' END) ? $3::text)
                 AND r.actor_slug <> $1
                 AND ((m.from_slug = $1 AND m.sender_deleted_at IS NULL)
                      OR (m.to_slug = $1 AND m.recipient_deleted_at IS NULL))
               ORDER BY r.n DESC LIMIT 50",
-            &[&wake.slug, &wake.reaction_notified_until.unwrap_or(0)],
+            &[&wake.slug, &wake.reaction_notified_until.unwrap_or(0), &wake.registration],
         )
         .await?
     } else {
@@ -785,8 +803,9 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
     let unread: i64 = db::query_one(
         &c,
         "SELECT count(*) FROM (SELECT 1 FROM messages WHERE to_slug = $1 AND from_slug <> $1
+            AND (copy_targets IS NULL OR (copy_targets->'to') ? $2::text)
             AND read_at IS NULL AND seen_at IS NULL AND recipient_deleted_at IS NULL LIMIT 1000) unread",
-        &[&wake.slug],
+        &[&wake.slug, &wake.registration],
     )
     .await?
     .get(0);
@@ -922,8 +941,9 @@ async fn retraction(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<
     let unread: i64 = db::query_one(
         &c,
         "SELECT count(*) FROM (SELECT 1 FROM messages WHERE to_slug = $1 AND from_slug <> $1
+            AND (copy_targets IS NULL OR (copy_targets->'to') ? $2::text)
             AND read_at IS NULL AND seen_at IS NULL AND recipient_deleted_at IS NULL LIMIT 1000) unread",
-        &[&wake.slug],
+        &[&wake.slug, &wake.registration],
     )
     .await?
     .get(0);
@@ -938,7 +958,7 @@ async fn retraction(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<
                FROM messages m
                LEFT JOIN identities i ON i.slug = m.from_slug
                LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
-              WHERE m.to_slug = $1 AND m.from_slug <> $1
+              WHERE m.to_slug = $1 AND m.from_slug <> $1 AND m.copy_targets IS NULL
                 AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
               ORDER BY m.n DESC LIMIT 50",
             &[&wake.slug],
@@ -977,7 +997,7 @@ async fn retraction(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<
                        FROM messages m
                        LEFT JOIN identities i ON i.slug = m.from_slug
                        LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
-                      WHERE m.to_slug = $1 AND m.from_slug = $2
+                      WHERE m.to_slug = $1 AND m.from_slug = $2 AND m.copy_targets IS NULL
                         AND EXISTS (SELECT 1 FROM threads th WHERE th.n = m.thread_n AND th.thread = $3)
                         AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
                       ORDER BY m.n DESC LIMIT 50",
@@ -992,7 +1012,7 @@ async fn retraction(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<
                        FROM messages m
                        LEFT JOIN identities i ON i.slug = m.from_slug
                        LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
-                      WHERE m.to_slug = $1 AND m.from_slug = $2 AND m.thread_n IS NULL
+                      WHERE m.to_slug = $1 AND m.from_slug = $2 AND m.copy_targets IS NULL AND m.thread_n IS NULL
                         AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
                       ORDER BY m.n DESC LIMIT 50",
                     &[&wake.slug, from],
@@ -1007,7 +1027,7 @@ async fn retraction(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Option<
                    FROM messages m
                    LEFT JOIN identities i ON i.slug = m.from_slug
                    LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
-                  WHERE m.to_slug = $1 AND m.from_slug = $2
+                  WHERE m.to_slug = $1 AND m.from_slug = $2 AND m.copy_targets IS NULL
                     AND m.read_at IS NULL AND m.seen_at IS NULL AND m.recipient_deleted_at IS NULL
                   ORDER BY m.n DESC LIMIT 50",
                 &[&wake.slug, from],
@@ -1160,8 +1180,9 @@ async fn feed_notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<
     let unread: i64 = db::query_one(
         &c,
         "SELECT count(*) FROM (SELECT 1 FROM messages WHERE to_slug = $1 AND from_slug <> $1
+            AND (copy_targets IS NULL OR (copy_targets->'to') ? $2::text)
             AND read_at IS NULL AND seen_at IS NULL AND recipient_deleted_at IS NULL LIMIT 1000) unread",
-        &[&wake.slug],
+        &[&wake.slug, &wake.registration],
     )
     .await?
     .get(0);

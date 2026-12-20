@@ -1595,15 +1595,22 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     };
     #[cfg(not(feature = "copy-test"))]
     let envelope: Option<Value> = None;
+    #[cfg(feature = "copy-test")]
+    let targets = match copy.as_ref().and_then(|c| c.selectors.map(|s| (c, s))) {
+        Some((copy, selectors)) if !known => Some(hub.routes.targets(hub, &tx, (&frm, copy.from), (&to, copy.to), selectors).await?),
+        _ => None
+    };
+    #[cfg(not(feature = "copy-test"))]
+    let targets: Option<Value> = None;
     let inserted = if known {
         None
     } else {
         db::query_opt(
             &tx,
             "INSERT INTO messages (id, from_slug, to_slug, body, kind, thread_id, sent_at, received_at, attachments, reply_to,
-                                   body_bytes, body_part, meta, thread_n, copy_envelope)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) ON CONFLICT (id) DO NOTHING RETURNING n",
-            &[&mid, &frm, &to, &text, &kind, &thread_id, &sent_at, &received, &Value::Array(metas), &reply_to, &body_bytes, &body_part, &meta, &thread_n, &envelope],
+                                   body_bytes, body_part, meta, thread_n, copy_envelope, copy_targets)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) ON CONFLICT (id) DO NOTHING RETURNING n",
+            &[&mid, &frm, &to, &text, &kind, &thread_id, &sent_at, &received, &Value::Array(metas), &reply_to, &body_bytes, &body_part, &meta, &thread_n, &envelope, &targets],
         )
         .await?
     };
@@ -1625,12 +1632,12 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         // their push wake waits for it a few seconds
         translating = crate::translate::plan(&tx, hub, &frm, &to, row.get(0), &text, body_bytes.is_some()).await?;
         // Queue only: network delivery happens after commit in the worker.
-        if translating {
-            let hold = chrono::Duration::from_std(crate::translate::HOLD).unwrap_or_default();
-            crate::push::queue_at(&tx, &to, received + hold).await?;
+        let at = if translating {
+            received + chrono::Duration::from_std(crate::translate::HOLD).unwrap_or_default()
         } else {
-            crate::push::queue(&tx, &to).await?;
-        }
+            clock::now()
+        };
+        crate::push::queue_selected(&tx, &to, at, targets.as_ref()).await?;
         // v2.7.0: a new message reopens a closed thread (a repeat of one the
         // hub already accepted never gets here); its news goes to both sides.
         // v2.8.0: sending into a thread also advances the sender's per-thread

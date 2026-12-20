@@ -79,12 +79,14 @@ fn public_name(hub: &Hub) -> &str {
 }
 pub(super) struct Request<'a> {
     id: &'a str,
-    from: &'a str,
-    to: &'a str,
+    pub(super) from: &'a str,
+    pub(super) to: &'a str,
     conversation: &'a str,
     thread_ref: Option<&'a str>,
     digest: String,
     generation: &'a str,
+    legs: u64,
+    pub(super) selectors: Option<&'a Value>,
 }
 impl<'a> Request<'a> {
     pub(super) fn parse(body: &'a Map<String, Value>, named: bool) -> ApiResult<Option<Self>> {
@@ -106,12 +108,25 @@ impl<'a> Request<'a> {
         } else {
             String::from("main")
         };
+        let legs = copy["intended_legs"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let selectors = copy.get("push_selectors");
+        match selectors {
+            None if legs == 1 => {}
+            Some(s)
+                if ["from", "to"].iter().all(|&side| {
+                    s[side].as_array().is_some_and(|entries| {
+                        entries.len() <= 100 && entries.iter().all(Value::is_string)
+                    })
+                }) => {}
+            _ => return Err(invalid()),
+        }
         if !valid_route_id(id) || copy["v"].as_u64()!=Some(1) || !positive(generation)
             || conversation!=expected || text("to")?.trim()!=text("to")?
             || opt("from")?.is_some_and(str::is_empty)
-            // This private milestone accepts only single-route inline mail.
-            // Never dispatch an assigned copy through unfiltered push.
-            || copy["intended_legs"].as_u64()!=Some(1) || copy.get("push_selectors").is_some()
+            // File verification belongs to the next isolated slice.
             || opt("body_part")?.is_some()
             || body.get("attachments").is_some_and(|a| !a.is_null() && a != &json!([]))
             || body.get("meta").is_some_and(|m| !m.is_null() && !m.is_object())
@@ -150,6 +165,8 @@ impl<'a> Request<'a> {
             thread_ref,
             digest,
             generation,
+            legs,
+            selectors,
         }))
     }
 
@@ -201,7 +218,7 @@ impl<'a> Request<'a> {
         .map_err(|_| invalid())?;
         let signature = URL_SAFE_NO_PAD.encode(h.route_key.sign(&input).to_bytes());
         let mut out = json!({"content_digest": self.digest,"conversation":self.conversation,
-        "route_facts":{"generation":self.generation,"settled":true,"facts":[{
+        "route_facts":{"generation":self.generation,"settled":self.legs==1,"facts":[{
             "hub_id":h.hub_id,"name":name,"id":self.id,"from_owner":self.from,
             "to_owner":self.to,"content_digest":self.digest,"accepted_at":at,
             "key_version":"1","signature":signature

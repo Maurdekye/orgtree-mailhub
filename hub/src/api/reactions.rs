@@ -196,7 +196,7 @@ pub async fn react(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         // add only, only when peer copy is live, only for push_reactions=true.
         let peer_alive = (from_slug == *peer && !sender_deleted) || (to_slug == *peer && !recipient_deleted);
         if op == "add" && peer != &slug && peer_alive && fps.contains_key(peer) {
-            crate::push::queue_reaction(&tx, peer).await?;
+            crate::push::queue_reaction(&tx, peer, message_n).await?;
         }
         // 5. Lock mailbox_heads in sorted slug order and log reaction changes LAST.
         if !log_entries.is_empty() {

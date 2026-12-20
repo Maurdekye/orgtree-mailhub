@@ -231,3 +231,65 @@ impl View {
         ))
     }
 }
+
+#[cfg(feature = "copy-test")]
+impl Table {
+    /// Called only for fresh messages under both owner locks. Invalid or
+    /// expired handles confer no assignment. Never persist the handles.
+    pub(crate) async fn targets(
+        &self,
+        h: &Hub,
+        tx: &impl GenericClient,
+        viewer: (&str, &str),
+        peer: (&str, &str),
+        selectors: &Value,
+    ) -> Result<Value, tokio_postgres::Error> {
+        let rows = db::query(
+            tx,
+            "SELECT p.slug,p.registration,p.p256dh,p.admitted_by_token_id
+             FROM device_push p JOIN devices d USING(slug,device_id)
+             WHERE (p.slug=$1 OR p.slug=$2) AND p.kind='webpush' AND d.revoked_at IS NULL
+             ORDER BY p.slug,p.device_id FOR UPDATE OF p",
+            &[&viewer.0, &peer.0],
+        )
+        .await?;
+        let now = clock::now().timestamp_millis() as u64;
+        let window = self.now();
+        let day = now / DAY;
+        let mut assignments = json!({});
+        for (role, (slug, owner)) in [("to", peer), ("from", viewer)] {
+            let requested: BTreeSet<_> = selectors[role]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|v| v.len() == 22)
+                .collect();
+            let mut matches = BTreeSet::new();
+            for r in &rows {
+                if r.get::<_, &str>(0) != slug || !authorized(h, r.get(3)) {
+                    continue;
+                }
+                let Some(key) = r.get::<_, Option<&[u8]>>(2) else {
+                    continue;
+                };
+                let registration: &str = r.get(1);
+                for epoch in day.saturating_sub(1)..=day + 1 {
+                    let Some(scope) = Scope::new(owner, viewer.1, epoch, now) else {
+                        continue;
+                    };
+                    let Some(group) = scope.browser_group(key) else {
+                        continue;
+                    };
+                    let handle =
+                        scope.selector(&self.secret, &h.hub_id, &group, registration, window);
+                    if requested.contains(handle.as_str()) {
+                        matches.insert(registration);
+                    }
+                }
+            }
+            assignments[role] = json!(matches);
+        }
+        Ok(assignments)
+    }
+}

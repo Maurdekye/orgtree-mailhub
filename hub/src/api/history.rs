@@ -468,7 +468,8 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         &tx,
         "SELECT m.n, m.from_slug, m.to_slug, m.sender_deleted_at, m.recipient_deleted_at,
                 m.delivered_at, m.delivered_no_read_receipts, m.read_at, m.seen_at, m.polled_at,
-                (SELECT th.thread FROM threads th WHERE th.n = m.thread_n) AS thread_name
+                (SELECT th.thread FROM threads th WHERE th.n = m.thread_n) AS thread_name,
+                m.copy_targets IS NOT NULL
            FROM messages m WHERE m.id = $1 FOR UPDATE",
         &[&id],
     )
@@ -548,7 +549,7 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
     db::execute(&tx, "DELETE FROM messages WHERE n = $1", &[&n]).await?;
     db::execute(&tx, "DELETE FROM reaction_log WHERE message_n = $1", &[&n]).await?;
     if !recipient_deleted && to_slug != from_slug {
-        crate::push::queue_cancel(&tx, &to_slug, n, &from_slug, thread_name.as_deref()).await?;
+        crate::push::queue_cancel(&tx, &to_slug, n, &from_slug, thread_name.as_deref(), row.get(11)).await?;
     }
     sync::log_cancel_deletions(
         &tx,
