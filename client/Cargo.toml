@@ -23,6 +23,7 @@ pictures = ["dep:png"]
 mock-hub = ["dep:axum", "dep:http", "pictures"]
 
 [dependencies]
+orgtree-mailhub-routing = { path = "routing" }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }

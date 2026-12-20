@@ -892,6 +892,7 @@ dependencies = [
  "hex",
  "http",
  "js-sys",
+ "orgtree-mailhub-routing",
  "percent-encoding",
  "png",
  "rand 0.8.8",
@@ -913,6 +914,15 @@ dependencies = [
  "web-time",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "orgtree-mailhub-routing"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

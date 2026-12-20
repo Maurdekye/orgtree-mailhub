@@ -1435,6 +1435,7 @@ dependencies = [
  "js-sys",
  "libc",
  "orgtree-mailhub",
+ "orgtree-mailhub-routing",
  "percent-encoding",
  "png",
  "rand 0.8.8",
@@ -1463,6 +1464,15 @@ dependencies = [
  "webpki-roots 1.0.9",
  "windows-sys 0.59.0",
  "zeroize",
+]
+
+[[package]]
+name = "orgtree-mailhub-routing"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["hub", "client"]
+members = ["hub", "client", "client/routing"]
 
 [workspace.package]
 edition = "2021"

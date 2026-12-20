@@ -4,6 +4,7 @@
 //! reconciles endpoint aliases against verified hub identities, and checks
 //! that connections, policy and deadlines still hold before dispatch.
 //! Do not persist or log snapshots, plans or in-progress searches.
+pub mod observations;
 use std::collections::BTreeSet;
 
 /// Application order is ascending. A quote, then recent ingress, wins a tie.
