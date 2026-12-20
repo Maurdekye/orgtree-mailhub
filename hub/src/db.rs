@@ -90,6 +90,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (32, "unread membership", include_str!("../migrations/0032_unread_snapshot.sql")),
     (33, "public route key history", include_str!("../migrations/0033_route_public_keys.sql")),
     (34, "route metadata journal", include_str!("../migrations/0034_route_news.sql")),
+    (35, "verified uploads", include_str!("../migrations/0035_verified_uploads.sql")),
 ];
 
 /// Gives messages that have no change-log entry one (schema 3 does it for

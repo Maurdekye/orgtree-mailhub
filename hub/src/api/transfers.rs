@@ -25,7 +25,7 @@ use http::StatusCode;
 use serde_json::{json, Value};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-use super::mail::{authed, caller, mark_seen, one_address, POLL_CEILING};
+use super::mail::{authed, caller_with_owner, mark_seen, one_address, POLL_CEILING};
 use super::{ok, refuse, ApiError, ApiResult, Hub, Req};
 use crate::blobs;
 use crate::clock;
@@ -84,11 +84,15 @@ fn expires(updated: chrono::DateTime<chrono::Utc>) -> String {
 pub async fn start(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let asked = req.query("slug").map(|s| Value::String(s.to_string()));
     let body = req.json_object_strict().await?;
-    let slugs = authed(hub, req).await?;
+    let callers = super::mail::authed_callers(hub, req).await?;
+    let slugs: Vec<_> = callers.iter().map(|c| c.slug.clone()).collect();
     if slugs.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let owner = one_address(&slugs, body.get("slug").or(asked.as_ref()))?;
+    let who = callers.iter().find(|c| c.slug == owner).expect("selected authenticated owner");
+    let proof = cfg!(feature="copy-test").then(|| super::files::token(who));
+    let tainted = body.get("name").and_then(Value::as_str).is_some_and(|s| s.contains('\0'));
     let total = match body.get("bytes").and_then(Value::as_i64) {
         Some(t) if t >= 0 => t,
         _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "bytes must be the upload's size: a whole number"),
@@ -119,14 +123,14 @@ pub async fn start(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let c = hub.db.get().await?;
     db::execute(
         &c,
-        "INSERT INTO uploads (id, owner_slug, name, total, received, sha256, created_at, updated_at) VALUES ($1, $2, $3, $4, 0, $5, $6, $6)",
-        &[&id, &owner, &name, &total, &sha256, &now],
+        "INSERT INTO uploads (id, owner_slug, name, total, received, sha256, created_at, updated_at, upload_owner, name_tainted) VALUES ($1, $2, $3, $4, 0, $5, $6, $6, $7, $8)",
+        &[&id, &owner, &name, &total, &sha256, &now, &proof, &tainted],
     )
     .await?;
     mark_seen(hub, &c, std::slice::from_ref(&owner)).await?;
     drop(c);
     if total == 0 {
-        return ok(finish(hub, &id).await?);
+        return ok(finish(hub, &id, &super::files::token(who)).await?);
     }
     ok(json!({ "id": id, "name": name, "bytes": total, "offset": 0, "complete": false, "expires_at": expires(now) }))
 }
@@ -138,13 +142,15 @@ pub async fn append(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult {
         Some(Ok(o)) if o >= 0 => o,
         _ => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "offset is required: where these bytes start, a whole number"),
     };
-    let me = caller(hub, req).await?;
+    let who = caller_with_owner(hub, req).await?;
+    let token = super::files::token(&who);
+    let me = who.slug;
     if !valid_id(id) {
         return refuse(StatusCode::NOT_FOUND, "no such upload");
     }
     let _writing = Writing::claim(hub, id)?;
     let c = hub.db.get().await?;
-    let row = db::query_opt(&c, "SELECT total, received FROM uploads WHERE id = $1 AND owner_slug = $2", &[&id, &me]).await?;
+    let row = db::query_opt(&c, "SELECT total, received FROM uploads WHERE id = $1 AND owner_slug = $2 AND (upload_owner IS NULL OR upload_owner=$3)", &[&id, &me, &token]).await?;
     let Some(row) = row else { return refuse(StatusCode::NOT_FOUND, "no such upload") };
     let (total, received): (i64, i64) = (row.get(0), row.get(1));
     drop(c);
@@ -198,7 +204,7 @@ pub async fn append(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult {
         return Err(ApiError::Http(StatusCode::BAD_REQUEST, "upload interrupted".into()));
     }
     if now_at == total {
-        return ok(finish(hub, id).await?);
+        return ok(finish(hub, id, &token).await?);
     }
     ok(json!({ "id": id, "bytes": total, "offset": now_at, "complete": false }))
 }
@@ -247,9 +253,13 @@ async fn damaged(hub: &Hub, id: &str, message: &str) -> ApiResult<Value> {
 
 /// Every byte is in: check it against its sha256 (when given), move it among
 /// the attachments, and close the upload.
-async fn finish(hub: &Hub, id: &str) -> ApiResult<Value> {
+async fn finish(hub: &Hub, id: &str, token: &str) -> ApiResult<Value> {
     let c = hub.db.get().await?;
-    let row = db::query_one(&c, "SELECT owner_slug, name, total, sha256 FROM uploads WHERE id = $1", &[&id]).await?;
+    let Some(row) = db::query_opt(&c, "SELECT owner_slug, name, total, sha256, upload_owner, name_tainted FROM uploads WHERE id = $1 AND (upload_owner IS NULL OR upload_owner=$2)", &[&id, &token]).await?
+        else { return refuse(StatusCode::NOT_FOUND, "no such upload") };
+    let proof: Option<String> = row.get(4);
+    let tainted: bool = row.get(5);
+    let mut observed = None;
     let (owner, name, total, sha): (String, String, i64, Option<String>) = (row.get(0), row.get(1), row.get(2), row.get(3));
     let from = partial(hub, id);
     let dir = hub.cfg.blob_dir();
@@ -272,15 +282,16 @@ async fn finish(hub: &Hub, id: &str) -> ApiResult<Value> {
             }
             Err(e) => return Err(e.into()),
         }
-        if let Some(want) = &sha {
-            if &sha256_file(&to).await? != want {
+        if sha.is_some() || proof.is_some() {
+            observed = Some(sha256_file(&to).await?);
+            if sha.is_some() && sha != observed {
                 return damaged(hub, id, "the upload's bytes do not match its sha256; start it again").await;
             }
         }
     } else {
-        if let Some(want) = &sha {
-            let got = sha256_file(&from).await?;
-            if &got != want {
+        if sha.is_some() || proof.is_some() {
+            observed = Some(sha256_file(&from).await?);
+            if sha.is_some() && sha != observed {
                 // the client starts it over from nothing
                 tokio::fs::OpenOptions::new().write(true).open(&from).await?.set_len(0).await?;
                 let c = hub.db.get().await?;
@@ -296,18 +307,24 @@ async fn finish(hub: &Hub, id: &str) -> ApiResult<Value> {
     }
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
+    super::files::check_owner(&tx, &owner, proof.as_deref()).await?;
+    if proof.is_none() { observed = None; }
+    let removed = db::execute(&tx, "DELETE FROM uploads WHERE id=$1 AND owner_slug=$2 AND received=total
+        AND upload_owner IS NOT DISTINCT FROM $3", &[&id, &owner, &proof]).await?;
+    if removed != 1 { return refuse(StatusCode::NOT_FOUND, "no such upload"); }
     db::execute(
         &tx,
-        "INSERT INTO attachments (id, owner_slug, name, bytes, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
-        &[&id, &owner, &name, &total, &clock::now()],
-    )
-    .await?;
-    db::execute(&tx, "DELETE FROM uploads WHERE id = $1", &[&id]).await?;
+        "INSERT INTO attachments (id, owner_slug, name, bytes, created_at, upload_owner, verified_sha256, name_tainted)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        &[&id, &owner, &name, &total, &clock::now(), &proof, &observed, &tainted],
+    ).await?;
     tx.commit().await?;
-    Ok(json!({ "id": id, "name": name, "bytes": total, "offset": total, "complete": true }))
+    let mut result = json!({ "id": id, "name": name, "bytes": total, "offset": total, "complete": true });
+    if let Some(hash) = observed { result["sha256"] = json!(hash); }
+    Ok(result)
 }
 
-async fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+pub(super) async fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
     use sha2::Digest;
     use tokio::io::AsyncReadExt;
     let mut f = tokio::fs::File::open(path).await?;
@@ -327,25 +344,29 @@ async fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
 /// complete, while its attachment exists).
 #[tracing::instrument(level = "debug", skip(hub, req), ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn status(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult {
-    let me = caller(hub, req).await?;
+    let who = caller_with_owner(hub, req).await?;
+    let token = super::files::token(&who);
+    let me = who.slug;
     if !valid_id(id) {
         return refuse(StatusCode::NOT_FOUND, "no such upload");
     }
     let c = hub.db.get().await?;
-    if let Some(r) = db::query_opt(&c, "SELECT name, total, received, updated_at FROM uploads WHERE id = $1 AND owner_slug = $2", &[&id, &me]).await?
+    if let Some(r) = db::query_opt(&c, "SELECT name, total, received, updated_at FROM uploads WHERE id = $1 AND owner_slug = $2 AND (upload_owner IS NULL OR upload_owner=$3)", &[&id, &me, &token]).await?
     {
         let (name, total, received): (String, i64, i64) = (r.get(0), r.get(1), r.get(2));
         drop(c);
         if received == total {
             // every byte arrived but the hub stopped before closing it
             let _writing = Writing::claim(hub, id)?;
-            return ok(finish(hub, id).await?);
+            return ok(finish(hub, id, &token).await?);
         }
         return ok(json!({ "id": id, "name": name, "bytes": total, "offset": received, "complete": false, "expires_at": expires(r.get(3)) }));
     }
-    if let Some(r) = db::query_opt(&c, "SELECT name, bytes FROM attachments WHERE id = $1 AND owner_slug = $2", &[&id, &me]).await? {
+    if let Some(r) = db::query_opt(&c, "SELECT name, bytes, verified_sha256 FROM attachments WHERE id = $1 AND owner_slug = $2 AND (upload_owner IS NULL OR upload_owner=$3)", &[&id, &me, &token]).await? {
         let total: i64 = r.get(1);
-        return ok(json!({ "id": id, "name": r.get::<_, String>(0), "bytes": total, "offset": total, "complete": true }));
+        let mut result = json!({ "id": id, "name": r.get::<_, String>(0), "bytes": total, "offset": total, "complete": true });
+        if let Some(hash) = r.get::<_, Option<String>>(2) { result["sha256"] = json!(hash); }
+        return ok(result);
     }
     refuse(StatusCode::NOT_FOUND, "no such upload")
 }
@@ -353,13 +374,15 @@ pub async fn status(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult {
 /// `DELETE /api/uploads/{id}[?slug=]`: give up an upload in progress.
 #[tracing::instrument(level = "debug", skip(hub, req), ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn cancel(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult {
-    let me = caller(hub, req).await?;
+    let who = caller_with_owner(hub, req).await?;
+    let token = super::files::token(&who);
+    let me = who.slug;
     if !valid_id(id) {
         return refuse(StatusCode::NOT_FOUND, "no such upload");
     }
     let _writing = Writing::claim(hub, id)?;
     let c = hub.db.get().await?;
-    let n = db::execute(&c, "DELETE FROM uploads WHERE id = $1 AND owner_slug = $2", &[&id, &me]).await?;
+    let n = db::execute(&c, "DELETE FROM uploads WHERE id = $1 AND owner_slug = $2 AND (upload_owner IS NULL OR upload_owner=$3)", &[&id, &me, &token]).await?;
     if n == 0 {
         return refuse(StatusCode::NOT_FOUND, "no such upload");
     }

@@ -85,6 +85,9 @@ async fn populated_33_upgrade_keeps_identity_facts_and_replays_34_outcomes() {
     drop(h);
     c.batch_execute(
         "BEGIN;
+        DROP TABLE reclaimed_blobs;
+        ALTER TABLE attachments DROP COLUMN upload_owner, DROP COLUMN recipient_owner, DROP COLUMN verified_sha256, DROP COLUMN name_tainted;
+        ALTER TABLE uploads DROP COLUMN upload_owner, DROP COLUMN name_tainted;
         DROP TABLE route_update_log, route_update_heads;
         ALTER TABLE messages DROP COLUMN copy_plan;
         UPDATE hub_meta SET v=to_jsonb(33::bigint) WHERE k='schema_version';
@@ -120,7 +123,7 @@ async fn populated_33_upgrade_keeps_identity_facts_and_replays_34_outcomes() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(state, json!([34, ["17", 1], null, SENT]));
+    assert_eq!(state, json!([db::latest_schema(), ["17", 1], null, SENT]));
     for (id, expected) in [("live", &read), ("partial", &partial), ("gone", &gone)] {
         assert_eq!(
             &routes(&h, id, second()).await.json()["route_facts"],

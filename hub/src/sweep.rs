@@ -1,7 +1,6 @@
 //! Retention: at startup and then hourly. Mail and files are kept until
 //! their owners delete them (G4) unless `HUB_RETENTION_DAYS` is set; then,
-//! as v1, messages and attachments older than that go (the attachment's file
-//! first, then its row). Uploads never bound to a message go after a week
+//! messages and attachments older than that go. Uploads never bound to a message go after a week
 //! either way. An address stays on the roster until it unregisters or the
 //! operator removes it (G9) unless `HUB_ORG_RETENTION_DAYS` is set; then,
 //! as v1, roster rows silent longer than that go — except an address still
@@ -45,26 +44,41 @@ fn cutoff(days: i64) -> Result<chrono::DateTime<Utc>> {
 /// Uploads that no send ever bound are kept this long at most.
 pub const UNBOUND_UPLOAD_DAYS: i64 = 7;
 
-/// Attachments matching `cond` (with `$1` the cutoff): files first, then rows.
-async fn sweep_files(c: &impl deadpool_postgres::GenericClient, dir: &std::path::Path, cond: &str, cut: chrono::DateTime<Utc>) -> Result<u64> {
-    let mut swept = 0u64;
+/// Claim only eligible rows, skipping active binds. The single statement
+/// commits the deletion and its unlink work together before touching disk.
+async fn sweep_files(c: &impl deadpool_postgres::GenericClient, cond: &str, cut: chrono::DateTime<Utc>) -> Result<u64> {
+    let mut swept = 0;
     loop {
-        let rows = db::query(c, &format!("SELECT id FROM attachments WHERE {cond} ORDER BY created_at LIMIT {BATCH}"), &[&cut]).await?;
-        if rows.is_empty() {
-            break;
-        }
-        let ids: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
-        for id in &ids {
-            if let Some(p) = blob_path(dir, id) {
-                let _ = tokio::fs::remove_file(p).await;
-            }
-        }
-        swept += db::execute(c, "DELETE FROM attachments WHERE id = ANY($1)", &[&ids]).await?;
-        if (ids.len() as i64) < BATCH {
-            break;
-        }
+        let count = db::execute(c, &format!(
+            "WITH candidates AS (SELECT id FROM attachments WHERE {cond}
+                ORDER BY created_at,id LIMIT {BATCH} FOR UPDATE SKIP LOCKED),
+             gone AS (DELETE FROM attachments WHERE id IN (SELECT id FROM candidates) AND {cond} RETURNING id)
+             INSERT INTO reclaimed_blobs SELECT id FROM gone"
+        ), &[&cut]).await?;
+        swept += count;
+        if count < BATCH as u64 { return Ok(swept); }
     }
-    Ok(swept)
+}
+
+async fn unlink_reclaimed(c: &impl deadpool_postgres::GenericClient, dir: &std::path::Path) -> Result<()> {
+    let mut after = String::new();
+    loop {
+        let rows = db::query(c, &format!("SELECT id FROM reclaimed_blobs WHERE id>$1 ORDER BY id LIMIT {BATCH}"), &[&after]).await?;
+        if rows.is_empty() { return Ok(()); }
+        let mut done = Vec::new();
+        for row in rows {
+            after = row.get(0);
+            if let Some(p) = blob_path(dir, &after) {
+                match tokio::fs::remove_file(p).await {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(_) => continue, // retry this ID on the next sweep
+                }
+            }
+            done.push(after.clone());
+        }
+        db::execute(c, "DELETE FROM reclaimed_blobs WHERE id=ANY($1)", &[&done]).await?;
+    }
 }
 
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "warn"))]
@@ -77,11 +91,11 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
     db::execute(&c, "UPDATE device_push SET route_nonce=NULL, route_owner=NULL, route_generation=NULL,
         route_suspended=NULL, route_synced_at=NULL, route_token=NULL
         WHERE route_synced_at <= now()-interval '24 hours'", &[]).await?;
-    let mut attachments = sweep_files(&c, &dir, "message_id IS NULL AND created_at < $1", cutoff(UNBOUND_UPLOAD_DAYS)?).await?;
+    let mut attachments = sweep_files(&c, "message_id IS NULL AND created_at < $1", cutoff(UNBOUND_UPLOAD_DAYS)?).await?;
     let mut messages = 0u64;
     if let Some(days) = hub.cfg.retention_days {
         let cut = cutoff(days)?;
-        attachments += sweep_files(&c, &dir, "created_at < $1", cut).await?;
+        attachments += sweep_files(&c, "created_at < $1", cut).await?;
         loop {
             // their change-log entries go with them (a device that has a
             // swept message keeps its copy; one that has not never hears of it)
@@ -127,6 +141,7 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
     // v2.7.0: closed threads without mail that stayed closed long enough
     let threads = crate::threads::sweep(hub, cutoff(hub.cfg.retention_days.unwrap_or(crate::threads::CLOSED_DAYS_WITHOUT_RETENTION))?).await?;
     // v2.11.0: feed retention, staged feed uploads, empty feeds, old receipts
+    unlink_reclaimed(&c, &dir).await?;
     crate::feeds::sweep(hub).await?;
     let Some(org_days) = hub.cfg.org_retention_days else {
         return Ok(Swept { messages, attachments, pruned: Vec::new(), threads });

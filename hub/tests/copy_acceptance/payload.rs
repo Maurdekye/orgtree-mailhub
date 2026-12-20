@@ -255,7 +255,7 @@ mod identity {
             assert_eq!(get(h, &b, "/api/messages/spilled/body").await.text(), text);
             let range = Call::new("GET", "/api/messages/spilled/body")
                 .auth(credentials(&b))
-                .header("Range", "bytes=65535-")
+                .header("range", "bytes=65535-")
                 .send(h)
                 .await;
             assert_eq!(range.code(), 206);

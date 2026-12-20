@@ -49,7 +49,10 @@ async fn key_history_atomic_creation_upgrade_and_mismatch() {
     drop(h);
     // Rebuild a populated pre-history schema, then migrate without starting a hub.
     c.batch_execute(
-        "DROP TABLE route_update_log, route_update_heads;
+        "DROP TABLE reclaimed_blobs;
+        ALTER TABLE attachments DROP COLUMN upload_owner, DROP COLUMN recipient_owner, DROP COLUMN verified_sha256, DROP COLUMN name_tainted;
+        ALTER TABLE uploads DROP COLUMN upload_owner, DROP COLUMN name_tainted;
+        DROP TABLE route_update_log, route_update_heads;
         ALTER TABLE messages DROP COLUMN copy_plan;
         DROP VIEW route_key_listing; DROP TABLE route_public_keys;
         DELETE FROM hub_meta WHERE k='route_signer_initialized';
@@ -164,7 +167,10 @@ async fn key_history_missing_signer_never_reinitializes_signed_hub() {
         }
         if legacy {
             c.batch_execute(
-                "DROP TABLE route_update_log, route_update_heads;
+                "DROP TABLE reclaimed_blobs;
+        ALTER TABLE attachments DROP COLUMN upload_owner, DROP COLUMN recipient_owner, DROP COLUMN verified_sha256, DROP COLUMN name_tainted;
+        ALTER TABLE uploads DROP COLUMN upload_owner, DROP COLUMN name_tainted;
+        DROP TABLE route_update_log, route_update_heads;
                 ALTER TABLE messages DROP COLUMN copy_plan;
                 DROP VIEW route_key_listing; DROP TABLE route_public_keys;
                 UPDATE hub_meta SET v=to_jsonb(32::bigint) WHERE k='schema_version'",

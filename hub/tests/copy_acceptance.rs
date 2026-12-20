@@ -655,6 +655,9 @@ async fn populated_schema_30_preserves_live_receipts_without_inventing_lost_ones
     let sql = sql_client(&url).await;
     sql.batch_execute(
         "BEGIN;
+        DROP TABLE reclaimed_blobs;
+        ALTER TABLE attachments DROP COLUMN upload_owner, DROP COLUMN recipient_owner, DROP COLUMN verified_sha256, DROP COLUMN name_tainted;
+        ALTER TABLE uploads DROP COLUMN upload_owner, DROP COLUMN name_tainted;
         DROP TABLE route_update_log, route_update_heads;
         ALTER TABLE messages DROP COLUMN copy_plan;
         DROP VIEW route_key_listing;
