@@ -540,6 +540,7 @@ async fn registration_inner(hub: &Arc<Hub>, req: &mut Req, remove: bool) -> ApiR
         .await?;
     }
     tx.commit().await?;
+    hub.routes.signal();
     ok(json!({"registered": !remove}))
 }
 
@@ -1200,15 +1201,21 @@ async fn finish_feed(hub: &Hub, wake: &Wake, result: Delivery, marks: &[FeedMark
             let retry_at = now + chrono::Duration::seconds((5i64 << attempts).min(3600));
             db::execute(
                 &c,
-                "UPDATE device_push SET next_attempt = LEAST(COALESCE(next_attempt, $4), $4), route_synced_at = NULL, route_nonce = NULL,
-                      route_owner = NULL, route_generation = NULL, route_suspended = NULL, route_token = NULL
+                "UPDATE device_push SET next_attempt = LEAST(COALESCE(next_attempt, $4), $4),
+                      route_synced_at = CASE WHEN $5 THEN NULL ELSE route_synced_at END,
+                      route_nonce = CASE WHEN $5 THEN NULL ELSE route_nonce END,
+                      route_owner = CASE WHEN $5 THEN NULL ELSE route_owner END,
+                      route_generation = CASE WHEN $5 THEN NULL ELSE route_generation END,
+                      route_suspended = CASE WHEN $5 THEN NULL ELSE route_suspended END,
+                      route_token = CASE WHEN $5 THEN NULL ELSE route_token END
                   WHERE slug = $1 AND device_id = $2 AND registration = $3",
-                &[&wake.slug, &wake.device, &wake.registration, &retry_at],
+                &[&wake.slug, &wake.device, &wake.registration, &retry_at, &matches!(result, Delivery::Retry)],
             )
             .await?;
         }
         Delivery::Nothing | Delivery::Suppressed => {}
     }
+    if matches!(result, Delivery::Gone | Delivery::Retry) { hub.routes.signal(); }
     Ok(())
 }
 
@@ -1289,6 +1296,7 @@ async fn finish(hub: &Hub, wake: &Wake, result: Delivery, announced: Announced, 
             .await?;
         }
     }
+    if matches!(result, Delivery::Gone | Delivery::Retry) { hub.routes.signal(); }
     Ok(())
 }
 

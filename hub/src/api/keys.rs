@@ -240,6 +240,7 @@ pub async fn sign_out(hub: &Arc<Hub>, req: &mut Req, device: &str) -> ApiResult 
         db::execute(&tx, "DELETE FROM device_push WHERE slug = $1 AND device_id = $2", &[&slug, &device]).await?;
         db::execute(&tx, "UPDATE devices SET revoked_at = $3 WHERE slug = $1 AND device_id = $2", &[&slug, &device, &now]).await?;
         tx.commit().await?;
+        hub.routes.revoke(&slug, &device);
         hub.presence.wake_sync([slug.as_str()]);
         return ok(json!({ "signed_out": device, "rotated": false, "key_version": version }));
     };
@@ -300,6 +301,7 @@ pub async fn sign_out(hub: &Arc<Hub>, req: &mut Req, device: &str) -> ApiResult 
         .await?;
     }
     tx.commit().await?;
+    hub.routes.revoke(&slug, &device);
     // the signed-out device's parked sync ends (and is refused); the others
     // see the new key version
     hub.presence.wake_sync([slug.as_str()]);

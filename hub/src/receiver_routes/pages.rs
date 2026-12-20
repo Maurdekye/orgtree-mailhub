@@ -12,11 +12,21 @@ pub(super) struct Snapshot {
 }
 impl Snapshot {
     pub fn new(key: [u8; 32], hub: &str, viewer: &str, epoch: u64, rows: Vec<Value>) -> Self {
+        Self::for_section(key, hub, viewer, epoch, rows, "routes")
+    }
+    pub fn for_section(
+        key: [u8; 32],
+        hub: &str,
+        viewer: &str,
+        epoch: u64,
+        rows: Vec<Value>,
+        section: &str,
+    ) -> Self {
         let mut hash = Hmac::<Sha256>::new_from_slice(&key).unwrap();
         frame(
             |b| hash.update(b),
             &[
-                b"routes",
+                section.as_bytes(),
                 hub.as_bytes(),
                 viewer.as_bytes(),
                 &epoch.to_be_bytes(),
@@ -27,7 +37,12 @@ impl Snapshot {
             ttl = ttl.min(row["ttl_ms"].as_u64().unwrap_or(0));
             let mut v = row.clone();
             v.as_object_mut().unwrap().remove("ttl_ms");
-            for d in v["devices"].as_array_mut().unwrap() {
+            for d in v
+                .get_mut("devices")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
                 d.as_object_mut().unwrap().remove("ttl_ms");
             }
             frame(|b| hash.update(b), &[&serde_json::to_vec(&v).unwrap()]);
@@ -120,6 +135,9 @@ mod tests {
                 "reset"
             );
         }
+        let push = Snapshot::for_section([1; 32], "h", "v", 5, rows.clone(), "push_dedup");
+        assert_ne!(push.rev, snapshot.rev);
+        assert_eq!(push.page(&req, 2048)["error"], "reset");
         let mut changed = rows.clone();
         changed[0]["ttl_ms"] = json!(90);
         assert_eq!(

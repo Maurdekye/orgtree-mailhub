@@ -227,6 +227,7 @@ pub async fn answer(c: &impl GenericClient, me: &str) -> ApiResult<Value> {
 /// refreshed (wakes parked polls as well as syncs).
 pub async fn after(hub: &Hub, c: &impl GenericClient, me: &str, wake_peers: &[String]) -> ApiResult<()> {
     hub.lockdown.reload(c, me).await?;
+    hub.routes.signal();
     hub.presence.roster_changed();
     if !wake_peers.is_empty() {
         hub.presence.wake(wake_peers.iter().map(String::as_str));

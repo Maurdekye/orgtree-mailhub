@@ -1032,6 +1032,7 @@ async fn watch_loop(
                                     };
                                     let _ = hub.tokens.reload(&hub.db).await;
                                     hub.tokens.reconcile_memory(&hub.cfg);
+                                    hub.routes.signal();
                                 }
                                 None => break, // PG LISTEN connection dropped; reconnect
                             },

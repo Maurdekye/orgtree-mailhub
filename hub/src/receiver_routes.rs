@@ -245,6 +245,32 @@ impl<'a> Scope<'a> {
         );
         Some(URL_SAFE_NO_PAD.encode(&sha.finalize()[..16]))
     }
+    /// Ephemeral pseudorandom handle. This hub's process secret and 90 s
+    /// monotonic window allow stateless comparison against a still-authorized
+    /// registration. A restart discards every handle. Never reuse as an alias.
+    fn selector(
+        &self,
+        secret: &[u8; 32],
+        hub: &str,
+        group: &str,
+        registration: &str,
+        now: u64,
+    ) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+        frame(
+            |b| mac.update(b),
+            &[
+                b"mailhub/selector/v1",
+                hub.as_bytes(),
+                self.viewer.as_bytes(),
+                self.owner.as_bytes(),
+                group.as_bytes(),
+                registration.as_bytes(),
+                &(now / LIVE).to_be_bytes(),
+            ],
+        );
+        URL_SAFE_NO_PAD.encode(&mac.finalize().into_bytes()[..16])
+    }
     /// Pick the strongest independent proof per installation. A peer row is
     /// valid only until its first possible change. On overflow the entire
     /// section must be discarded, never truncate and claim complete coverage.

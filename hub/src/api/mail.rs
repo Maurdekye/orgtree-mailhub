@@ -548,6 +548,7 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // v2.6.0: its own lockdown as it stands, so a client re-applies at once
     // what it finds missing
     let lockdown = super::lockdown::answer(&c, &slug).await?;
+    hub.routes.signal();
     ok(json!({ "ok": true, "name": hub.cfg.hub_name, "version": crate::VERSION, "retention_days": hub.cfg.retention_days, "roster": roster, "lockdown": lockdown }))
 }
 
@@ -567,6 +568,7 @@ pub async fn unregister(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     sync::roster_lock(&tx).await?;
     let gone = sync::leave(&tx, &slugs).await?;
     tx.commit().await?;
+    hub.routes.offline(&gone);
     for s in &slugs {
         hub.presence.forget(s);
         // v2.6.0: its blocks stop counting while it is gone
@@ -820,9 +822,9 @@ pub(crate) async fn poll_core(
     }
     let mut slugs: Vec<String> = Vec::with_capacity(callers.len());
     let mut owner_fps: std::collections::HashMap<String, String> = std::collections::HashMap::with_capacity(callers.len());
-    for caller in callers {
-        owner_fps.entry(caller.slug.clone()).or_insert(caller.fingerprint);
-        slugs.push(caller.slug);
+    for caller in &callers {
+        owner_fps.entry(caller.slug.clone()).or_insert_with(|| caller.fingerprint.clone());
+        slugs.push(caller.slug.clone());
     }
     let mut asked = poll_threads(&slugs, threads)?;
     let mut asked_rx = poll_reactions(&slugs, reactions)?;
@@ -830,8 +832,8 @@ pub(crate) async fn poll_core(
     let mut asked_feeds = poll_feeds(&slugs, feeds)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
     let mut exchange = crate::receiver_routes::Exchange::new(hub, true);
-    for (slug, fp) in &owner_fps {
-        exchange.add(slug, fp, None, guard.as_ref(), &route_body);
+    for caller in callers {
+        exchange.add(&caller.slug, &caller.fingerprint, caller.device.as_deref(), guard.as_ref(), &route_body);
     }
     drop(route_body);
     let deadline = Instant::now() + Duration::from_secs_f64(exchange.wait(wait));

@@ -58,6 +58,7 @@ struct Peer {
     owner: String,
     active: BTreeSet<String>,
     receivers: Vec<(Nonce, u64)>,
+    browsers: BTreeMap<String, Vec<u8>>,
     legacy: Vec<(bool, u64)>,
 }
 struct View(BTreeMap<String, Peer>);
@@ -74,10 +75,10 @@ impl View {
         let rows = db::query(
             c,
             "SELECT i.slug,i.fingerprint,d.device_id,p.route_owner,p.route_nonce,
-               p.route_synced_at,p.admitted_by_token_id,p.route_token
+               p.route_synced_at,p.admitted_by_token_id,p.route_token,
+               CASE WHEN p.kind='webpush' THEN p.p256dh END,p.registration
            FROM identities i LEFT JOIN devices d ON d.slug=i.slug AND d.revoked_at IS NULL
-           LEFT JOIN device_push p ON p.slug=d.slug AND p.device_id=d.device_id
-             AND p.route_synced_at > now()-interval '24 hours'",
+           LEFT JOIN device_push p ON p.slug=d.slug AND p.device_id=d.device_id",
             &[],
         )
         .await?;
@@ -92,6 +93,11 @@ impl View {
                 continue;
             };
             peer.active.insert(id);
+            if let Some(key) = row.get::<_, Option<Vec<u8>>>(8) {
+                if authorized(h, row.get(6)) {
+                    peer.browsers.insert(row.get(9), key);
+                }
+            }
             let Some(nonce) = row.get::<_, Option<&[u8]>>(4) else {
                 continue;
             };
@@ -101,7 +107,9 @@ impl View {
             {
                 continue;
             }
-            let stamp: chrono::DateTime<chrono::Utc> = row.get(5);
+            let Some(stamp) = row.get::<_, Option<chrono::DateTime<chrono::Utc>>>(5) else {
+                continue;
+            };
             let ttl = Push {
                 last_sync_ms: stamp.timestamp_millis().try_into().ok(),
                 valid_until_ms: None,
@@ -136,7 +144,13 @@ impl View {
         }
         Ok(())
     }
-    fn snapshot(&self, h: &Hub, s: &Session, req: &Value) -> Result<Snapshot, Value> {
+    fn snapshot(
+        &self,
+        h: &Hub,
+        s: &Session,
+        req: &Value,
+        section: &str,
+    ) -> Result<Snapshot, Value> {
         let Some(me) = self.0.get(&s.slug).filter(|me| me.owner == s.owner) else {
             return Err(json!({"error":"reset"}));
         };
@@ -150,6 +164,7 @@ impl View {
             .as_u64()
             .ok_or_else(|| json!({"error":"invalid_route"}))?;
         let mut rows = Vec::new();
+        let slot = h.routes.now();
         for (slug, peer) in &self.0 {
             let scope = Scope::new(&peer.owner, &s.owner, epoch, now)
                 .ok_or_else(|| json!({"error":"epoch_skew","now":now}))?;
@@ -167,6 +182,29 @@ impl View {
             } else {
                 Visibility::Visible
             };
+            if section == "push_dedup" {
+                if matches!(visibility, Visibility::Denied) {
+                    continue;
+                }
+                let mut entries = BTreeMap::new();
+                for (registration, key) in &peer.browsers {
+                    let Some(group) = scope.browser_group(key) else {
+                        continue;
+                    };
+                    let selector =
+                        scope.selector(&h.routes.secret, &h.hub_id, &group, registration, slot);
+                    entries.entry(group).or_insert(selector);
+                    if entries.len() > 100 {
+                        return Err(json!({"error":"overflow"}));
+                    }
+                }
+                let entries: Vec<_> = entries
+                    .into_iter()
+                    .map(|(group, selector)| json!({"group":group,"selector":selector}))
+                    .collect();
+                rows.push(json!({"address":slug,"owner":peer.owner,"entries":entries,"ttl_ms":LIVE-slot%LIVE}));
+                continue;
+            }
             let entries: Vec<_> = peer
                 .receivers
                 .iter()
@@ -183,12 +221,13 @@ impl View {
                 rows.push(row)
             }
         }
-        Ok(Snapshot::new(
+        Ok(Snapshot::for_section(
             h.routes.secret,
             &h.hub_id,
             &s.owner,
             epoch,
             rows,
+            section,
         ))
     }
 }

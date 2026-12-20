@@ -1803,6 +1803,7 @@ pub async fn status(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     tx.commit().await?;
     mark_seen(hub, &c, std::slice::from_ref(&slug)).await?;
     hub.presence.set_status(&slug, status);
+    hub.routes.signal();
     if going_invisible {
         hub.presence.note_invisible_transition(&slug, was_shown_active, shown_threads);
     }

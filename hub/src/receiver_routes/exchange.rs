@@ -60,9 +60,28 @@ impl Table {
         self.entries.lock().unwrap_or_else(|p| p.into_inner())
     }
     pub(crate) fn signal(&self) {
-        self.changed.send_replace(());
+        if cfg!(feature = "route-test") {
+            self.changed.send_replace(());
+        }
+    }
+    pub(crate) fn revoke(&self, slug: &str, device: &str) {
+        if !cfg!(feature = "route-test") {
+            return;
+        }
+        let mut entries = self.lock();
+        for entry in entries.values_mut().filter(|e| e.slug == slug) {
+            if entry.live.as_ref().and_then(|v| v.device.as_deref()) == Some(device) {
+                entry.live = None;
+                entry.lease.until = 0;
+                entry.lease.latest = None;
+            }
+        }
+        self.signal();
     }
     pub(crate) fn offline(&self, slugs: &[String]) {
+        if !cfg!(feature = "route-test") || slugs.is_empty() {
+            return;
+        }
         let mut m = self.lock();
         for entry in m.values_mut().filter(|v| slugs.contains(&v.slug)) {
             entry.live = None;
@@ -87,7 +106,7 @@ struct Session {
     owner: String,
     device: Option<String>,
     token: Option<String>,
-    request: Option<Value>,
+    requests: Vec<(&'static str, Value)>,
     ad: Option<Advertisement>,
     safe: bool,
     key: Key,
@@ -133,9 +152,14 @@ impl<'a> Exchange<'a> {
         };
         let safe = field("receiver_dedup_v1") == Some(&Value::Bool(true));
         let section = field("routes");
-        let request = section
-            .filter(|v| v.get("want") == Some(&Value::Bool(true)))
-            .cloned();
+        let requests = ["routes", "push_dedup"]
+            .into_iter()
+            .filter_map(|name| {
+                field(name)
+                    .filter(|v| v.get("want") == Some(&Value::Bool(true)))
+                    .map(|v| (name, v.clone()))
+            })
+            .collect();
         let parsed = section
             .map(|r| Advertisement::parse(r, safe))
             .unwrap_or(Ok(None));
@@ -191,7 +215,7 @@ impl<'a> Exchange<'a> {
             owner,
             device: device.map(str::to_owned),
             token,
-            request,
+            requests,
             ad,
             safe,
             key,
@@ -210,7 +234,7 @@ impl<'a> Exchange<'a> {
         if self
             .sessions
             .iter()
-            .any(|s| s.request.is_some() || s.ad.is_some() || s.safe)
+            .any(|s| !s.requests.is_empty() || s.ad.is_some() || s.safe)
         {
             wait.min(25.)
         } else {
@@ -227,7 +251,7 @@ impl<'a> Exchange<'a> {
     // A private wake is a reason to recheck, not proof that this viewer
     // may learn a change. Never answer solely for hidden activity.
     pub(crate) async fn news(&mut self) -> bool {
-        if self.sessions.iter().all(|s| s.request.is_none()) {
+        if self.sessions.iter().all(|s| s.requests.is_empty()) {
             return false;
         }
         self.watch.borrow_and_update();
@@ -236,14 +260,14 @@ impl<'a> Exchange<'a> {
         };
         let mut wake = LIVE;
         for s in &self.sessions {
-            if let Some(req) = &s.request {
+            for (section, req) in &s.requests {
                 let Some(rev) = req.get("rev").and_then(Value::as_str) else {
                     return true;
                 };
                 if rev.len() > 64 || req.get("next").is_some() {
                     return true;
                 }
-                let Ok(snapshot) = view.snapshot(self.hub, s, req) else {
+                let Ok(snapshot) = view.snapshot(self.hub, s, req, section) else {
                     return true;
                 };
                 if snapshot.rev != rev {
@@ -268,7 +292,7 @@ impl<'a> Exchange<'a> {
                 s.bad = true;
                 continue;
             }
-            if let (Some(device), Some(ad)) = (&s.device, &s.ad) {
+            if let (false, Some(device), Some(ad)) = (self.poll, &s.device, &s.ad) {
                 if !s.persist(self.hub, device, ad).await.unwrap_or(false) {
                     s.bad = true;
                     continue;
@@ -299,7 +323,11 @@ impl<'a> Exchange<'a> {
         let mut asks: Vec<_> = self
             .sessions
             .iter()
-            .filter(|s| s.request.is_some())
+            .flat_map(|s| {
+                s.requests
+                    .iter()
+                    .map(move |(section, req)| (s, *section, req))
+            })
             .collect();
         if asks.is_empty() {
             return;
@@ -307,10 +335,10 @@ impl<'a> Exchange<'a> {
         let Ok(view) = self.view().await else { return };
         let n = asks.len();
         asks.rotate_left(table.turn.fetch_add(1, Ordering::Relaxed) % n);
-        let mut remaining = 64 * 1024 - 16;
+        // Include both section names and wrappers in the shared limit.
+        let mut remaining = 64 * 1024 - 64;
         let mut pages = Map::new();
-        for (i, s) in asks.into_iter().enumerate() {
-            let req = s.request.as_ref().unwrap();
+        for (i, (s, section, req)) in asks.into_iter().enumerate() {
             let overhead = if self.poll {
                 serde_json::to_vec(&s.slug).unwrap().len() + 2
             } else {
@@ -323,10 +351,10 @@ impl<'a> Exchange<'a> {
             if budget < 128 {
                 continue;
             }
-            let page = if s.bad {
+            let page = if s.bad && section == "routes" {
                 json!({"error":"invalid_route"})
             } else {
-                match view.snapshot(self.hub, s, req) {
+                match view.snapshot(self.hub, s, req, section) {
                     Ok(snapshot) => snapshot.page(req, budget),
                     Err(error) => error,
                 }
@@ -335,15 +363,18 @@ impl<'a> Exchange<'a> {
             if bytes > remaining {
                 continue;
             }
-            if !self.poll {
-                out["routes"] = page;
-                return;
+            if self.poll {
+                let wrapped = pages
+                    .entry(section)
+                    .or_insert_with(|| Value::Object(Map::new()));
+                wrapped[&s.slug] = page;
+            } else {
+                pages.insert(section.to_string(), page);
             }
-            pages.insert(s.slug.clone(), page);
             remaining -= bytes;
         }
-        if !pages.is_empty() {
-            out["routes"] = Value::Object(pages)
+        for (name, value) in pages {
+            out[&name] = value;
         }
     }
 }

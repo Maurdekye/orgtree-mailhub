@@ -143,6 +143,7 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
     let idle: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
     let pruned = sync::leave(&tx, &idle).await?;
     tx.commit().await?;
+    hub.routes.offline(&pruned);
     for s in &pruned {
         hub.presence.forget(s);
         hub.blocks.forget(s);
