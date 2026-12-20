@@ -320,7 +320,7 @@ async fn selector_assignments_are_scoped_hidden_and_frozen_on_replay() {
     .unwrap();
     db::execute(
         &c,
-        "UPDATE device_push SET next_attempt=now(),preview=true WHERE slug=$1",
+        "UPDATE device_push SET next_attempt=now()-interval '1 minute',preview=true WHERE slug=$1",
         &[&b.0],
     )
     .await
@@ -344,4 +344,59 @@ async fn selector_assignments_are_scoped_hidden_and_frozen_on_replay() {
     let poll = post(&h, &b, "/api/poll?wait=0", json!({})).await;
     assert!(!poll.to_string().contains(&hit));
     assert!(!poll.to_string().contains("copy_targets"));
+}
+
+#[tokio::test]
+async fn two_hubs_accept_one_logical_identity_without_relay_or_shared_keys() {
+    let (pg, _, left) = feed_hub("copyleft", &[("HUB_NAME", "West")]).await;
+    let url = pg.fresh_db("copyright").await;
+    let data = left.cfg.data_dir.join("right");
+    std::fs::create_dir_all(&data).unwrap();
+    let right = hub(&url, &data, &[("HUB_NAME", "East")]).await;
+    let a = register(&left, "alice").await;
+    let b = register(&left, "bob").await;
+    for id in [&a, &b] {
+        post(
+            &right,
+            id,
+            "/api/register",
+            json!({"slug":id.0,"org_name":"fixture","username":"fixture","kind":"person"}),
+        )
+        .await;
+    }
+    let mut packet = inline(
+        "both",
+        &owner(&left, &a).await,
+        &owner(&left, &b).await,
+        &b,
+        None,
+    );
+    packet["copy"]["intended_legs"] = json!(2);
+    packet["copy"]["push_selectors"] = json!({"to":[],"from":[]});
+    let (l, r, again) = tokio::join!(
+        send_copy(&left, &a, packet.clone()),
+        send_copy(&right, &a, packet.clone()),
+        send_copy(&left, &a, packet)
+    );
+    for item in [&l, &r, &again] {
+        assert_eq!(item.code(), 200, "{}", item.text())
+    }
+    let (l, r, again) = (l.json(), r.json(), again.json());
+    assert_ne!(l["duplicate"], again["duplicate"]);
+    assert_eq!(l["route_facts"], again["route_facts"]);
+    assert_ne!(left.hub_id, right.hub_id);
+    assert_eq!(l["content_digest"], r["content_digest"]);
+    assert_ne!(
+        l["route_facts"]["facts"][0]["signature"],
+        r["route_facts"]["facts"][0]["signature"]
+    );
+    for (h, item) in [(&left, &l), (&right, &r)] {
+        let fact = &item["route_facts"];
+        assert_eq!(fact["settled"], false);
+        assert_eq!(fact["facts"].as_array().unwrap().len(), 1);
+        assert_eq!(fact["facts"][0]["hub_id"], h.hub_id);
+        let v = post(h, &b, "/api/poll?wait=0", json!({})).await;
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(v["messages"][0]["route_facts"], *fact);
+    }
 }

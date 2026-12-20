@@ -1,16 +1,16 @@
 # Mail hub development invariants
 
-- 2026-12-20: Schema 30 stores signed direct acceptance on the same row
-  as the message. Keys and selector assignments stay private. The isolated
-  copy-test feature exercises inline copies without advertising support.
-  Keep unassigned multi-leg push disabled. [verified: hub/src/api/copies.rs]
-
 - 2026-12-20: Private receiver exchange fixtures use the debug-only
   route-test feature. Keep all capabilities off pending rollout. Live
   handles stay in memory. Schema 29 binds a separate 24 h proof to the
   current push registration, owner and authorizations. Never log either
   section. Recheck all three before returning a page. [verified:
   hub/src/receiver_routes/, hub/tests/device_routes.rs]
+
+- 2026-12-20: Schema 30 stores signed direct acceptance on the same row
+  as the message. Keys and selector assignments stay private. The isolated
+  copy-test feature exercises inline copies without advertising support.
+  Keep unassigned multi-leg push disabled. [verified: hub/src/api/copies.rs]
 
 - 2026-12-20: Direct routing v1 settlement permanently seals the facts for
   the ID. Later cancellation reports cannot open another send. On receive

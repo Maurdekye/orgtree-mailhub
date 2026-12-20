@@ -1490,7 +1490,9 @@ mod tests {
 #[cfg(feature = "copy-test")]
 pub async fn fixture_payloads(hub: &Hub) -> anyhow::Result<Vec<Value>> {
     let mut out = Vec::new();
-    for wake in claim(hub, 10, &[]).await? {
+    let claimed = claim(hub, 10, &[]).await?;
+    anyhow::ensure!(!claimed.is_empty(), "no wake due in test");
+    for wake in claimed {
         if let Some(web) = &wake.subscription.web {
             if let Some((p, _)) = notification(hub, &wake, web).await? {
                 out.push(serde_json::from_str(&p)?);
