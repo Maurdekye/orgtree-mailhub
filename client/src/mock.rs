@@ -144,6 +144,7 @@ struct MockState {
     redirects: VecDeque<InjectedRedirect>,
     http_faults: VecDeque<InjectedHttp>,
     ws_upgrade_faults: VecDeque<InjectedWsUpgrade>,
+    ws_max_request: usize,
     ws_close_faults: VecDeque<WsCloseFault>,
     upload_409_once: Option<u64>,
     upload_422_sha_once: bool,
@@ -182,6 +183,7 @@ impl Default for MockState {
             redirects: VecDeque::new(),
             http_faults: VecDeque::new(),
             ws_upgrade_faults: VecDeque::new(),
+            ws_max_request: 65536,
             ws_close_faults: VecDeque::new(),
             upload_409_once: None,
             upload_422_sha_once: false,
@@ -259,6 +261,10 @@ impl MockHub {
 
     pub fn set_version(&self, version: Option<&str>) {
         self.state.lock().unwrap().version = version.map(str::to_string);
+    }
+
+    pub fn set_ws_max_request(&self, limit: usize) {
+        self.state.lock().unwrap().ws_max_request = limit;
     }
 
     pub fn set_features(&self, features: &[&str]) {
@@ -710,7 +716,7 @@ async fn drive_ws(state: Arc<Mutex<MockState>>, mut ws: WebSocket, hdr_auth: Opt
         "version": version,
         "slugs": slugs,
         "ping_s": 25,
-        "max_request": 65536,
+        "max_request": state.lock().unwrap().ws_max_request,
     });
     if ws.send(WsMsg::Text(welcome.to_string().into())).await.is_err() {
         return;
