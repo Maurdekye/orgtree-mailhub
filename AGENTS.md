@@ -9,7 +9,9 @@
 - 2026-12-20: Schema 33 migrates existing v1 signing state into separate
   public history. Only the private copy-test startup creates signing state.
   Serialize on the hub identity and commit seed and public history together.
-  Refuse a missing or inconsistent chain on reopen. Never infer history
+  Bind initialization to the UUID and root in hub_meta. Refuse a missing
+  signer on migration or reopen if the marker, public history, live signed
+  mail or cancelled facts remain. Never infer history
   during inspection. [verified: hub/src/route_history.rs,
   hub/migrations/0033_route_public_keys.sql, hub/tests/copy_acceptance/key_history.rs]
 

@@ -29,6 +29,16 @@ async fn key_history_atomic_creation_upgrade_and_mismatch() {
             .get::<_, i64>(0),
         0
     );
+    assert_eq!(
+        c.query_one(
+            "SELECT count(*) FROM hub_meta WHERE k='route_signer_initialized'",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0),
+        0
+    );
     c.batch_execute("ALTER TABLE route_public_keys DROP CONSTRAINT fault")
         .await
         .unwrap();
@@ -40,6 +50,7 @@ async fn key_history_atomic_creation_upgrade_and_mismatch() {
     // Rebuild a populated pre-history schema, then migrate without starting a hub.
     c.batch_execute(
         "DROP VIEW route_key_listing; DROP TABLE route_public_keys;
+        DELETE FROM hub_meta WHERE k='route_signer_initialized';
         UPDATE hub_meta SET v=to_jsonb(32::bigint) WHERE k='schema_version'",
     )
     .await
@@ -65,6 +76,25 @@ async fn key_history_atomic_creation_upgrade_and_mismatch() {
         published
     );
     drop(h);
+    let marker: Value = c
+        .query_one(
+            "SELECT v FROM hub_meta WHERE k='route_signer_initialized'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(marker["hub_id"], health["hub_id"]);
+    assert_eq!(marker["root"], sha256(&row.get::<_, Vec<u8>>(2)));
+    c.execute("UPDATE hub_meta SET v=jsonb_set(v,'{hub_id}',to_jsonb($1::text)) WHERE k='route_signer_initialized'",
+        &[&uuid::Uuid::new_v4().to_string()]).await.unwrap();
+    assert!(mailhub::server::prepare(cfg.clone()).await.is_err());
+    c.execute(
+        "UPDATE hub_meta SET v=$1 WHERE k='route_signer_initialized'",
+        &[&marker],
+    )
+    .await
+    .unwrap();
     let other = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key();
     c.execute(
         "UPDATE route_public_keys SET public_key=$1",

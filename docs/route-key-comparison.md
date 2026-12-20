@@ -26,7 +26,13 @@ an endpoint, enroll a device or authorize automatic trust.
 The [synthetic fixture](route-key-comparison-v1.json) gives the exact
 `initial` and `rotated` response shapes. Schema 33 backfills original
 version 1 during migration. Private startup creates an initial public key
-and its signing seed in one transaction and checks the latest public key
+and its signing seed together with a UUID and root fingerprint marker
+in one transaction. If the seed is missing but the marker, public history,
+signed mail or cancellation evidence survives, restore from the original
+backup. The hub refuses to mint another version 1. Loss of every trace
+of initialization is indistinguishable from genuine first use.
+
+Startup checks the latest public key
 against the signer before serving. Retained entries use the
 [wire endorsement chain](multi-hub-v1.md). Future rotation must lock the
 same hub identity and atomically replace the signing state and append the

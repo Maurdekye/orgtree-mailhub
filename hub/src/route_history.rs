@@ -1,8 +1,6 @@
 //! Only migration and the signing lifecycle have access to private state.
 use crate::db;
-#[cfg(feature = "copy-test")]
-use anyhow::ensure;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use deadpool_postgres::GenericClient;
 use ed25519_dalek::SigningKey;
 
@@ -22,29 +20,105 @@ async fn first(tx: &impl GenericClient, id: &str, key: &SigningKey) -> Result<()
     Ok(())
 }
 
-/// Run inside migration 33, before committing the version. Only the original
-/// version-1 signer existed in older schemas. Never generate a missing seed.
-pub(crate) async fn backfill(tx: &impl GenericClient) -> Result<()> {
-    for row in db::query(tx, "SELECT hub_id, seed FROM route_signing FOR UPDATE", &[]).await? {
-        let id: &str = row.try_get(0)?;
-        let key = decode(row.try_get(1)?)?;
-        // Some migration tests replay an earlier schema over later tables.
-        // Never replace, reinitialize or rewind an existing chain.
-        if db::query_opt(
-            tx,
-            "SELECT 1 FROM route_public_keys WHERE hub_id=$1 LIMIT 1",
-            &[&id],
-        )
-        .await?
-        .is_none()
-        {
-            first(tx, id, &key).await?;
-        }
-    }
+/// Only a never-initialized database may mint a signer. Appending this
+/// marker to the same transaction protects even an installation with no
+/// remaining mail. Before the marker existed the receipts are evidence too.
+/// A different UUID in a partial restore does not establish a fresh database.
+async fn require_unused(tx: &impl GenericClient) -> Result<()> {
+    let used: bool = db::query_one(
+        tx,
+        "SELECT EXISTS(SELECT 1 FROM hub_meta WHERE k='route_signer_initialized')
+            OR EXISTS(SELECT 1 FROM route_signing)
+            OR EXISTS(SELECT 1 FROM route_public_keys)
+            OR EXISTS(SELECT 1 FROM messages WHERE copy_envelope IS NOT NULL)
+            OR EXISTS(SELECT 1 FROM cancelled_messages WHERE route_facts IS NOT NULL)",
+        &[],
+    )
+    .await?
+    .get(0);
+    ensure!(
+        !used,
+        "missing route signing state, restore the original signer and history"
+    );
     Ok(())
 }
 
-#[cfg(feature = "copy-test")]
+/// Bind one database to the UUID and original public key, independently
+/// of the key tables. A later endorsed rotation keeps the same root.
+async fn bind_root(tx: &impl GenericClient, id: &str, root: &[u8]) -> Result<()> {
+    let marker =
+        serde_json::json!({"hub_id":id,"root":orgtree_mailhub_routing::wire::sha256(root)});
+    db::execute(
+        tx,
+        "INSERT INTO hub_meta(k,v) VALUES('route_signer_initialized',$1)
+        ON CONFLICT (k) DO NOTHING",
+        &[&marker],
+    )
+    .await?;
+    ensure!(
+        db::query_opt(
+            tx,
+            "SELECT 1 FROM hub_meta WHERE k='route_signer_initialized'
+        AND v=$1 FOR SHARE",
+            &[&marker]
+        )
+        .await?
+        .is_some(),
+        "route signing identity mismatch"
+    );
+    Ok(())
+}
+
+/// Run inside migration 33, before committing the version. Only the original
+/// version-1 signer existed in older schemas. Never generate a missing seed.
+pub(crate) async fn backfill(tx: &impl GenericClient) -> Result<()> {
+    let Some(row) =
+        db::query_opt(tx, "SELECT hub_id, seed FROM route_signing FOR UPDATE", &[]).await?
+    else {
+        return require_unused(tx).await;
+    };
+    let id: &str = row.try_get(0)?;
+    ensure!(
+        uuid::Uuid::parse_str(id)?.to_string() == id,
+        "invalid signing identity"
+    );
+    db::query_one(
+        tx,
+        "SELECT 1 FROM hub_meta WHERE k='hub_id' AND v=to_jsonb($1::text) FOR UPDATE",
+        &[&id],
+    )
+    .await?;
+    let key = decode(row.try_get(1)?)?;
+    if db::query_opt(tx, "SELECT 1 FROM route_public_keys LIMIT 1", &[])
+        .await?
+        .is_none()
+    {
+        // An existing marker means the old version alone cannot prove that
+        // historical public entries were never present.
+        ensure!(
+            db::query_opt(
+                tx,
+                "SELECT 1 FROM hub_meta WHERE k='route_signer_initialized'",
+                &[]
+            )
+            .await?
+            .is_none(),
+            "missing retained route history"
+        );
+        first(tx, id, &key).await?;
+    }
+    // A schema replay over an intact store never rewinds history.
+    let (stored, keys) = public::snapshot(tx).await?;
+    ensure!(
+        stored == id
+            && keys
+                .last()
+                .is_some_and(|entry| entry.key == key.verifying_key()),
+        "signing history mismatch"
+    );
+    bind_root(tx, id, keys[0].key.as_bytes()).await
+}
+
 pub(crate) mod public {
     use super::*;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -55,6 +129,7 @@ pub(crate) mod public {
     pub(crate) struct Entry {
         pub version: String,
         pub key: VerifyingKey,
+        #[cfg_attr(not(feature = "copy-test"), allow(dead_code))]
         pub wire: Value,
     }
 
@@ -144,16 +219,7 @@ pub(crate) async fn signer(db: &db::Db, id: &str) -> Result<SignerState> {
     {
         Some(row) => decode(row.try_get(0)?)?,
         None => {
-            ensure!(
-                db::query_opt(
-                    &tx,
-                    "SELECT 1 FROM route_public_keys WHERE hub_id=$1 LIMIT 1",
-                    &[&id]
-                )
-                .await?
-                .is_none(),
-                "missing signing state"
-            );
+            require_unused(&tx).await?;
             let mut seed = [0; 32];
             getrandom::getrandom(&mut seed)
                 .map_err(|_| anyhow::anyhow!("route key unavailable"))?;
@@ -176,6 +242,7 @@ pub(crate) async fn signer(db: &db::Db, id: &str) -> Result<SignerState> {
         stored == id && current.key == key.verifying_key(),
         "signing history mismatch"
     );
+    bind_root(&tx, id, keys[0].key.as_bytes()).await?;
     let version = current.version.clone();
     let history = keys.into_iter().map(|e| e.wire).collect();
     tx.commit().await?;
