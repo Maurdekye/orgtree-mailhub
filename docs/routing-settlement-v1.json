@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "allowed_ids": ["m1", "a.b-0_~", "...", ".a", "a."],
+  "rejected_ids": ["", ".", "..", "%2e", "%2E%2E", "a/b", "a\\b", "a?b", "a#b", "a b", "a\u0000b", "é"],
+  "cases": [
+    {"name":"single accepted", "sealed":["A"], "generation":1, "op":"send", "target":"B", "next":2, "expected":"copy_conflict"},
+    {"name":"no retry", "sealed":["A"], "generation":1, "op":"send", "target":"A", "next":2, "expected":"copy_conflict"},
+    {"name":"no reopen", "sealed":["A"], "generation":1, "op":"publish", "facts":["A"], "settled":false, "next":2, "expected":"copy_conflict"},
+    {"name":"no extra holder", "sealed":["A"], "generation":1, "op":"publish", "facts":["A","B"], "settled":true, "next":2, "expected":"copy_conflict"},
+    {"name":"no lost holder", "sealed":["A","B"], "generation":1, "op":"publish", "facts":["B"], "settled":true, "next":2, "expected":"copy_conflict"},
+    {"name":"unresolved leg", "generation":1, "op":"publish", "facts":["A"], "unresolved":true, "settled":true, "next":1, "expected":"unresolved"},
+    {"name":"settle both", "generation":1, "op":"publish", "facts":["A","B"], "settled":true, "next":1, "expected":"ok"},
+    {"name":"later unsend", "sealed":["A"], "generation":1, "op":"publish", "facts":["A"], "settled":true, "outcomes":{"A":"cancelled"}, "next":2, "expected":"ok"},
+    {"name":"partial unsend", "sealed":["A","B"], "generation":1, "op":"publish", "facts":["B","A"], "settled":true, "outcomes":{"A":"cancelled","B":"refused"}, "next":2, "expected":"ok"},
+    {"name":"stale", "sealed":["A"], "generation":2, "op":"publish", "facts":["A"], "settled":true, "next":1, "expected":"stale_generation"}
+  ]
+}

@@ -207,6 +207,14 @@ by the originating installation. Reserve all targets before dispatch. Use
 the existing client-supplied `id` and original `sent_at` (both required here)
 and one immutable logical envelope across attempts. The following is symbolic.
 
+For v1 copies require a nonempty ID of at most 128 ASCII bytes drawn from
+`A-Z a-z 0-9 - . _ ~`, excluding exactly `.` and `..`. Use the identical
+literal segment on GET and POST routes. Reject invalid copy IDs with 422
+`invalid_copy` before storing or dispatching. Never trim, normalize, escape
+twice or substitute another ID on retry. Generate safe IDs at creation.
+Ordinary v2 mail retains its existing ID rules. Never construct a routes
+URL for an unsafe legacy ID, including during reset reconciliation.
+
 ```json
 {"copy":{"v":1,"from_owner":"S","to_owner":"R","conversation":"main",
  "content_digest":"digest","generation":"1","intended_legs":2,
@@ -361,7 +369,7 @@ times to each holder's operator.
 
 For an original single-leg plan with no uncertain siblings commit
 `settled:true` immediately. Otherwise use sender-authenticated
-`POST /api/messages/{id}/routes` (percent-encoded ID), body equal to the
+`POST /api/messages/{id}/routes` (literal safe ID from section 4), body equal to the
 inner route_facts object above. Return `{"route_facts":...}` after merging.
 Send the full known set to each accepted holder after each new fact and after
 reconnect. Scope to an existing matching copy and serialize with cancellation.
@@ -370,14 +378,33 @@ Reject unavailable messages with 404, mismatched tuples with 409
 verified facts prove acceptance. Keep third-party reports separate until
 verified. Never replace a local fact with one carried by a peer. Merge by
 hub UUID. Stale generations cannot remove facts or settle a newer plan.
-Only the originating sender publishes settlement after all attempts resolve.
-A newer generation may reopen settlement while reconciling new work. Within
-one generation settlement is sticky. An optional `outcomes` member inside
+Only the originating installation can settle. Atomically freeze dispatch
+and seal the complete set of accepted hubs in durable outbox state before
+publishing settlement. Every attempt must be resolved, including any
+in-flight or ambiguous result. A queued obligation must have completed or
+been withdrawn before dispatch. Unresolved attempts forbid settlement.
+An accepted single-leg send seals immediately, including if its response
+is lost. Until its status is known, reconcile only that exact attempt.
+
+The seal is permanent for this message ID across **all** generations.
+No sender may add, retry or replan a send leg after settlement. An identical
+replay already in transit may retrieve an existing acceptance without
+creating work. A hub with a seal rejects an attempted reopen, a changed
+set of holder UUIDs or a changed immutable fact with 409 `copy_conflict`,
+even at a higher generation. A previously uninvolved hub cannot infer a
+remote seal. Enforce it in the originating outbox as well. Keep the sealed
+facts through cancellation, including on a second sender device. Metadata
+replay and newer cancellation generations retain `settled:true` and the
+same facts. They can change only per-holder outcomes. Never claim full
+unsend from an unresolved manifest. See [transition vectors](routing-settlement-v1.json).
+
+An optional `outcomes` member inside
 route_facts (including POST, GET, envelopes and news) is an array of
 `{"hub_id":"UUID","state":"pending"}` for known facts only. Per hub the
 sender reports pending, then cancelled or refused. Terminal results cannot
 be reversed by delayed pending updates. A later explicit attempt after
-refusal needs a new generation. Cancellation is final. Conflicting terminal
+refusal needs a new cancellation generation, never a renewed send.
+Cancellation is final. Conflicting terminal
 reports for a generation give 409 `copy_conflict`. Never override local
 evidence with a report. Reject stale writes with 409 `stale_generation`.
 Identical updates succeed without new news.
@@ -419,7 +446,7 @@ A metadata change alone never materializes a message or generates an alert.
 * Commit one outbox obligation per target and immutable ID before parallel
   bounded I/O. A timeout is uncertain. Reconcile that holder with the same
   ID before replanning. Keep earlier successful copies. Retry unsatisfied
-  work independently. Never replan a settled message against new devices.
+  work independently before settlement. A settled ID can never send again.
 * Validate both owners, logical conversation, ID and digest before merging.
   Isolate mismatches. Keep one local ordering anchor, unread, body and alert,
   independent holder locators, per-hub timestamps, receipts and cursors.
