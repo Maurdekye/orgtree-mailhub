@@ -131,9 +131,15 @@ impl SyncSession {
         }
 
         let auth = self.client.auth()?;
-        let legacy_wait = self.config.wait_secs;
         let extra = exchange.map(|e| e.sync(&auth, self.config.slug.as_deref(), &caps))
             .unwrap_or_default();
+        let legacy_wait = if exchange.is_some_and(|e| e.suspends(&auth)
+            && e.is_viewer(&auth, self.config.slug.as_deref())) {
+            body.insert("wait".into(), json!(0));
+            0
+        } else {
+            self.config.wait_secs
+        };
         let mut extended = None;
         if !extra.is_empty() {
             let mut request = body.clone();

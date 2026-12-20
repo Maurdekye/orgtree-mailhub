@@ -219,6 +219,10 @@ pub struct SyncBatch {
     /// Browser push selection is independent of routing activity.
     #[serde(default, skip_serializing)]
     pub push_dedup: Option<crate::route_exchange::PrivatePage>,
+    /// Caller-managed route facts replay. Decode separately so malformed
+    /// optional metadata cannot invalidate an otherwise usable mail batch.
+    #[serde(default, skip_serializing)]
+    pub route_updates: Option<crate::route_exchange::PrivatePage>,
 }
 
 /// One pushed receipt row returned by `POST /api/poll`.
@@ -347,6 +351,9 @@ pub struct PollBatch {
     /// Browser push selection is independent of routing activity.
     #[serde(default, skip_serializing)]
     pub push_dedup: Option<crate::route_exchange::PrivatePage>,
+    /// Caller-managed per-slug replay, independent of mail delivery.
+    #[serde(default, skip_serializing)]
+    pub route_updates: Option<crate::route_exchange::PrivatePage>,
 }
 
 /// Response from `POST /api/ack`.

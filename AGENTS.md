@@ -1,5 +1,12 @@
 # Mail hub development invariants
 
+- 2026-12-20: Exchange is explicit per receive. Only send private fields
+  for the authenticated viewer. Consume a suspend response as ordinary mail.
+  Route updates have a separate caller-owned cursor. Persist it only after
+  reconciliation, including reset recovery. Keep optional metadata isolated
+  from mail batch decoding and out of logs and reserialized batches.
+  [verified: client/src/route_exchange.rs, client/tests/route_exchange.rs]
+
 - 2026-12-20: Optional direct routing v1, docs/multi-hub-v1.md.
   client/routing is a pure planner, re-exported by the client. Give it one authorized,
   epoch-consistent view and revalidate before dispatch. A pending search

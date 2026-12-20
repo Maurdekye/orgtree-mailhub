@@ -137,7 +137,14 @@ impl PollSession {
         };
 
         let extra = crate::route_exchange::poll(exchanges, &auth, &caps);
-        let wait = self.config.wait_secs;
+        // A final suspension must not park, even if we drop optional fields
+        // to fit the request or retry after validation failure.
+        let wait = if exchanges.iter().any(|e| e.suspends(&auth)) {
+            stream_map.insert("wait".into(), json!(0));
+            0
+        } else {
+            self.config.wait_secs
+        };
         let mut extended = None;
         if !extra.is_empty() {
             let mut stream = stream_map.clone();

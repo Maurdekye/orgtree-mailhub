@@ -48,8 +48,10 @@ pub struct Exchange<'a> {
     epoch: u64,
     safe: bool,
     advertising: Option<(&'a [u8; 16], NonZeroU64)>,
+    suspend: bool,
     routes: Option<Cursor<'a>>,
     push: Option<Cursor<'a>>,
+    updates: Option<&'a str>,
 }
 
 impl<'a> Exchange<'a> {
@@ -59,8 +61,10 @@ impl<'a> Exchange<'a> {
             epoch,
             safe: false,
             advertising: None,
+            suspend: false,
             routes: None,
             push: None,
+            updates: None,
         }
     }
     /// Promise receiver_dedup_v1 even without publishing any alias.
@@ -72,6 +76,22 @@ impl<'a> Exchange<'a> {
     pub fn advertise(mut self, nonce: &'a [u8; 16], generation: NonZeroU64) -> Self {
         self.safe = true;
         self.advertising = Some((nonce, generation));
+        self.suspend = false;
+        self
+    }
+    /// End this generation's live lease with a zero-wait receive. The caller
+    /// must still handle any returned mail. Use a higher generation to resume.
+    /// An unavailable extension leaves ordinary disconnect/expiry in force.
+    pub fn suspend(self, nonce: &'a [u8; 16], generation: NonZeroU64) -> Self {
+        let mut exchange = self.advertise(nonce, generation);
+        exchange.suspend = true;
+        exchange
+    }
+    /// Pass "" for recovery or the last *durably applied* cursor. The session
+    /// never commits this cursor itself. On reset reconcile retained messages
+    /// before saving the returned high water. Independent of presence.
+    pub fn route_updates(mut self, cursor: &'a str) -> Self {
+        self.updates = Some(cursor);
         self
     }
     pub fn routes(mut self, cursor: Cursor<'a>) -> Self {
@@ -81,6 +101,9 @@ impl<'a> Exchange<'a> {
     pub fn push(mut self, cursor: Cursor<'a>) -> Self {
         self.push = Some(cursor);
         self
+    }
+    pub(crate) fn suspends(&self, auth: &Auth) -> bool {
+        self.suspend && self.matches(auth)
     }
     fn matches(&self, auth: &Auth) -> bool {
         match auth {
@@ -99,6 +122,9 @@ impl<'a> Exchange<'a> {
                 let body = r.get_or_insert_with(|| json!({}));
                 body["advertise"] = json!(URL_SAFE_NO_PAD.encode(nonce));
                 body["generation"] = json!(generation.to_string());
+                if self.suspend {
+                    body["suspend"] = Value::Bool(true);
+                }
             }
             if let Some(body) = r {
                 fields.insert("routes".into(), body);
@@ -109,7 +135,16 @@ impl<'a> Exchange<'a> {
                 fields.insert("push_dedup".into(), request(self.epoch, c));
             }
         }
+        if caps.has("route_facts_v1") {
+            if let Some(cursor) = self.updates {
+                fields.insert("route_updates".into(), json!(cursor));
+            }
+        }
         fields
+    }
+
+    pub(crate) fn is_viewer(&self, auth: &Auth, slug: Option<&str>) -> bool {
+        self.matches(auth) && slug.or_else(|| auth.sole_slug()) == Some(self.viewer.slug())
     }
 
     pub(crate) fn sync(
@@ -118,7 +153,7 @@ impl<'a> Exchange<'a> {
         slug: Option<&str>,
         caps: &Capabilities,
     ) -> Map<String, Value> {
-        if !self.matches(auth) || slug.or_else(|| auth.sole_slug()) != Some(self.viewer.slug()) {
+        if !self.is_viewer(auth, slug) {
             return Map::new();
         }
         self.fields(caps)
