@@ -37,6 +37,9 @@ pub mod reactions;
 // Private routing primitives stay dormant until the authenticated exchange lands.
 #[allow(dead_code)]
 mod receiver_routes;
+mod route_history;
+#[cfg(feature = "copy-test")]
+pub mod route_inspection;
 pub mod server;
 pub mod sweep;
 pub mod threads;

@@ -625,6 +625,10 @@ mod unread;
 mod metadata;
 #[path = "copy_acceptance/local_outcomes.rs"]
 mod local_outcomes;
+#[path = "copy_acceptance/key_history.rs"]
+mod key_history;
+#[path = "copy_acceptance/key_listing.rs"]
+mod key_listing;
 
 /// Reconstruct schema 30 in a disposable database, then let ordinary hub
 /// startup migrate both live and already-cancelled signed direct copies.
@@ -649,6 +653,9 @@ async fn populated_schema_30_preserves_live_receipts_without_inventing_lost_ones
         "BEGIN;
         DROP TABLE route_update_log, route_update_heads;
         ALTER TABLE messages DROP COLUMN copy_plan;
+        DROP VIEW route_key_listing;
+        DROP TABLE route_public_keys;
+        DELETE FROM hub_meta WHERE k='route_signer_initialized';
         DROP INDEX messages_unread_membership;
         DROP TABLE unread_epochs;
         ALTER TABLE cancelled_messages DROP COLUMN route_facts;

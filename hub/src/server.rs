@@ -35,7 +35,7 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
     }
     let hub_id = crate::tokens::ensure_hub_id(&db).await.context("could not initialize hub_id")?;
     #[cfg(feature = "copy-test")]
-    let route_key = crate::api::copies::signing_key(&db, &hub_id).await?;
+    let route_key = crate::route_history::signer(&db, &hub_id).await?;
     let watch_stop = CancellationToken::new();
     let hub = Arc::new(Hub {
         cfg,

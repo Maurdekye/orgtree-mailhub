@@ -69,7 +69,7 @@ pub struct Hub {
     /// Stable non-secret hub identity UUID persisted in `hub_meta` (`hub_id`, v2.10.0).
     pub hub_id: String,
     #[cfg(feature = "copy-test")]
-    pub(crate) route_key: ed25519_dalek::SigningKey,
+    pub(crate) route_key: crate::route_history::SignerState,
     pub presence: Presence,
     pub(crate) routes: crate::receiver_routes::Table,
     /// the typing heartbeats of the last seconds (feature `typing`; memory

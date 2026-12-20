@@ -88,6 +88,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (30, "direct copy receipts", include_str!("../migrations/0030_copy_receipts.sql")),
     (31, "cancelled copy receipts", include_str!("../migrations/0031_cancelled_copy_facts.sql")),
     (32, "unread membership", include_str!("../migrations/0032_unread_snapshot.sql")),
+    (33, "public route key history", include_str!("../migrations/0033_route_public_keys.sql")),
     (34, "route metadata journal", include_str!("../migrations/0034_route_news.sql")),
 ];
 
@@ -139,10 +140,13 @@ impl Db {
     }
 
     pub fn new(cfg: &Config) -> Result<Db> {
-        let pg = Self::config_for(cfg)?;
+        Self::from_pg(Self::config_for(cfg)?, cfg.pool_size)
+    }
+
+    pub(crate) fn from_pg(pg: tokio_postgres::Config, pool_size: usize) -> Result<Db> {
         let mgr = Manager::from_config(pg, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
         let pool = Pool::builder(mgr)
-            .max_size(cfg.pool_size)
+            .max_size(pool_size)
             .runtime(deadpool_postgres::Runtime::Tokio1)
             .timeouts(Timeouts { wait: Some(Duration::from_secs(30)), create: Some(Duration::from_secs(10)), recycle: Some(Duration::from_secs(5)) })
             .build()
@@ -178,6 +182,9 @@ impl Db {
         let from = version;
         for (v, name, sql) in MIGRATIONS.iter().filter(|m| m.0 > from) {
             tx.batch_execute(sql).await.with_context(|| format!("schema migration {v} ({name}) failed"))?;
+            if *v == 33 {
+                crate::route_history::backfill(&tx).await?;
+            }
             tx.execute(
                 "INSERT INTO hub_meta (k, v) VALUES ('schema_version', to_jsonb($1::bigint))
                  ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
