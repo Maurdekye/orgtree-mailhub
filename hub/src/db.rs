@@ -59,6 +59,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (27, "feeds", include_str!("../migrations/0027_feeds.sql")),
     (28, "feed references", include_str!("../migrations/0028_feed_references.sql")),
     (29, "private push reachability", include_str!("../migrations/0029_receiver_routes.sql")),
+    (30, "direct copy receipts", include_str!("../migrations/0030_copy_receipts.sql")),
 ];
 
 /// Gives messages that have no change-log entry one (schema 3 does it for

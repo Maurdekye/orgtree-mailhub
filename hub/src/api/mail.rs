@@ -32,7 +32,7 @@ pub const POLL_CEILING: f64 = 55.0;
 pub const POLL_BATCH: i64 = 500;
 
 pub const ENVELOPE_COLS: &str = "n, id, from_slug, to_slug, body, kind, thread_id, sent_at, received_at, state, fetched_at, delivered_at, \
-                                 read_at, seen_at, attachments, reply_to, body_bytes, body_part, meta";
+                                 read_at, seen_at, attachments, reply_to, body_bytes, body_part, meta, copy_envelope";
 
 /// `seen_at` in an envelope (v2.8.0, feature `private_read`): when its
 /// addressee marked it read on its own devices only. Told only to that
@@ -58,6 +58,14 @@ pub fn thread_name(alias: &str) -> String {
 /// message in, when its row was selected with `thread_name` and it is in
 /// one. `thread_id` beside it stays what the sender wrote.
 pub fn put_thread(m: &mut serde_json::Map<String, Value>, r: &tokio_postgres::Row) {
+    put_thread_name(m, r);
+    #[cfg(feature = "copy-test")]
+    if let Some(Value::Object(fields)) = r.get::<_, Option<Value>>("copy_envelope") {
+        m.extend(fields);
+    }
+}
+
+pub(super) fn put_thread_name(m: &mut serde_json::Map<String, Value>, r: &tokio_postgres::Row) {
     if let Some(name) = r.try_get::<_, Option<String>>("thread_name").ok().flatten() {
         m.insert("thread".into(), json!(name));
     }
@@ -1314,16 +1322,19 @@ pub async fn send_named(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 /// new message reopens it when it is closed.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
-    let body = req.json_object().await?;
+    let body = req.object(true).await?;
     let to = py_strip(&str_field(&body, "to")).to_string();
     // the recipient this send names, for the request log line if the hub
     // refuses it (dispatch logs it with the refusal's detail; never the body)
     req.refusal_to = Some(to.clone());
-    let slugs = authed(hub, req).await?;
-    let frm = get_or(&body, "from").map(py_str).unwrap_or_else(|| slugs.first().cloned().unwrap_or_default());
-    if !slugs.contains(&frm) {
+    let callers = authed_callers(hub, req).await?;
+    let frm = get_or(&body, "from").map(py_str).unwrap_or_else(|| callers.first().map(|c| c.slug.clone()).unwrap_or_default());
+    let Some(_sender) = callers.iter().find(|c| c.slug == frm) else {
         return refuse(StatusCode::UNAUTHORIZED, "sender credentials required");
-    }
+    };
+    #[cfg(feature = "copy-test")]
+    let copy = super::copies::Request::parse(&body, named)?;
+    let copying = cfg!(feature = "copy-test") && body.contains_key("copy");
     // v2.7.0: the thread a named send goes into, checked before anything is
     // written
     let into_thread = if named {
@@ -1387,7 +1398,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     if to.contains('\0') {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("no org registered as {}", py_repr_str(&to)));
     }
-    if into_thread.is_some() && frm != to {
+    if (into_thread.is_some() || copying) && frm != to {
         let both: &[&str] = &[frm.as_str(), to.as_str()];
         let rows = db::query(&tx, "SELECT slug FROM identities WHERE slug = ANY($1) ORDER BY slug FOR UPDATE", &[&both]).await?;
         if !rows.iter().any(|r| r.get::<_, String>(0) == frm) {
@@ -1509,7 +1520,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         (true, Some(Value::Null)) | (_, None) | (false, _) => None,
         (true, Some(_)) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
     };
-    let prior = db::query_opt(&tx, "SELECT from_slug, to_slug, thread_n FROM messages WHERE id = $1", &[&mid]).await?;
+    let prior = db::query_opt(&tx, "SELECT from_slug, to_slug, thread_n, copy_envelope FROM messages WHERE id = $1", &[&mid]).await?;
     let known = prior.as_ref().is_some_and(|r| {
         r.get::<_, String>(0) == frm
             && r.get::<_, String>(1) == to
@@ -1529,6 +1540,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         if let Some(body) = crate::lockdown::refusal(&tx, &frm, &to).await? {
             return Err(ApiError::Body(StatusCode::FORBIDDEN, body));
         }
+        #[cfg(feature = "copy-test")]
+        if copying && named && thread_ref.as_deref() != thread_n.map(crate::threads::id_of).as_deref() {
+            return Err(super::copies::conflict("thread_changed"));
+        }
         // v2.7.0: a thread that does not exist is refused, so a typing
         // mistake never starts a conversation
         if let (Some(name), None) = (&into_thread, &thread) {
@@ -1541,6 +1556,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             }
         }
         if taken {
+            #[cfg(feature = "copy-test")]
+            if copying || prior.as_ref().is_some_and(|r| r.get::<_, Option<Value>>(3).is_some()) {
+                return Err(super::copies::conflict("copy_conflict"));
+            }
             return refuse(StatusCode::CONFLICT, "this message id is already used by another message");
         }
         // v2.9.0 (`cancel_send`): a late send retry never resurrects a cancelled message
@@ -1563,19 +1582,38 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             ));
         }
     }
+    #[cfg(feature = "copy-test")]
+    let envelope = {
+        if let Some(request) = &copy {
+            request.verify(&tx, _sender, &to, thread_n).await?;
+        }
+        if known {
+            super::copies::replay(copy.as_ref(), prior.as_ref().and_then(|r| r.get(3)))?
+        } else {
+            copy.as_ref().map(|request| request.receipt(hub, received)).transpose()?
+        }
+    };
+    #[cfg(not(feature = "copy-test"))]
+    let envelope: Option<Value> = None;
     let inserted = if known {
         None
     } else {
         db::query_opt(
             &tx,
             "INSERT INTO messages (id, from_slug, to_slug, body, kind, thread_id, sent_at, received_at, attachments, reply_to,
-                                   body_bytes, body_part, meta, thread_n)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (id) DO NOTHING RETURNING n",
-            &[&mid, &frm, &to, &text, &kind, &thread_id, &sent_at, &received, &Value::Array(metas), &reply_to, &body_bytes, &body_part, &meta, &thread_n],
+                                   body_bytes, body_part, meta, thread_n, copy_envelope)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) ON CONFLICT (id) DO NOTHING RETURNING n",
+            &[&mid, &frm, &to, &text, &kind, &thread_id, &sent_at, &received, &Value::Array(metas), &reply_to, &body_bytes, &body_part, &meta, &thread_n, &envelope],
         )
         .await?
     };
     let fresh = inserted.is_some();
+    // A concurrent different pair can win the unique ID after our lookup.
+    // Never acknowledge its row or hand out an uncommitted fact.
+    #[cfg(feature = "copy-test")]
+    if !fresh && !known {
+        return Err(super::copies::conflict("copy_conflict"));
+    }
     let mut reopened = false;
     let mut translating = false;
     let received = if let Some(row) = inserted {
@@ -1644,7 +1682,11 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     if translating {
         hub.translate.wake.notify_one();
     }
-    ok(json!({ "id": mid, "received_at": clock::iso(received), "duplicate": !fresh }))
+    let mut result = json!({ "id": mid, "received_at": clock::iso(received), "duplicate": !fresh });
+    if let Some(Value::Object(fields)) = envelope {
+        result.as_object_mut().unwrap().extend(fields);
+    }
+    ok(result)
 }
 
 /// Any non-invisible address sent a message at `at`: monotonically advance

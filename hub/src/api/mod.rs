@@ -7,6 +7,8 @@
 //! differs by its trailing slash.
 
 pub mod blocks;
+#[cfg(feature = "copy-test")]
+pub(crate) mod copies;
 pub mod feeds;
 pub mod lockdown;
 pub mod files;
@@ -59,6 +61,8 @@ pub struct Hub {
     pub db: Db,
     /// Stable non-secret hub identity UUID persisted in `hub_meta` (`hub_id`, v2.10.0).
     pub hub_id: String,
+    #[cfg(feature = "copy-test")]
+    pub(crate) route_key: ed25519_dalek::SigningKey,
     pub presence: Presence,
     pub(crate) routes: crate::receiver_routes::Table,
     /// the typing heartbeats of the last seconds (feature `typing`; memory
@@ -272,10 +276,20 @@ impl Req {
     /// `await request.json()` where the handler then calls `.get` on it:
     /// anything but a JSON object is the 500 v1 answered.
     pub async fn json_object(&mut self) -> ApiResult<Map<String, Value>> {
+        self.object(false).await
+    }
+
+    async fn object(&mut self, _send: bool) -> ApiResult<Map<String, Value>> {
         let body = std::mem::take(&mut self.body);
         let bytes = read_limited(body, MAX_JSON_BODY).await?;
         match serde_json::from_slice::<Value>(&bytes) {
-            Ok(Value::Object(o)) => Ok(o),
+            Ok(Value::Object(o)) => {
+                #[cfg(feature = "copy-test")]
+                if _send && o.contains_key("copy") {
+                    copies::validate_raw(&bytes)?;
+                }
+                Ok(o)
+            },
             Ok(_) => Err(ApiError::Internal(anyhow::anyhow!("request body is JSON but not an object"))),
             Err(e) => Err(ApiError::Internal(anyhow::anyhow!("request body is not JSON: {e}"))),
         }

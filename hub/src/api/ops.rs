@@ -63,6 +63,8 @@ pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     });
     let on_door = req.on_door;
     if !redacted {
+        #[cfg(feature = "copy-test")]
+        super::copies::health(hub, &mut health);
         let c = hub.db.get().await?;
         let row = db::query_one(
             &c,
@@ -247,7 +249,7 @@ pub async fn ui_messages(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .iter()
         .map(|m| {
             let mut e = envelope(m);
-            super::mail::put_thread(&mut e, m);
+            super::mail::put_thread_name(&mut e, m);
             e.insert("state".into(), json!(m.get::<_, String>("state")));
             e.insert("delivered_at".into(), json!(m.get::<_, Option<String>>("delivered_at")));
             e.insert("read_at".into(), json!(m.get::<_, Option<String>>("read_at")));
