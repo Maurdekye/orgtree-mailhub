@@ -132,19 +132,33 @@ impl TestPg {
         ));
         let bin = root.join("bin");
         let password = std::fs::read_to_string(root.join("template").join("password.txt")).expect("template/password.txt");
-        let runs = root.join("runs");
-        // runs a killed test left behind (their server died with the job);
-        // a live process's runs are left alone: tests run side by side
-        if let Ok(rd) = std::fs::read_dir(&runs) {
-            for e in rd.flatten() {
-                let pid = e.file_name().to_str().and_then(|n| n.split('-').next()?.parse::<u32>().ok());
-                if pid.is_some_and(alive) {
-                    continue;
+        let run_dir = if let Some(mode) = std::env::var_os("HUB_TEST_PG_ISOLATED") {
+            // Boolean only. Never accept a caller-supplied path, enumerate
+            // stale runs or reuse any directory, even on a UUID collision.
+            assert_eq!(mode, "1", "HUB_TEST_PG_ISOLATED must be 1 or unset");
+            let root = root.canonicalize().expect("canonical test root");
+            let dir = root.join(format!("isolated-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir(&dir).expect("exclusive test directory");
+            let resolved = dir.canonicalize().expect("canonical test directory");
+            assert_eq!(resolved.parent(), Some(root.as_path()));
+            assert_eq!(resolved, dir);
+            assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+            dir
+        } else {
+            let runs = root.join("runs");
+            // runs a killed test left behind (their server died with the job);
+            // a live process's runs are left alone: tests run side by side
+            if let Ok(rd) = std::fs::read_dir(&runs) {
+                for e in rd.flatten() {
+                    let pid = e.file_name().to_str().and_then(|n| n.split('-').next()?.parse::<u32>().ok());
+                    if pid.is_some_and(alive) {
+                        continue;
+                    }
+                    let _ = std::fs::remove_dir_all(e.path());
                 }
-                let _ = std::fs::remove_dir_all(e.path());
             }
-        }
-        let run_dir = runs.join(format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+            runs.join(format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()))
+        };
         trace(|| "pg: copying the template cluster".to_string());
         copy_dir(&root.join("template").join("data"), &run_dir.join("data")).expect("copy the template cluster");
         let port = free_port();
