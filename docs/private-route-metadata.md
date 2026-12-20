@@ -1,10 +1,17 @@
 # Private fixture for route metadata
 
-Use only disposable databases with the debug copy-test feature. Schema 34
-is reserved for this work. The isolated branch omits the separate key
-history migration at 33. Never reuse its database for a combined build.
-Test the combined migrations including 33 before persistent use. No capability
-is advertised.
+Use only disposable databases with the debug copy-test feature. This
+candidate applies public key history at 33 before the metadata journal at
+34. Never reuse databases from the earlier journal-only branch. Their
+version number skips 33. No capability is advertised.
+
+A populated 33 has signed live copies and may retain cancelled facts.
+Upgrade leaves the new journal empty. Recover these facts by message ID.
+The hub records changes made after upgrade in the journal. On startup
+a surviving journal head or signature pointer also proves prior use,
+even when the original messages and cancellation records have expired.
+If the signer is missing, restore the original signing state and history.
+A working public listing alone cannot establish signer recovery.
 
 ## Authority and replay
 

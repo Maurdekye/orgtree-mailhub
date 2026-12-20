@@ -220,6 +220,21 @@ pub(crate) async fn signer(db: &db::Db, id: &str) -> Result<SignerState> {
         Some(row) => decode(row.try_get(0)?)?,
         None => {
             require_unused(&tx).await?;
+            // Schema 33 backfill cannot query the schema 34 journal. Check
+            // it here, after all migrations and before generating anything.
+            // Its per-owner positions can outlive both mail and tombstones.
+            let recorded: bool = db::query_one(
+                &tx,
+                "SELECT EXISTS(SELECT 1 FROM route_update_heads)
+                     OR EXISTS(SELECT 1 FROM route_update_log)",
+                &[],
+            )
+            .await?
+            .get(0);
+            ensure!(
+                !recorded,
+                "route journal exists, restore the original signer and history"
+            );
             let mut seed = [0; 32];
             getrandom::getrandom(&mut seed)
                 .map_err(|_| anyhow::anyhow!("route key unavailable"))?;

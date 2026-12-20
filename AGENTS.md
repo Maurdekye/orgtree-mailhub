@@ -46,8 +46,11 @@
   [verified: hub/src/api/unread.rs, hub/src/{sweep,threads}.rs,
   hub/tests/copy_acceptance/unread.rs]
 
-- 2026-12-20: Private schema 34. Compose with schema 33 before persistent
-  use. Verify the sender against the local receipt under the cancellation
+- 2026-12-20: Private schema 34 follows 33 on disposable databases only.
+  Never reuse earlier schema 34 fixtures that skipped 33. Journal heads or
+  signature pointers preclude minting a missing signer even after expiry.
+  See hub/src/route_history.rs and hub/tests/copy_acceptance/composition.rs.
+  Verify the sender against the local receipt under the cancellation
   lock. Acquire journal heads last in owner order, only on change. Check
   current visibility and local signature again when dereferencing a journal
   entry. Keep the original send plan separate from outcome generations.
