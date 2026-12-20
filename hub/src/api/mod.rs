@@ -7,6 +7,8 @@
 //! differs by its trailing slash.
 
 mod retention;
+#[cfg(feature = "copy-test")]
+mod unread;
 pub mod blocks;
 #[cfg(feature = "copy-test")]
 pub(crate) mod copies;
@@ -367,6 +369,8 @@ enum Route {
     CancelMessage,
     #[cfg(feature = "copy-test")]
     MessageRoutes,
+    #[cfg(feature = "copy-test")]
+    UnreadMembership,
     MessageBody,
     DeleteConversation,
     UploadStart,
@@ -467,6 +471,8 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/presence" => (Busy, Method::POST),
         "/api/offline" => (Offline, Method::POST),
         "/api/status" => (Status, Method::POST),
+        #[cfg(feature = "copy-test")]
+        "/api/unread-membership" => (UnreadMembership, Method::POST),
         "/api/conversations" => (Conversations, Method::GET),
         "/api/directory" => (Directory, Method::GET),
         "/api/history" => (History, Method::GET),
@@ -712,6 +718,8 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
             let id = req.path.strip_prefix("/api/messages/").unwrap_or_default().to_string();
             history::delete_message(hub, req, &id).await
         }
+        #[cfg(feature = "copy-test")]
+        Route::UnreadMembership => unread::page(hub, req).await,
         #[cfg(feature = "copy-test")]
         Route::MessageRoutes => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/routes")).unwrap_or_default().to_string();

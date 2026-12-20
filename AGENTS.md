@@ -1,5 +1,13 @@
 # Mail hub development invariants
 
+- 2026-12-20: Schema 32 and the private copy-test unread membership
+  fixture. Recheck owners, thread and both watermarks in one read-only
+  snapshot on every page. Any unlogged change to unread membership must
+  advance unread_epochs for affected recipients in the same transaction.
+  Never mark custody or presence from a membership request. No advertisement.
+  [verified: hub/src/api/unread.rs, hub/src/{sweep,threads}.rs,
+  hub/tests/copy_acceptance/unread.rs]
+
 - 2026-12-20: Private receiver exchange fixtures use the debug-only
   route-test feature. Keep all capabilities off pending rollout. Live
   handles stay in memory. Schema 29 binds a separate 24 h proof to the

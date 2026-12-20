@@ -360,7 +360,13 @@ pub async fn owner_changed(tx: &impl GenericClient, slug: &str, fp: &str) -> Res
     // message order, as every writer of message rows takes them
     db::execute(
         tx,
-        "UPDATE messages SET thread_n = NULL WHERE n IN (SELECT n FROM messages WHERE thread_n = ANY($1) ORDER BY n FOR UPDATE)",
+        "WITH moved AS (
+            UPDATE messages SET thread_n = NULL WHERE n IN
+              (SELECT n FROM messages WHERE thread_n = ANY($1) ORDER BY n FOR UPDATE)
+            RETURNING to_slug)
+         INSERT INTO unread_epochs (slug,epoch)
+         SELECT DISTINCT to_slug, 1 FROM moved ORDER BY to_slug
+         ON CONFLICT (slug) DO UPDATE SET epoch = unread_epochs.epoch + 1",
         &[&ns],
     )
     .await?;

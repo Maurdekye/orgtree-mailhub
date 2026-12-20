@@ -211,6 +211,11 @@ struct Cursor {
     base: Option<i64>,
 }
 
+#[cfg(feature = "copy-test")]
+pub(super) fn membership_head(cursor: &Value) -> ApiResult<i64> {
+    Cursor::parse(Some(cursor)).map(|c| c.mail)
+}
+
 impl Cursor {
     fn parse(v: Option<&Value>) -> ApiResult<Cursor> {
         let bad = || refuse(StatusCode::UNPROCESSABLE_ENTITY, "cursor is not a sync cursor from this hub");

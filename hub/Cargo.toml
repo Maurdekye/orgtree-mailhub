@@ -9,7 +9,7 @@ description = "The orgtree mail hub: org-to-org mail across machines (Rust + Pos
 [features]
 # Private protocol fixtures only. Never advertised to deployed clients.
 route-test = []
-copy-test = ["route-test"]
+copy-test = ["route-test", "dep:aes-gcm"]
 # Only for isolated integration tests. Release builds reject this feature.
 push-test = []
 # Only for tests: a presence clock they can move forward (tests/busy.rs).
@@ -28,6 +28,7 @@ name = "orgtree-mailhub"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = { version = "0.10", optional = true }
 orgtree-mailhub-routing = { path = "../client/routing" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }

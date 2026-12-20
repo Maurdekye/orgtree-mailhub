@@ -91,7 +91,11 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
                     "WITH gone AS (
                         DELETE FROM messages WHERE n IN
                           (SELECT n FROM messages WHERE received_at < $1 ORDER BY received_at, n LIMIT {BATCH})
-                        RETURNING n),
+                        RETURNING n, to_slug),
+                     epochs AS (
+                        INSERT INTO unread_epochs (slug,epoch)
+                        SELECT DISTINCT to_slug, 1 FROM gone ORDER BY to_slug
+                        ON CONFLICT (slug) DO UPDATE SET epoch = unread_epochs.epoch + 1),
                      logs AS (DELETE FROM mailbox_log WHERE message_n IN (SELECT n FROM gone) AND deleted_id IS NULL),
                      rlogs AS (DELETE FROM reaction_log WHERE message_n IN (SELECT n FROM gone))
                      SELECT count(*) FROM gone"
