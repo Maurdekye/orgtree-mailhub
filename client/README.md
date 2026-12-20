@@ -12,6 +12,32 @@ Structured, zero-app-state Rust client library for the **Orgtree Mail hub** prot
 - Canonical wire protocol reference: [docs/protocol.md](../docs/protocol.md)
 - Runnable command-bot example: [examples/command_bot.rs](examples/command_bot.rs)
 
+## Optional attachment evidence for private direct copies
+
+`AttachmentMeta`, `UploadedAttachment` and `UploadStatus` expose
+`sha256: Option<String>`. Decode keeps only 64 lowercase hexadecimal digits.
+Missing, null and malformed extensions leave legacy mail usable and serialize
+without a hash. Resumable progress must also say `complete: true` and
+`offset == bytes`. A requested checksum, a successful upload alone and a
+partial checkpoint never supply the returned hash.
+
+For [direct copy v1](../docs/multi-hub-v1.md), use `file_digest()` to borrow
+the exact stored name, byte count and hub-reported SHA-256. Keep the local
+handle with its holder. Preserve order and repeated files by collecting
+`envelope.attachments.iter().map(AttachmentMeta::file_digest)` into
+`Option<Vec<_>>`. If any descriptor is missing, defer verification of the
+whole copy. Do not drop that entry, guess its name or borrow another hub's
+proof. Compare actual file bytes with these descriptors before use.
+
+Use `Envelope::body_sha256(None)` for inline text, including an empty body.
+If `body_bytes` is present, fetch the complete body from that same authorized
+holder with the application's size limit. Pass `Some(&full_bytes)` instead.
+A short preview, invalid UTF-8 or NUL cannot supply the body digest.
+The body upload handle remains local to the send request. There is no
+top-level body hash field. Check the canonical content digest against
+the independently authenticated fact, owners and conversation before joining
+copies. These helpers do not verify signatures, select routes or start I/O.
+
 ## Verification Commands
 
 ```bash

@@ -105,3 +105,87 @@ fn sync_and_poll_preserve_repeated_descriptors_and_body_length() {
     let p: PollBatch = serde_json::from_value(json!({"name":"hub","messages":[v]})).unwrap();
     assert_eq!(p.messages.as_slice(), std::slice::from_ref(m.as_ref()));
 }
+
+#[test]
+fn stored_names_and_complete_uploads_only() {
+    let mut v = json!({"id":"here","bytes":1,"sha256":X});
+    let unnamed: UploadedAttachment = serde_json::from_value(v.clone()).unwrap();
+    assert!(unnamed.file_digest().is_none());
+    for name in ["", "a\0b"] {
+        v["name"] = json!(name);
+        let file: AttachmentMeta = serde_json::from_value(v.clone()).unwrap();
+        assert!(file.file_digest().is_none());
+    }
+    v["name"] = json!("Stored Name");
+    let file: UploadedAttachment = serde_json::from_value(v.clone()).unwrap();
+    let f = file.file_digest().unwrap();
+    assert_eq!((f.name, f.bytes, f.sha256), ("Stored Name", 1, X));
+    v["offset"] = json!(1);
+    v["complete"] = json!(true);
+    let mut status: UploadStatus = serde_json::from_str(&v.to_string()).unwrap();
+    let f = status.file_digest().unwrap();
+    assert_eq!((f.name, f.bytes, f.sha256), ("Stored Name", 1, X));
+    status.complete = false;
+    assert!(status.file_digest().is_none());
+    v["bytes"] = json!(1u64 << 53);
+    let unsafe_size: AttachmentMeta = serde_json::from_value(v).unwrap();
+    assert!(unsafe_size.file_digest().is_none());
+}
+
+#[test]
+fn body_uses_full_utf8_bytes_or_defers() {
+    let mut m: Envelope = serde_json::from_value(envelope(json!([]))).unwrap();
+    assert_eq!(m.body_sha256(None).as_deref(), Some(EMPTY));
+    assert!(m.body_sha256(Some(b"x")).is_none());
+    m.body = "a\0b".into();
+    assert!(m.body_sha256(None).is_none());
+    m.body = "x".repeat(20000);
+    let text = format!("{}\u{1f600}z", "x".repeat(65535));
+    m.body_bytes = Some(65540);
+    assert!(m.body_sha256(None).is_none());
+    assert!(m.body_sha256(Some(m.body.as_bytes())).is_none());
+    assert_eq!(
+        m.body_sha256(Some(text.as_bytes())).unwrap(),
+        mailhub_client::routing::wire::sha256(text.as_bytes())
+    );
+    m.body_bytes = Some(1);
+    assert!(m.body_sha256(Some(&[0xff])).is_none());
+    assert!(m.body_sha256(Some(&[0])).is_none());
+}
+
+#[test]
+fn canonical_vector_is_independent_of_the_local_locator() {
+    use mailhub_client::routing::wire::Content;
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../docs/routing-wire-v1.json")).unwrap();
+    let input = &fixture["input"];
+    let file = &input[11][0];
+    for local in ["left", "right"] {
+        let mut raw =
+            envelope(json!([{"id":local,"name":file[0],"bytes":file[1],"sha256":file[2]}]));
+        raw["body"] = fixture["body"].clone();
+        let m: Envelope = serde_json::from_value(raw).unwrap();
+        let body = m.body_sha256(None).unwrap();
+        assert_eq!(body, input[10]);
+        let files = m
+            .attachments
+            .iter()
+            .map(AttachmentMeta::file_digest)
+            .collect::<Option<Vec<_>>>()
+            .unwrap();
+        let c = Content {
+            from_owner: input[1].as_str().unwrap(),
+            to_owner: input[2].as_str().unwrap(),
+            conversation: "main",
+            id: "m1",
+            kind: Some("message"),
+            sent_at: input[6].as_str().unwrap(),
+            thread_id: None,
+            reply_to: Some("m0"),
+            meta: &input[9],
+            body_sha256: &body,
+            files: &files,
+        };
+        assert_eq!(c.digest().unwrap(), fixture["content_digest"]);
+    }
+}

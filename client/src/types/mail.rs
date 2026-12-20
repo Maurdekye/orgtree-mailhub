@@ -63,6 +63,21 @@ pub struct AttachmentMeta {
     pub id: String,
     pub name: String,
     pub bytes: u64,
+    /// Optional hub-reported file hash. Legacy or malformed values are absent.
+    #[serde(
+        default,
+        deserialize_with = "super::transfers::optional_hash",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sha256: Option<String>,
+}
+
+impl AttachmentMeta {
+    /// Input to the signed content comparison. The locator stays hub-local.
+    /// A descriptor alone does not verify the signed fact or downloaded bytes.
+    pub fn file_digest(&self) -> Option<crate::routing::wire::FileDigest<'_>> {
+        super::transfers::descriptor(&self.name, self.bytes, self.sha256.as_deref())
+    }
 }
 
 /// Automatic translation metadata delivered to a message's recipient (Mail hub 2.4.0+).
@@ -117,6 +132,23 @@ pub struct Envelope {
     /// Forward-compatibility hook reserved for 2.9.0+ reactions.
     #[serde(default)]
     pub reactions: Option<Value>,
+}
+
+impl Envelope {
+    /// Hash the inline body or the full bytes fetched from this holder for
+    /// a preview. A length match alone cannot verify a signed message. Compare
+    /// the resulting content digest with the authenticated fact separately.
+    pub fn body_sha256(&self, fetched: Option<&[u8]>) -> Option<String> {
+        let bytes = match (self.body_bytes, fetched) {
+            (None, None) => self.body.as_bytes(),
+            (Some(n), Some(bytes)) if bytes.len() as u64 == n => bytes,
+            _ => return None,
+        };
+        if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+            return None;
+        }
+        Some(crate::routing::wire::sha256(bytes))
+    }
 }
 
 /// Request parameters for `POST /api/register`.
