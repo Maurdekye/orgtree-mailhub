@@ -1,5 +1,7 @@
 //! Direct acceptance only. No live network, feature advertisement or relay.
 #![cfg(feature = "copy-test")]
+#[path = "copy_acceptance/payload.rs"]
+mod payload;
 mod support;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
