@@ -759,7 +759,7 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
     let rows = db::query(
         &c,
         "SELECT m.n, m.from_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), COALESCE(t.body, m.body), m.attachments,
-                (SELECT th.thread FROM threads th WHERE th.n = m.thread_n)
+                (SELECT th.thread FROM threads th WHERE th.n = m.thread_n), m.copy_targets IS NOT NULL
            FROM messages m
            LEFT JOIN identities i ON i.slug = m.from_slug
            LEFT JOIN message_translations t ON t.message_n = m.n AND t.status = 'translated'
@@ -777,7 +777,7 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
             &c,
             "SELECT r.n, r.actor_slug, COALESCE(NULLIF(i.org_name, ''), i.username, ''), r.emoji,
                     COALESCE(t.body, m.body),
-                    (SELECT th.thread FROM threads th WHERE th.n = m.thread_n)
+                    (SELECT th.thread FROM threads th WHERE th.n = m.thread_n), m.copy_targets IS NOT NULL
                FROM message_reactions r
                JOIN messages m ON m.n = r.message_n
                LEFT JOIN identities i ON i.slug = r.actor_slug
@@ -834,8 +834,23 @@ async fn notification(hub: &Hub, wake: &Wake, web: &Web) -> anyhow::Result<Optio
             thread: r.get::<_, Option<String>>(5).filter(|_| web.threads),
         })
         .collect();
+    let mut payload = webpush::payload_combined(&notes, &rx_notes, &web.navigate, web.preview, unread);
+    if rows.iter().chain(&rx_rows).any(|r| r.get::<_, bool>(6)) {
+        // A hub-local count or reusable legacy tag would clobber alerts
+        // for copies announced elsewhere. Use an opaque tag per batch.
+        let mut v: Value = serde_json::from_str(&payload)?;
+        v.as_object_mut().unwrap().remove("app_badge");
+        v["notification"]["tag"] = json!(uuid::Uuid::new_v4().simple().to_string());
+        payload = v.to_string();
+        while payload.len() > webpush::PAYLOAD_MAX {
+            let body = v["notification"]["body"].as_str().unwrap_or_default();
+            anyhow::ensure!(!body.is_empty(), "notification too large");
+            v["notification"]["body"] = json!(body.chars().take(body.chars().count()/2).collect::<String>());
+            payload = v.to_string();
+        }
+    }
     Ok(Some((
-        webpush::payload_combined(&notes, &rx_notes, &web.navigate, web.preview, unread),
+        payload,
         Announced { message_n: newest_msg, reaction_n: newest_rx },
     )))
 }
@@ -1469,4 +1484,18 @@ mod tests {
             assert!(parse_allowlist(s).is_err(), "{s}");
         }
     }
+}
+
+/// Claim eligible test wakes and render them without contacting a provider.
+#[cfg(feature = "copy-test")]
+pub async fn fixture_payloads(hub: &Hub) -> anyhow::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for wake in claim(hub, 10, &[]).await? {
+        if let Some(web) = &wake.subscription.web {
+            if let Some((p, _)) = notification(hub, &wake, web).await? {
+                out.push(serde_json::from_str(&p)?);
+            }
+        }
+    }
+    Ok(out)
 }

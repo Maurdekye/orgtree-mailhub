@@ -287,19 +287,21 @@ async fn selector_assignments_are_scoped_hidden_and_frozen_on_replay() {
         packet["copy"]["push_selectors"] = json!({"to":[selected],"from":[]});
         packet
     };
+    let baseline_a = pending(&h, &a).await;
+    let baseline_b = pending(&h, &b).await;
     let hit = selector(&b);
     let miss = selector(&a);
     let r = post(&h, &a, "/api/send", make("first", &miss)).await;
     assert_eq!(r["route_facts"]["settled"], false);
     assert!(!r.to_string().contains(&miss));
-    assert_eq!(pending(&h, &b).await, 0);
+    assert_eq!(pending(&h, &b).await, baseline_b);
     assert_eq!(
         post(&h, &a, "/api/send", make("first", &hit)).await["duplicate"],
         true
     );
-    assert_eq!(pending(&h, &b).await, 0);
+    assert_eq!(pending(&h, &b).await, baseline_b);
     post(&h, &a, "/api/send", make("second", &hit)).await;
-    assert_eq!(pending(&h, &b).await, 1);
+    assert_eq!(pending(&h, &b).await, baseline_b + 1);
     post(
         &h,
         &b,
@@ -307,8 +309,27 @@ async fn selector_assignments_are_scoped_hidden_and_frozen_on_replay() {
         json!({"message_id":"second","emoji":"👍","op":"add"}),
     )
     .await;
-    assert_eq!(pending(&h, &a).await, 0);
+    assert_eq!(pending(&h, &a).await, baseline_a);
     let c = h.db.get().await.unwrap();
+    db::execute(
+        &c,
+        "UPDATE devices SET active_until=now()-interval '1 hour'",
+        &[],
+    )
+    .await
+    .unwrap();
+    db::execute(
+        &c,
+        "UPDATE device_push SET next_attempt=now(),preview=true WHERE slug=$1",
+        &[&b.0],
+    )
+    .await
+    .unwrap();
+    let notes = mailhub::push::fixture_payloads(&h).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["notification"]["body"], "clip");
+    assert!(notes[0].get("app_badge").is_none());
+    assert!(!notes[0].to_string().contains(&hit));
     db::execute(
         &c,
         "UPDATE device_push SET registration='changed',notified_until=999999 WHERE slug=$1",
@@ -317,9 +338,9 @@ async fn selector_assignments_are_scoped_hidden_and_frozen_on_replay() {
     .await
     .unwrap();
     post(&h, &a, "/api/send", make("third", &hit)).await;
-    assert_eq!(pending(&h, &b).await, 1);
+    assert_eq!(pending(&h, &b).await, baseline_b + 1);
     post(&h, &a, "/api/messages/first/cancel", json!({})).await;
-    assert_eq!(pending(&h, &b).await, 1);
+    assert_eq!(pending(&h, &b).await, baseline_b + 1);
     let poll = post(&h, &b, "/api/poll?wait=0", json!({})).await;
     assert!(!poll.to_string().contains(&hit));
     assert!(!poll.to_string().contains("copy_targets"));
