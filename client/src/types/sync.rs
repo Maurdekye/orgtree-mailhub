@@ -213,6 +213,12 @@ pub struct SyncBatch {
     /// Feed news when a feeds cursor was sent (2.11.0 `feeds`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeds: Option<FeedNews>,
+    /// Private observations, omitted on reserialization and redacted in Debug.
+    #[serde(default, skip_serializing)]
+    pub routes: Option<crate::route_exchange::PrivatePage>,
+    /// Browser push selection is independent of routing activity.
+    #[serde(default, skip_serializing)]
+    pub push_dedup: Option<crate::route_exchange::PrivatePage>,
 }
 
 /// One pushed receipt row returned by `POST /api/poll`.
@@ -335,6 +341,12 @@ pub struct PollBatch {
     /// Per-polling-slug feed news when feeds cursors were sent (2.11.0 `feeds`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeds: Option<BTreeMap<String, FeedNews>>,
+    /// Private observations, omitted on reserialization and redacted in Debug.
+    #[serde(default, skip_serializing)]
+    pub routes: Option<crate::route_exchange::PrivatePage>,
+    /// Browser push selection is independent of routing activity.
+    #[serde(default, skip_serializing)]
+    pub push_dedup: Option<crate::route_exchange::PrivatePage>,
 }
 
 /// Response from `POST /api/ack`.

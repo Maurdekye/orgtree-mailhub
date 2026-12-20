@@ -1522,16 +1522,15 @@ impl HubClient {
     }
 
     /// Execute one `POST /api/sync` call via `/api/stream` (or automatic HTTP long-poll fallback).
-    pub(crate) async fn sync_raw(&self, body: &Value, wait_secs: u64) -> Result<SyncBatch> {
+    pub(crate) async fn sync_raw(&self, body: &Value, wait_secs: u64, auth: &Auth) -> Result<SyncBatch> {
         self.run_cancellable(async {
-            let auth = self.auth()?;
             let auth_header = auth.header_value()?;
             let http_timeout = Duration::from_secs(wait_secs.saturating_add(30));
 
             let access_token = self.access_token();
             let raw = Box::pin(self.carrier.carry(
                 &self.address,
-                &auth,
+                auth,
                 access_token.as_ref(),
                 #[cfg(not(target_arch = "wasm32"))]
                 self.transport.tls_config(),
@@ -1577,16 +1576,16 @@ impl HubClient {
         http_body: Option<&Value>,
         wait_secs: u64,
         wants_client_kinds: bool,
+        auth: &Auth,
     ) -> Result<PollBatch> {
         self.run_cancellable(async {
-            let auth = self.auth()?;
             let auth_header = auth.header_value()?;
             let http_timeout = Duration::from_secs(wait_secs.saturating_add(30));
 
             let access_token = self.access_token();
             let raw = Box::pin(self.carrier.carry(
                 &self.address,
-                &auth,
+                auth,
                 access_token.as_ref(),
                 #[cfg(not(target_arch = "wasm32"))]
                 self.transport.tls_config(),

@@ -76,6 +76,15 @@ impl SyncSession {
     /// `batch.threads.as_ref().map(|t| &t.cursor)` and `batch.feeds.as_ref().map(|f| &f.cursor)`)
     /// AFTER processing the batch.
     pub async fn next_batch(&mut self) -> Result<SyncBatch> {
+        self.next_batch_with_routes(None).await
+    }
+
+    /// Request private hints on this receive only. Discard them if the
+    /// connection or account changed while the receive was in flight.
+    pub async fn next_batch_with_routes(
+        &mut self,
+        exchange: Option<&crate::route_exchange::Exchange<'_>>,
+    ) -> Result<SyncBatch> {
         let caps = self.client.require_feature("sync").await?;
         let mut body = Map::new();
         body.insert("device_id".into(), json!(self.config.device_id));
@@ -121,10 +130,29 @@ impl SyncSession {
             }
         }
 
-        let batch = self
-            .client
-            .sync_raw(&Value::Object(body), self.config.wait_secs)
-            .await?;
+        let auth = self.client.auth()?;
+        let legacy_wait = self.config.wait_secs;
+        let extra = exchange.map(|e| e.sync(&auth, self.config.slug.as_deref(), &caps))
+            .unwrap_or_default();
+        let mut extended = None;
+        if !extra.is_empty() {
+            let mut request = body.clone();
+            request.extend(extra);
+            request.insert("wait".into(), json!(legacy_wait.min(25)));
+            if crate::route_exchange::fits(&request, "sync") {
+                extended = Some(Value::Object(request));
+            }
+        }
+        let batch = if let Some(request) = extended {
+            match self.client.sync_raw(&request, legacy_wait.min(25), &auth).await {
+                Err(e) if crate::route_exchange::optional_rejection(&e) => {
+                    self.client.sync_raw(&Value::Object(body), legacy_wait, &auth).await?
+                }
+                result => result?,
+            }
+        } else {
+            self.client.sync_raw(&Value::Object(body), legacy_wait, &auth).await?
+        };
 
         self.cursor = Some(batch.cursor.clone());
         if let Some(tn) = &batch.threads {

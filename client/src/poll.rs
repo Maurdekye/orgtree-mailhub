@@ -71,6 +71,14 @@ impl PollSession {
 
     /// Wait for and return the next multiplexed [`PollBatch`], advancing per-slug thread cursors.
     pub async fn next_batch(&mut self) -> Result<PollBatch> {
+        self.next_batch_with_routes(&[]).await
+    }
+
+    /// Send private sections only for identities in this poll's credentials.
+    pub async fn next_batch_with_routes(
+        &mut self,
+        exchanges: &[crate::route_exchange::Exchange<'_>],
+    ) -> Result<PollBatch> {
         let caps = self.client.capabilities().await?;
         let auth = self.client.auth()?;
         let active_slugs: Vec<String> = auth.slugs().into_iter().map(str::to_string).collect();
@@ -128,15 +136,33 @@ impl PollSession {
             Some(Value::Object(http_map))
         };
 
-        let batch = self
-            .client
-            .poll_raw(
-                &Value::Object(stream_map),
-                http_body.as_ref(),
-                self.config.wait_secs,
-                caps.client_kinds,
-            )
-            .await?;
+        let extra = crate::route_exchange::poll(exchanges, &auth, &caps);
+        let wait = self.config.wait_secs;
+        let mut extended = None;
+        if !extra.is_empty() {
+            let mut stream = stream_map.clone();
+            stream.extend(extra.clone());
+            stream.insert("wait".into(), json!(wait.min(25)));
+            if crate::route_exchange::fits(&stream, "poll") {
+                let mut http = http_body.clone().unwrap_or_else(|| json!({}));
+                http.as_object_mut().unwrap().extend(extra);
+                extended = Some((Value::Object(stream), http));
+            }
+        }
+        let legacy = Value::Object(stream_map);
+        let ordinary = || self.client.poll_raw(
+            &legacy, http_body.as_ref(), wait, caps.client_kinds, &auth,
+        );
+        let batch = if let Some((stream, http)) = extended {
+            match self.client.poll_raw(
+                &stream, Some(&http), wait.min(25), caps.client_kinds, &auth,
+            ).await {
+                Err(e) if crate::route_exchange::optional_rejection(&e) => ordinary().await?,
+                result => result?,
+            }
+        } else {
+            ordinary().await?
+        };
 
         if let (Some(feeds_map), Some(cursors)) = (&batch.feeds, self.feeds_cursors.as_mut()) {
             for (slug, news) in feeds_map {

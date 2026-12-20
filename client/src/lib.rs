@@ -14,6 +14,7 @@ pub mod kind;
 #[cfg(all(feature = "mock-hub", not(target_arch = "wasm32")))]
 pub mod mock;
 pub mod poll;
+pub mod route_exchange;
 pub use orgtree_mailhub_routing as routing;
 pub mod rt;
 pub mod stream;
