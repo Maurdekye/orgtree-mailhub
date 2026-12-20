@@ -1,13 +1,5 @@
 # Mail hub development invariants
 
-- 2026-12-20: Schema 32 and the private copy-test unread membership
-  fixture. Recheck owners, thread and both watermarks in one read-only
-  snapshot on every page. Any unlogged change to unread membership must
-  advance unread_epochs for affected recipients in the same transaction.
-  Never mark custody or presence from a membership request. No advertisement.
-  [verified: hub/src/api/unread.rs, hub/src/{sweep,threads}.rs,
-  hub/tests/copy_acceptance/unread.rs]
-
 - 2026-12-20: Private receiver exchange fixtures use the debug-only
   route-test feature. Keep all capabilities off pending rollout. Live
   handles stay in memory. Schema 29 binds a separate 24 h proof to the
@@ -25,6 +17,14 @@
   never marks mail seen. Settlement, metadata news and advertisement stay off.
   [verified: hub/src/api/{copies,retention,history}.rs, hub/src/db.rs,
   hub/tests/copy_acceptance.rs, docs/multi-hub-v1.md §5]
+
+- 2026-12-20: Schema 32 and the private copy-test unread membership
+  fixture. Recheck owners, thread and both watermarks in one read-only
+  snapshot on every page. Any unlogged change to unread membership must
+  advance unread_epochs for affected recipients in the same transaction.
+  Never mark custody or presence from a membership request. No advertisement.
+  [verified: hub/src/api/unread.rs, hub/src/{sweep,threads}.rs,
+  hub/tests/copy_acceptance/unread.rs]
 
 - 2026-12-20: Direct routing v1 settlement permanently seals the facts for
   the ID. Later cancellation reports cannot open another send. On receive
