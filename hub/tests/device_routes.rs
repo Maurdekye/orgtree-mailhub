@@ -252,14 +252,21 @@ async fn parked_poll_observes_lease_then_block_without_mail() {
     let a = register(&h, "alice").await;
     let b = register(&h, "bob").await;
     let request = |route: Value, wait: u8| {
-        Call::new("POST", &format!("/api/poll?wait={wait}"))
-            .auth(pair(&a.0, &a.1))
-            .json(json!({"routes":{(&a.0):route}}))
+        Call::new(
+            "POST",
+            if wait == 0 {
+                "/api/poll?wait=0"
+            } else {
+                "/api/poll?wait=20"
+            },
+        )
+        .auth(pair(&a.0, &a.1))
+        .json(json!({"routes":{(&a.0):route}}))
     };
     let mut rev = request(want(), 0).send(&h).await.json()["routes"][&a.0]["rev"].clone();
     for first in [true, false] {
         let mut ask = want();
-        ask["rev"] = rev;
+        ask["rev"] = rev.clone();
         let future = request(ask, 20).send(&h);
         tokio::pin!(future);
         assert!(timeout(Duration::from_millis(100), &mut future)
