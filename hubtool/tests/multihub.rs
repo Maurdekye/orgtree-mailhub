@@ -49,12 +49,12 @@ impl Pair {
         ok(&hubtool(bin(), home.path(), a.url(), &["addhub", "bob", b.url()]).await, "addhub");
         let alice = Identity::generate("alice", None).unwrap();
         let mut clients = vec![];
+        let mut roster = vec![];
         for url in [a.url(), b.url()] {
             let c = HubClient::builder(url).unwrap().auth(Auth::Shared(alice.clone())).build().unwrap();
-            c.register(RegisterRequest::new("alice")).await.unwrap();
+            roster = c.register(RegisterRequest::new("alice")).await.unwrap().roster;
             clients.push(c);
         }
-        let roster = clients[0].roster().await.unwrap().roster;
         let bob_owner = roster.into_iter().find(|r| r.slug == bob).unwrap().picture_owner.unwrap();
         let (at_b, at_a) = (clients.pop().unwrap(), clients.pop().unwrap());
         Pair { home, a, b, alice, at_a, at_b, bob, bob_owner }
