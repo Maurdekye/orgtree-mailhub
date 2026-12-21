@@ -13,7 +13,9 @@ ALTER TABLE mailhub.identities
 DROP TRIGGER IF EXISTS identities_immutable_incarnation ON mailhub.identities;
 
 ALTER TABLE mailhub.identities
-    DROP CONSTRAINT IF EXISTS identities_account_incarnation_uuid4_chk;
+    DROP CONSTRAINT IF EXISTS identities_account_incarnation_uuid4_chk,
+    DROP CONSTRAINT IF EXISTS identities_account_incarnation_uidx,
+    ALTER COLUMN account_incarnation DROP DEFAULT;
 
 DROP INDEX IF EXISTS mailhub.identities_account_incarnation_uidx;
 
@@ -46,6 +48,10 @@ BEGIN
         RAISE EXCEPTION 'mailhub.identities.fingerprint is immutable'
             USING ERRCODE = '23001';
     END IF;
+    IF NEW.slug IS DISTINCT FROM OLD.slug THEN
+        RAISE EXCEPTION 'mailhub.identities.slug is immutable'
+            USING ERRCODE = '23001';
+    END IF;
     RETURN NEW;
 END;
 $$;
@@ -53,4 +59,9 @@ $$;
 CREATE TRIGGER identities_immutable_incarnation
     BEFORE UPDATE ON mailhub.identities
     FOR EACH ROW
+    WHEN (
+        NEW.account_incarnation IS DISTINCT FROM OLD.account_incarnation
+        OR NEW.fingerprint IS DISTINCT FROM OLD.fingerprint
+        OR NEW.slug IS DISTINCT FROM OLD.slug
+    )
     EXECUTE FUNCTION mailhub.guard_identities_incarnation();
