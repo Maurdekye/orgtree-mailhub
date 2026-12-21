@@ -31,6 +31,20 @@ use crate::clock;
 use crate::config::Config;
 use crate::db::{self, Db};
 
+// Dormant private diagnostic. No route or startup caller.
+#[cfg(all(
+    feature = "receiver-read",
+    not(any(
+        feature = "route-test",
+        feature = "copy-test",
+        feature = "push-test",
+        feature = "test-clock",
+        feature = "translate-test"
+    ))
+))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod discovery;
+
 pub const HEADER_NAME: &str = "x-hub-token";
 pub const WS_TOKEN_PROTO_PREFIX: &str = "orgtree-hub-token.";
 pub const NOTIFY_CHANNEL: &str = "mailhub_tokens";
