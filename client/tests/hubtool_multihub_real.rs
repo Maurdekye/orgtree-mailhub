@@ -61,7 +61,8 @@ async fn observe(c: &HubClient, alice: &Identity, bob_owner: &str, epoch: u64) -
     let clock = Instant::now();
     let now = || clock.elapsed().as_millis() as u64;
     let mut sync = c.sync_stream(SyncConfig::new("desk").wait_secs(0));
-    let end = Instant::now() + Duration::from_secs(30);
+    // Well under the 25 s a parked receive takes: a new listener must be seen at once.
+    let end = Instant::now() + Duration::from_secs(10);
     loop {
         let sent = now();
         let ask = Exchange::new(alice, epoch).duplicate_safe().routes(Cursor::Reset);
