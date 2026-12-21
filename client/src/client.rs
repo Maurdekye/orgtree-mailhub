@@ -553,9 +553,13 @@ impl HubClient {
                     });
                 }
             }
+            let mut body = Map::new();
+            if req.copy.is_some() {
+                let caps = self.capabilities().await?;
+                copies::insert(&mut body, req.copy.as_ref(), &caps, req.id.as_ref(), req.sent_at.as_deref(), "main".into())?;
+            }
             let header = self.auth_header()?;
             let id = req.id.unwrap_or_else(MessageId::random);
-            let mut body = Map::new();
             body.insert("id".into(), json!(id.as_str()));
             body.insert("to".into(), json!(req.to));
             if let Some(from) = req.from {
@@ -643,9 +647,16 @@ impl HubClient {
                 });
             }
 
+            let mut body = Map::new();
+            if req.copy.is_some() && req.thread_ref.is_none() {
+                return Err(Error::InvalidInput("message copy: a thread needs this hub's thread_ref".into()));
+            }
+            copies::insert(
+                &mut body, req.copy.as_ref(), &caps, req.id.as_ref(), req.sent_at.as_deref(),
+                format!("thread:{}", req.thread),
+            )?;
             let header = self.auth_header()?;
             let id = req.id.unwrap_or_else(MessageId::random);
-            let mut body = Map::new();
             body.insert("id".into(), json!(id.as_str()));
             body.insert("to".into(), json!(req.to));
             body.insert("thread_id".into(), json!(req.thread));
@@ -733,6 +744,63 @@ impl HubClient {
                 .header("X-Org-Auth", header)
                 .timeout(self.request_timeout);
             self.transport.execute_json(http).await
+        })
+        .await
+    }
+
+    fn message_routes_path(&self, id: &str, slug: Option<&str>) -> Result<String> {
+        if !crate::routing::wire::valid_route_id(id) {
+            return Err(Error::InvalidInput("this message id can't have route facts".into()));
+        }
+        let mut path = format!("/api/messages/{id}/routes");
+        if let Some(s) = slug {
+            let mut ser = form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("slug", s);
+            path.push('?');
+            path.push_str(&ser.finish());
+        }
+        Ok(path)
+    }
+
+    /// The hubs known to hold a copied message, for its sender or recipient
+    /// (`GET /api/messages/{id}/routes`, `route_facts_v1`).
+    pub async fn message_routes(&self, id: &str, slug: Option<&str>) -> Result<RouteFacts> {
+        self.run_cancellable(async {
+            let path = self.message_routes_path(id, slug)?;
+            self.require_feature("route_facts_v1").await?;
+            let http = self
+                .transport
+                .client()
+                .get(self.address.join(&path))
+                .header("X-Org-Auth", self.auth_header()?)
+                .timeout(self.request_timeout);
+            let r: copies::MessageRoutes = self.transport.execute_json(http).await?;
+            Ok(r.route_facts)
+        })
+        .await
+    }
+
+    /// Tell one accepted holder about the others (`POST /api/messages/{id}/routes`, sender
+    /// only, `route_facts_v1`). Build `facts` with [`RouteFacts::union`]. Returns what the
+    /// hub holds after merging.
+    pub async fn publish_message_routes(
+        &self,
+        id: &str,
+        slug: Option<&str>,
+        facts: &RouteFacts,
+    ) -> Result<RouteFacts> {
+        self.run_cancellable(async {
+            let path = self.message_routes_path(id, slug)?;
+            self.require_feature("route_facts_v1").await?;
+            let http = self
+                .transport
+                .client()
+                .post(self.address.join(&path))
+                .header("X-Org-Auth", self.auth_header()?)
+                .timeout(self.request_timeout)
+                .json(facts);
+            let r: copies::MessageRoutes = self.transport.execute_json(http).await?;
+            Ok(r.route_facts)
         })
         .await
     }

@@ -132,6 +132,18 @@ pub struct Envelope {
     /// Forward-compatibility hook reserved for 2.9.0+ reactions.
     #[serde(default)]
     pub reactions: Option<Value>,
+    /// On a copy: `main` or `thread:<name>` (docs/multi-hub-v1.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    /// On a copy in a thread: this hub's id of the thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_ref: Option<String>,
+    /// On a copy: the hash of the logical message, the same on every hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
+    /// On a copy: the hubs known to hold it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_facts: Option<super::RouteFacts>,
 }
 
 impl Envelope {
@@ -365,6 +377,8 @@ pub struct SendRequest {
     pub attachments: Vec<String>,
     pub reply_to: Option<String>,
     pub meta: Option<Value>,
+    /// Set with [`SendRequest::copy`].
+    pub copy: Option<super::CopyExtension>,
 }
 
 impl SendRequest {
@@ -381,6 +395,7 @@ impl SendRequest {
             attachments: Vec::new(),
             reply_to: None,
             meta: None,
+            copy: None,
         }
     }
 
@@ -397,6 +412,7 @@ impl SendRequest {
             attachments: Vec::new(),
             reply_to: None,
             meta: None,
+            copy: None,
         }
     }
 
@@ -457,6 +473,8 @@ pub struct ThreadSendRequest {
     pub attachments: Vec<String>,
     pub reply_to: Option<String>,
     pub meta: Option<Value>,
+    /// Set with [`ThreadSendRequest::copy`].
+    pub copy: Option<super::CopyExtension>,
 }
 
 impl ThreadSendRequest {
@@ -474,6 +492,7 @@ impl ThreadSendRequest {
             attachments: Vec::new(),
             reply_to: None,
             meta: None,
+            copy: None,
         }
     }
 
@@ -491,6 +510,7 @@ impl ThreadSendRequest {
             attachments: Vec::new(),
             reply_to: None,
             meta: None,
+            copy: None,
         }
     }
 
@@ -543,6 +563,18 @@ pub struct SendOutcome {
     pub received_at: String,
     #[serde(default)]
     pub duplicate: bool,
+    /// The rest is present for a copy ([`crate::CopyExtension`]) only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_ref: Option<String>,
+    /// This hub's own signed fact, or all it knows on a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_facts: Option<super::RouteFacts>,
 }
 
 /// Receipt state in `POST /api/receipts`.
