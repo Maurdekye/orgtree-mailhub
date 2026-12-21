@@ -106,6 +106,11 @@ pub(super) fn classify(
     if !super::retention::matches_envelope(&env, fact, r.get("thread_n"), r.get("thread_id"), &r.get("attachments")) {
         return (Projection::Unavailable, None);
     }
+    // Its thread is gone, so it reads as the plain main mail it now is. The
+    // signed extension would name a thread this hub no longer has.
+    if super::retention::refiled(&env, r.get("thread_n"), r.get("thread_id")) {
+        return (Projection::Visible, None);
+    }
     (Projection::Visible, Some(env))
 }
 

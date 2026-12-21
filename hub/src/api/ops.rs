@@ -137,7 +137,16 @@ fn features(hub: &Hub) -> Vec<&'static str> {
 }
 
 /// Multi-hub delivery (docs/multi-hub-v1.md), told only while it is served.
-const MULTIHUB_FEATURES: &[&str] = &["device_routes_v1", "message_copies_v1", "route_facts_v1", "push_ids_v1"];
+/// `retained_copy_reads_v1` and `unread_membership_v1` promise a party the
+/// verified reads of its own accepted copies (docs/receiver-read.md).
+const MULTIHUB_FEATURES: &[&str] = &[
+    "device_routes_v1",
+    "message_copies_v1",
+    "route_facts_v1",
+    "push_ids_v1",
+    "retained_copy_reads_v1",
+    "unread_membership_v1",
+];
 
 /// The protocol additions this hub serves (docs/v2-additions.md), so a
 /// client can tell what a hub supports without probing routes.

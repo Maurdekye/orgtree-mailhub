@@ -387,10 +387,10 @@ mod identity {
         assert!(m.to_string().contains(&sha256(b"x")));
         let next = replace(&h, &b).await;
         let visible = get(&h, &next, &path).await.json();
-        assert!(visible.to_string().contains("mainfile"));
-        assert!(
-            !visible.to_string().contains("sha256") && !visible.to_string().contains("route_facts")
-        );
+        // A copy belongs to the owner it was signed for, not to the address.
+        for hidden in ["mainfile", "namedfile", "sha256", "route_facts"] {
+            assert!(!visible.to_string().contains(hidden), "{hidden}: {visible}");
+        }
         assert_eq!(
             get(&h, &next, &format!("/api/attachments/{}", id(&data)))
                 .await

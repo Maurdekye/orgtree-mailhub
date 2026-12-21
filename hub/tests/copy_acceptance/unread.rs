@@ -190,6 +190,17 @@ async fn same_name_replacement_cannot_reclassify_signed_unread() {
     .await;
     assert_ne!(fresh["thread"]["id"], old);
     assert_status(&h, &b, &q, 409).await;
+    // The recipient still reads that mail, as main mail. One contact's new
+    // registration must never stop the recipient's whole sync or history.
+    let sync = post(&h, &b, "/api/sync", json!({"device_id":"late","wait":0})).await;
+    let hist = Call::new("GET", &format!("/api/history?with={}", a.0))
+        .auth(pair(&b.0, &b.1)).send(&h).await;
+    assert_eq!(hist.code(), 200, "{}", hist.text());
+    for v in [&sync, &hist.json()] {
+        let v = v.to_string();
+        assert!(v.contains("msg_b") && v.contains("msg_c"), "{v}");
+        assert!(!v.contains("route_facts") && !v.contains("thread_ref"), "{v}");
+    }
     let mut newq = request(&h, &replacement, &b).await;
     assert_status(&h, &b, &newq, 409).await;
     newq["thread"] = json!("review");

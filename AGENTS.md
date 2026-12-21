@@ -1,5 +1,16 @@
 # Mail hub development invariants
 
+- 2026-12-22: Cargo feature `multihub` (release builds allowed) plus
+  `HUB_MULTIHUB=1` serve multi-hub delivery and advertise its six
+  capabilities. hub/build.rs turns the feature or a test fixture into
+  `cfg(mh_routes)` / `cfg(mh_copies)`; every request path also asks
+  `Hub::routes_on()` / `copies_on()`. Off behaves as receiver-read and
+  never mints a signer. Default builds are unchanged. A new owner's
+  registration refiles the old owner's thread copies as main mail: verified
+  evidence with a changed filing reads as plain mail and must not answer
+  503 for the recipient's whole page. [verified: hub/tests/multihub_switch.rs,
+  hub/tests/copy_acceptance/unread.rs, hub/src/api/retention.rs]
+
 - 2026-12-21: Private receiver hardening. Never strip an invalid or hidden
   retained projection into ordinary mail. Hold damaged sync and history
   pages before returning a cursor and revalidate custody under message

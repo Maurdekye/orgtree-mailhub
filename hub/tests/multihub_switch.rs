@@ -7,7 +7,7 @@ use std::sync::Arc;
 use support::feeds::*;
 use support::*;
 
-const CAPS: [&str; 4] = ["device_routes_v1", "message_copies_v1", "push_ids_v1", "route_facts_v1"];
+const CAPS: [&str; 6] = ["device_routes_v1", "message_copies_v1", "push_ids_v1", "retained_copy_reads_v1", "route_facts_v1", "unread_membership_v1"];
 
 async fn caps(h: &Arc<Hub>) -> Vec<String> {
     let v = Call::new("GET", "/healthz").send(h).await.json();

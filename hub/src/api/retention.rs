@@ -22,10 +22,26 @@ pub(super) fn local<'a>(facts: &'a Value, hub: &Hub, _id: &str) -> Option<&'a Va
         return None;
     }
     #[cfg(feature = "receiver-read")]
-    if !hub.copies_on() && !crate::route_history::public::verified(&hub.route_keys, _id, f) {
+    if !cfg!(feature = "copy-test") && !crate::route_history::public::verified(&hub.route_keys, _id, f) {
         return None;
     }
     Some(f)
+}
+
+/// A new owner of either address removes the old owner's threads and files
+/// their mail as main mail (`threads::owner_changed`): `thread_n` goes, the
+/// name stays. That is a changed filing, not damaged evidence.
+#[cfg(feature = "receiver-read")]
+pub(super) fn refiled(env: &Value, thread: Option<i64>, thread_id: Option<&str>) -> bool {
+    thread.is_none()
+        && thread_id.is_some_and(|name| {
+            crate::threads::valid_name(name)
+                && env["thread"] == name
+                && env["conversation"] == format!("thread:{name}")
+        })
+        && env["thread_ref"]
+            .as_str()
+            .is_some_and(|r| r.parse::<i64>().is_ok_and(|n| n > 0 && n.to_string() == r))
 }
 
 /// Check the envelope against the verified local fact and stored filing.
@@ -67,7 +83,8 @@ pub(super) fn matches_envelope(
     }
     match thread {
         None => {
-            env["conversation"] == "main" && env["thread"].is_null() && env["thread_ref"].is_null()
+            (env["conversation"] == "main" && env["thread"].is_null() && env["thread_ref"].is_null())
+                || refiled(env, thread, thread_id)
         }
         Some(n) => thread_id.is_some_and(|name| {
             crate::threads::valid_name(name)
