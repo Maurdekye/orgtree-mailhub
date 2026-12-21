@@ -17,6 +17,18 @@ CREATE TABLE IF NOT EXISTS seen_ids (
   id   TEXT NOT NULL,
   PRIMARY KEY (name, hub, id)
 );
+CREATE TABLE IF NOT EXISTS shown_copies (  -- a message sent to several hubs is shown once
+  name TEXT NOT NULL,
+  key  TEXT NOT NULL,                   -- hash of its content, the same on every hub
+  seq  INTEGER NOT NULL,                -- trimmed to the newest 5000
+  PRIMARY KEY (name, key)
+);
+CREATE INDEX IF NOT EXISTS shown_copies_seq ON shown_copies(name, seq);
+CREATE TABLE IF NOT EXISTS route_installation ( -- this listener as one device on all its hubs
+  slug       TEXT PRIMARY KEY,
+  nonce      BLOB NOT NULL,             -- 16 random bytes: private, never logged or copied
+  generation INTEGER NOT NULL           -- raised at every registration of a listener
+);
 CREATE TABLE IF NOT EXISTS migrations (
   source_path TEXT PRIMARY KEY,         -- the JSON file this row accounts for
   sha256      TEXT NOT NULL,

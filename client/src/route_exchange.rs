@@ -41,6 +41,13 @@ fn request(epoch: u64, cursor: &Cursor<'_>) -> Value {
     v
 }
 
+/// The `routes` member that names this installation, for a caller that builds its own
+/// receive body. The same promise as [`Exchange::advertise`]: send it only together with
+/// `receiver_dedup_v1`, to a hub with `device_routes_v1`. Never log the nonce.
+pub fn advertisement(nonce: &[u8; 16], generation: NonZeroU64) -> Value {
+    json!({"advertise": URL_SAFE_NO_PAD.encode(nonce), "generation": generation.to_string()})
+}
+
 /// One caller's ephemeral request, bound to an exact identity, including
 /// secret. An observation-only viewer does not advertise deduplication.
 pub struct Exchange<'a> {
@@ -120,8 +127,9 @@ impl<'a> Exchange<'a> {
             let mut r = self.routes.as_ref().map(|c| request(self.epoch, c));
             if let Some((nonce, generation)) = self.advertising {
                 let body = r.get_or_insert_with(|| json!({}));
-                body["advertise"] = json!(URL_SAFE_NO_PAD.encode(nonce));
-                body["generation"] = json!(generation.to_string());
+                if let (Value::Object(b), Value::Object(ad)) = (&mut *body, advertisement(nonce, generation)) {
+                    b.extend(ad);
+                }
                 if self.suspend {
                     body["suspend"] = Value::Bool(true);
                 }

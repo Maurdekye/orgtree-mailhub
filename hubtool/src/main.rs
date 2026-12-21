@@ -1,4 +1,5 @@
 mod cli;
+mod copies;
 mod delivery;
 mod feed_listen;
 mod feeds;

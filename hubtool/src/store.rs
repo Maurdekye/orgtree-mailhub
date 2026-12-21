@@ -298,13 +298,15 @@ impl Store {
         }
         Ok(())
     }
+    /// Mark a batch handed over on this hub, and its copies as shown for every hub.
     pub fn seen(&self, n: &str, h: &str, ids: &[V]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
         let tx = self.db.unchecked_transaction()?;
         for m in ids {
-            insert_seen(&tx, n, h, s(m, "id"))?
+            insert_seen(&tx, n, h, s(m, "id"))?;
+            copies::record(&tx, n, m)?
         }
         tx.execute("DELETE FROM seen_ids WHERE name=?1 AND hub=?2 AND seq NOT IN (SELECT seq FROM seen_ids WHERE name=?1 AND hub=?2 ORDER BY seq DESC LIMIT 200)",[n,h])?;
         tx.commit()?;
