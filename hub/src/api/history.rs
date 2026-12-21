@@ -19,7 +19,7 @@ use deadpool_postgres::GenericClient;
 use http::StatusCode;
 use serde_json::{json, Map, Value};
 
-use super::mail::{caller, envelope_v2, mark_seen, put_seen, put_thread_for, thread_name, ENVELOPE_COLS};
+use super::mail::{caller, envelope_v2, mark_seen, put_seen, put_thread_for, thread_name, Projection, ENVELOPE_COLS};
 use super::{ok, refuse, sync, ApiError, ApiResult, Hub, Req};
 use crate::blobs::blob_path;
 use crate::clock;
@@ -219,11 +219,13 @@ pub async fn conversations(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let found = db::query(&c, &format!("SELECT {ENVELOPE_COLS}{thread_col} FROM messages WHERE n = ANY($1)"), &[&shown_ns]).await?;
     let mut last: std::collections::HashMap<i64, Value> = found
         .iter()
-        .map(|r| {
+        .filter_map(|r| {
             let mut m = with_ladder(r);
-            put_thread_for(&mut m, r, hub, &me, &viewer.fingerprint);
+            if put_thread_for(&mut m, r, hub, &me, &viewer.fingerprint) != Projection::Visible {
+                return None;
+            }
             put_seen(&mut m, r, &me);
-            (r.get::<_, i64>("n"), Value::Object(m))
+            Some((r.get::<_, i64>("n"), Value::Object(m)))
         })
         .collect();
     let list: Vec<Value> = rows
@@ -326,27 +328,27 @@ pub async fn history(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     } else {
         std::collections::HashMap::new()
     };
-    let messages: Vec<Value> = page
-        .iter()
-        .map(|r| {
-            let mut m = with_ladder(r);
-            put_thread_for(&mut m, r, hub, &me, &viewer.fingerprint);
-            put_seen(&mut m, r, &me);
-            // v2.4.0: its translation, for its reader only
-            if r.get::<_, String>("to_slug") == me {
-                if let Some(t) = crate::translate::envelope_translation(r) {
-                    m.insert("translation".into(), t);
-                }
+    let mut messages = Vec::with_capacity(page.len());
+    for r in page {
+        let mut m = with_ladder(r);
+        if !put_thread_for(&mut m, r, hub, &me, &viewer.fingerprint).on_page()? {
+            continue;
+        }
+        put_seen(&mut m, r, &me);
+        // v2.4.0: its translation, for its reader only
+        if r.get::<_, String>("to_slug") == me {
+            if let Some(t) = crate::translate::envelope_translation(r) {
+                m.insert("translation".into(), t);
             }
-            // v2.9.0: reactions when requested and non-empty
-            if let Some(rx) = rx_map.remove(&r.get::<_, i64>("n")) {
-                if !rx.is_empty() {
-                    m.insert("reactions".into(), Value::Array(rx));
-                }
+        }
+        // v2.9.0: reactions when requested and non-empty
+        if let Some(rx) = rx_map.remove(&r.get::<_, i64>("n")) {
+            if !rx.is_empty() {
+                m.insert("reactions".into(), Value::Array(rx));
             }
-            Value::Object(m)
-        })
-        .collect();
+        }
+        messages.push(Value::Object(m));
+    }
     ok(json!({ "slug": me, "with": with, "messages": messages, "before": next }))
 }
 

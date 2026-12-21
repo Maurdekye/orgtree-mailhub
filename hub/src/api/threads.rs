@@ -330,7 +330,9 @@ pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         .await?;
         for r in &found {
             let mut m = super::history::with_ladder(r);
-            super::mail::put_thread_for(&mut m, r, hub, &me, &viewer.fingerprint);
+            if super::mail::put_thread_for(&mut m, r, hub, &me, &viewer.fingerprint) != super::mail::Projection::Visible {
+                continue;
+            }
             super::mail::put_seen(&mut m, r, &me);
             // its translation, for its reader only (v2.4.0)
             if r.get::<_, String>("to_slug") == me {

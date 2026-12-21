@@ -1,5 +1,11 @@
 # Mail hub development invariants
 
+- 2026-12-21: Private receiver hardening. Never strip an invalid or hidden
+  retained projection into ordinary mail. Hold damaged sync and history
+  pages before returning a cursor and revalidate custody under message
+  locks. No participation signal or queue-progress claim.
+  [verified: docs/receiver-read.md, hub/src/api/{mail,retention}.rs]
+
 - 2026-12-21: Private Cargo receiver-read adds verification of retained
   local facts and authenticated reads only. No signing, copy submission,
   route publication or advertised capability. Keep copy-test and route-test

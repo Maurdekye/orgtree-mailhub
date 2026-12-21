@@ -51,6 +51,34 @@ On ordinary sends a retained copy is a taken ID. Both block and lockdown
 refusals precede that conflict, including the pre-body lockdown check.
 An accepted ordinary v2 retry retains its existing behavior.
 
+## Private source correction for retained rows
+
+With receiver-read, a message is ordinary only when copy_envelope,
+copy_plan and copy_targets are all SQL NULL. JSON null is evidence of a
+damaged row. A duplicate local fact, missing key, bad signature, mismatched
+digest, inconsistent filing or malformed local file descriptors cannot
+produce a fallback envelope. A verified local fact for another account hides
+the row from this viewer. No synthetic marker is sent. Body reads also check
+the projection. Membership never converts a surviving reservation to a
+legacy ID. This cannot recover a row stripped of every distinguishing trace.
+An upload owner alone does not distinguish a copy from a plain fixture send.
+
+Poll withholds failed rows without stamping polled_at. A list cannot show
+their preview. Sync (including stream) and history refuse a damaged page
+with 503 and no continuation. Retry the same cursor after repair. This
+can delay ordinary mail. A verified different owner's row is outside the
+view and can be passed without custody. Both cursor custody and explicit
+ACK recheck eligibility under ordered message locks. Ordinary side effects
+for earlier valid pages still apply. The local signed fact is the authority
+for GET and journal metadata, which do not carry a message envelope.
+
+The poll window still stops at 500 candidates. There is no per-request
+participation signal. Old readers can ignore extensions on a valid copy.
+This patch does not authorize mixed-client rollout, receipt policy changes,
+protected dispatch, queue progress, or discovery. Keep the debug fixture
+separate from product signature verification. Exercise receiver_read in
+both modes before using the source candidate.
+
 ## Verification plan pending clearance
 
 1. Build the pinned v2.11.0 baseline (1c1894a8) and the candidate in separate

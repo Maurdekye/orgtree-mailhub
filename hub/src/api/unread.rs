@@ -23,7 +23,7 @@ fn bad() -> ApiError {
 fn reset() -> ApiError {
     ApiError::Body(StatusCode::CONFLICT, json!({"reset":true}))
 }
-fn hex64(v: &Value) -> bool {
+pub(super) fn hex64(v: &Value) -> bool {
     v.as_str().is_some_and(|s| {
         s.len() == 64
             && s.bytes()
@@ -220,7 +220,8 @@ pub(super) async fn page(hub: &Hub, req: &mut Req) -> ApiResult {
     if thread.is_some() {
         params.push(&thread);
     }
-    let rows=db::query(&tx,&format!("SELECT n,CASE WHEN octet_length(id)<=65536 THEN id END,copy_envelope
+    let rows=db::query(&tx,&format!("SELECT n,CASE WHEN octet_length(id)<=65536 THEN id END,copy_envelope,
+        (copy_plan IS NOT NULL OR copy_targets IS NOT NULL)
         FROM messages WHERE to_slug=$1 AND from_slug=$2 AND {condition} AND n>$3
         AND read_at IS NULL AND seen_at IS NULL AND recipient_deleted_at IS NULL ORDER BY n LIMIT $4"),&params).await?;
     tx.commit().await?;
@@ -231,6 +232,7 @@ pub(super) async fn page(hub: &Hub, req: &mut Req) -> ApiResult {
         let id = r.get::<_, Option<&str>>(1).ok_or_else(reset)?;
         let (field, item) = match r.get::<_, Option<Value>>(2) {
             Some(env) => ("routed", routed(hub, &q, id, &env)?),
+            None if r.get::<_, bool>(3) => return Err(reset()),
             None => ("legacy_ids", json!(id)),
         };
         used += serde_json::to_vec(&item).map_err(|_| reset())?.len() + 1;

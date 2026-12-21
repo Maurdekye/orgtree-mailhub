@@ -447,6 +447,7 @@ async fn signed_out(c: &impl GenericClient, slug: &str, device: &str) -> Result<
 /// queued there stays in v1's queue. A message another writer holds right
 /// now is left for the next sync, never waited for, so this can never
 /// deadlock with a receipt or an ack.
+#[cfg(not(feature = "receiver-read"))]
 #[tracing::instrument(level = "debug", skip(c), err(level = "debug", Debug))]
 async fn take_custody(c: &impl GenericClient, slug: &str, upto: i64, base: i64) -> Result<Vec<String>, tokio_postgres::Error> {
     if upto <= base {
@@ -595,7 +596,9 @@ async fn sync_check(
             continue;
         }
         let mut m = envelope_v2(r);
-        put_thread_for(&mut m, r, hub, slug, viewer_fp);
+        if !put_thread_for(&mut m, r, hub, slug, viewer_fp).on_page()? {
+            continue;
+        }
         m.insert("delivered_at".into(), json!(r.get::<_, Option<String>>("delivered_at")));
         m.insert("read_at".into(), json!(r.get::<_, Option<String>>("read_at")));
         // v2.8.0: read on its reader's own devices only, for its reader only
@@ -926,6 +929,8 @@ pub(crate) async fn sync_core(
     let mut watch: Option<crate::feeds::viewers::Watch> = None;
     {
         let c = hub.db.get().await?;
+        #[cfg(feature = "receiver-read")]
+        let mut c = c;
         if !super::mail::owner_matches(&c, &slug, &viewer_fp).await? {
             return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
         }
@@ -949,6 +954,13 @@ pub(crate) async fn sync_core(
                 reactions_after = Some(head.get(1));
             }
         }
+        #[cfg(feature = "receiver-read")]
+        let senders = {
+            super::retention::claim(hub, &mut c, &callers,
+                super::retention::Claim::Sync(&slug, cur.mail, cur.base.unwrap_or(0)))
+                .await?.into_iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>()
+        };
+        #[cfg(not(feature = "receiver-read"))]
         let senders = take_custody(&c, &slug, cur.mail, cur.base.unwrap_or(0)).await?;
         hub.presence.wake(senders.iter().map(String::as_str));
         if let Some(named) = &feeds_view {

@@ -249,7 +249,8 @@ pub async fn message_body(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult 
     } else {
         db::query_opt(
             &c,
-            "SELECT m.body, m.body_part, m.from_slug, m.copy_envelope, a.id, a.upload_owner, a.recipient_owner
+            "SELECT m.body, m.body_part, m.from_slug, m.copy_envelope, a.id, a.upload_owner, a.recipient_owner,
+                    (m.copy_plan IS NOT NULL OR m.copy_targets IS NOT NULL), m.thread_n, m.thread_id, m.attachments
                FROM messages m LEFT JOIN attachments a ON a.id=m.body_part
               WHERE m.id=$1 AND ((m.from_slug=$2 AND m.sender_deleted_at IS NULL)
                                OR (m.to_slug=$2 AND m.recipient_deleted_at IS NULL))",
@@ -260,9 +261,17 @@ pub async fn message_body(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult 
     let Some(row) = row else { return refuse(StatusCode::NOT_FOUND, "no such message") };
     let sent = row.get::<_, &str>(2) == me;
     if let Some(env) = row.get::<_, Option<serde_json::Value>>(3) {
-        if !super::retention::owns(&env["route_facts"], hub, id, &me, &who.fingerprint, sent) {
+        #[cfg(feature = "receiver-read")]
+        let allowed = super::retention::local(&env["route_facts"], hub, id).is_some_and(|f|
+            f[if sent { "from_owner" } else { "to_owner" }] == token(&who)
+            && super::retention::matches_envelope(&env, f, row.get(8), row.get(9), &row.get(10)));
+        #[cfg(not(feature = "receiver-read"))]
+        let allowed = super::retention::owns(&env["route_facts"], hub, id, &me, &who.fingerprint, sent);
+        if !allowed {
             return refuse(StatusCode::FORBIDDEN, "not yours");
         }
+    } else if cfg!(feature = "receiver-read") && row.get::<_, bool>(7) {
+        return refuse(StatusCode::FORBIDDEN, "not yours");
     }
     // A committed sweep may still have disk work to do. Preserve the
     // expired-body response even while a reclaimed file is on disk.

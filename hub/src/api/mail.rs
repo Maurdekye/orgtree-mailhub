@@ -32,7 +32,8 @@ pub const POLL_CEILING: f64 = 55.0;
 pub const POLL_BATCH: i64 = 500;
 
 pub const ENVELOPE_COLS: &str = "n, id, from_slug, to_slug, body, kind, thread_id, sent_at, received_at, state, fetched_at, delivered_at, \
-                                 read_at, seen_at, attachments, reply_to, body_bytes, body_part, meta, copy_envelope";
+                                 read_at, seen_at, attachments, reply_to, body_bytes, body_part, meta, copy_envelope, thread_n, \
+                                 (copy_plan IS NOT NULL OR copy_targets IS NOT NULL) AS copy_reserved";
 
 /// `seen_at` in an envelope (v2.8.0, feature `private_read`): when its
 /// addressee marked it read on its own devices only. Told only to that
@@ -61,30 +62,70 @@ pub fn put_thread(m: &mut serde_json::Map<String, Value>, r: &tokio_postgres::Ro
     put_thread_name(m, r);
 }
 
-// An address can return under a different owner. Never project the old
-// account's route metadata onto that owner's ordinary legacy envelope.
+// A hidden row is not the viewer's. An unverifiable row might be, so a
+// page that advances custody or recovery must stop before issuing a cursor.
+#[derive(PartialEq, Eq)]
+#[cfg_attr(not(feature = "receiver-read"), allow(dead_code))]
+#[must_use]
+pub(super) enum Projection {
+    Visible,
+    Hidden,
+    Unavailable,
+}
+
+impl Projection {
+    pub(super) fn on_page(self) -> ApiResult<bool> {
+        match self {
+            Self::Visible => Ok(true),
+            Self::Hidden => Ok(false),
+            Self::Unavailable => refuse(StatusCode::SERVICE_UNAVAILABLE, "mail temporarily unavailable"),
+        }
+    }
+}
+
+#[cfg(feature = "receiver-read")]
+pub(super) fn classify(
+    r: &tokio_postgres::Row, hub: &Hub, slug: &str, fp: &str,
+) -> (Projection, Option<Value>) {
+    let Some(env) = r.get::<_, Option<Value>>("copy_envelope") else {
+        return (if r.get("copy_reserved") { Projection::Unavailable } else { Projection::Visible }, None);
+    };
+    let Some(fact) = super::retention::local(&env["route_facts"], hub, r.get("id")) else {
+        return (Projection::Unavailable, None);
+    };
+    let role = if r.get::<_, &str>("from_slug") == slug {
+        "from_owner"
+    } else if r.get::<_, &str>("to_slug") == slug {
+        "to_owner"
+    } else {
+        return (Projection::Hidden, None);
+    };
+    if fact[role] != super::pictures::owner_token(slug, fp) {
+        return (Projection::Hidden, None);
+    }
+    if !super::retention::matches_envelope(&env, fact, r.get("thread_n"), r.get("thread_id"), &r.get("attachments")) {
+        return (Projection::Unavailable, None);
+    }
+    (Projection::Visible, Some(env))
+}
+
 pub(super) fn put_thread_for(
     m: &mut serde_json::Map<String, Value>, r: &tokio_postgres::Row,
     _hub: &Hub, _slug: &str, _fp: &str,
-) {
+) -> Projection {
     put_thread(m, r);
     #[cfg(feature = "receiver-read")]
-    if let Some(Value::Object(fields)) = r.get::<_, Option<Value>>("copy_envelope") {
-        let sent = r.get::<_, &str>("from_slug") == _slug;
-        if !sent && r.get::<_, &str>("to_slug") != _slug {
-            return;
-        }
-        let role = if sent { "from_owner" } else { "to_owner" };
-        let valid = fields.get("route_facts")
-            .and_then(|facts| super::retention::local(facts, _hub, r.get("id")))
-            .is_some_and(|f| f[role] == super::pictures::owner_token(_slug, _fp)
-                && fields.get("content_digest") == Some(&f["content_digest"]));
-        if valid {
+    {
+        let (status, env) = classify(r, _hub, _slug, _fp);
+        if let Some(Value::Object(fields)) = env {
             // A stored extension must never replace v2 identity or body fields.
             m.extend(fields.into_iter().filter(|(k, _)| matches!(k.as_str(),
                 "conversation" | "thread_ref" | "thread" | "attachments" | "content_digest" | "route_facts")));
         }
+        status
     }
+    #[cfg(not(feature = "receiver-read"))]
+    Projection::Visible
 }
 
 pub(super) fn put_thread_name(m: &mut serde_json::Map<String, Value>, r: &tokio_postgres::Row) {
@@ -1008,6 +1049,8 @@ async fn poll_check(
     Vec<(String, CancelNews)>,
 )> {
     let c = hub.db.get().await?;
+    #[cfg(feature = "receiver-read")]
+    let mut c = c;
     // For cancel-aware pollers bootstrapping (`""`), capture each slug's
     // `mailbox_heads.seq` BEFORE querying `messages` so a concurrent cancel of
     // a message returned by this poll lands strictly AFTER the returned cursor.
@@ -1036,6 +1079,9 @@ async fn poll_check(
     // at delivery; cancel-aware poll clients leave `polled_at` unset so unsend stays
     // open until `read_at` (or `delivered_no_read_receipts`).
     let thread_col = if asked.is_some() { format!(", {}", thread_name("messages")) } else { String::new() };
+    #[cfg(feature = "receiver-read")]
+    let messages = super::retention::poll(hub, &mut c, slugs, owner_fps, &cancel_slugs, &thread_col).await?;
+    #[cfg(not(feature = "receiver-read"))]
     let msgs = db::query(
         &c,
         &format!(
@@ -1055,6 +1101,12 @@ async fn poll_check(
         &[&slugs, &clock::now(), &cancel_slugs],
     )
     .await?;
+    #[cfg(not(feature = "receiver-read"))]
+    let messages = msgs.iter().map(|r| {
+        let mut m = envelope(r);
+        put_thread(&mut m, r);
+        Value::Object(m)
+    }).collect();
     // claimed and marked pushed in one statement: two parked polls for the
     // same sender can never both answer with the same receipt. Loss-tolerant
     // by design, as in v1: a dropped response self-heals at the next change.
@@ -1068,19 +1120,6 @@ async fn poll_check(
         &[&slugs],
     )
     .await?;
-    let messages = msgs
-        .iter()
-        .map(|r| {
-            let mut m = envelope(r);
-            let to: &str = r.get("to_slug");
-            if let Some(fp) = owner_fps.get(to) {
-                put_thread_for(&mut m, r, hub, to, fp);
-            } else {
-                put_thread(&mut m, r);
-            }
-            Value::Object(m)
-        })
-        .collect();
     // the mail is read first and the thread, reaction & cancel news after it, so
     // the news of a message's thread, reactions or cancel is in this answer or a
     // subsequent one without gaps
@@ -1316,14 +1355,21 @@ pub async fn ack(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // an id PostgreSQL cannot hold matches no stored message
     let ids: Vec<String> = items.iter().map(py_str).filter(|i| !i.contains('\0')).collect();
     let cancel_send = matches!(body.get("cancel_send"), Some(Value::Bool(true)));
-    let slugs = authed(hub, req).await?;
+    let callers = authed_callers(hub, req).await?;
+    let slugs: Vec<_> = callers.iter().map(|who| who.slug.clone()).collect();
     if slugs.is_empty() {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let c = hub.db.get().await?;
+    #[cfg(feature = "receiver-read")]
+    let mut c = c;
+    #[cfg(feature = "receiver-read")]
+    let rows = super::retention::claim(hub, &mut c, &callers,
+        super::retention::Claim::Ack(&slugs, &ids, cancel_send)).await?;
     // rows locked in message order, as every writer of message rows does.
     // Cancel-aware poll clients pass `cancel_send: true` so `polled_at` stays
     // NULL and unsend remains open until `read_at` (or `delivered_no_read_receipts`).
+    #[cfg(not(feature = "receiver-read"))]
     let rows = db::query(
         &c,
         "WITH due AS (
