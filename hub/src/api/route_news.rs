@@ -224,8 +224,17 @@ impl Request {
         raw: Option<&Value>,
     ) -> ApiResult<Self> {
         let mut viewers = vec![];
-        if let Some(v) = raw {
-            viewers.push(Viewer::new(hub, slug, fp, Some(device), false, v)?)
+        match raw {
+            None | Some(Value::Null) => {}
+            Some(v @ Value::String(_)) => {
+                viewers.push(Viewer::new(hub, slug, fp, Some(device), false, v)?)
+            }
+            Some(_) => {
+                return refuse(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "route_updates must be a cursor string",
+                )
+            }
         }
         Ok(Self {
             poll: false,

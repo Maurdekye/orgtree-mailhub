@@ -37,6 +37,20 @@ a valid canonical signature under its recorded version can grant a read.
 Other holders' facts remain reports. Clients still verify their pinned
 keys, conversation binding, full body and ordered attachment bytes.
 
+## Receiver package boundary
+
+Hubchat can recover one ID by GET, read journal pages through HTTP or
+stream sync, and request unread membership. Orgtree can read direct-copy
+envelopes on poll and recover a single ID by owner-scoped GET. A multiplexed
+poll journal is separate follow-up work and outside this package.
+
+For sync, an omitted or null route_updates field requests no page. Other
+non-string values get 422. An empty or unrecognized string requests a
+reset. Resume with the returned cursor for the same owner and device.
+On ordinary sends a retained copy is a taken ID. Both block and lockdown
+refusals precede that conflict, including the pre-body lockdown check.
+An accepted ordinary v2 retry retains its existing behavior.
+
 ## Verification plan pending clearance
 
 1. Build the pinned v2.11.0 baseline (1c1894a8) and the candidate in separate
@@ -56,7 +70,11 @@ keys, conversation binding, full body and ordered attachment bytes.
    send, sync, attachment retrieval, receipt and cancellation. Reopen and
    repeat the persistence comparisons. Never downgrade a database or
    reuse the early schema 34 branch that skipped migration 33.
-4. Run both tests in `hub/tests/receiver_read.rs` serially with each mode.
+4. Run `hub/tests/receiver_read.rs` serially in both modes. The extra
+   receiver-only case checks block and lockdown precedence and legacy
+   retries. Separately run `route_updates_optional_cursor_over_http_and_stream`
+   in the stream suite with test-clock alone and with test-clock plus
+   receiver-read. The clock fixture is excluded from packaged binaries.
    The public-only synthetic fixture seeds a signed row and journal pointer
    with no private key stored. Check receiver visibility, replacement owner,
    tamper refusal, secure redaction, missing marker and unchanged signer table.

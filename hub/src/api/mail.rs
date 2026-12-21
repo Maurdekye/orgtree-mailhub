@@ -1407,11 +1407,19 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     // before its body touches the disk (review M4); the decision is made
     // again inside the transaction below. A retry of mail accepted before
     // the lockdown stays accepted.
+    // In a receiver-only build a retained copy is a taken ID, never a
+    // legacy retry. Apply this at both lookups so neither can skip refusal.
+    const RECEIVER_ONLY: bool = cfg!(all(feature = "receiver-read", not(feature = "copy-test")));
     if hub.lockdown.stops(&frm, &to) {
         let c = hub.db.get().await?;
         let mid = get_or(&body, "id").map(py_str).unwrap_or_default();
+        let retry_sql = if RECEIVER_ONLY {
+            "SELECT 1 FROM messages WHERE id = $1 AND from_slug = $2 AND to_slug = $3 AND copy_envelope IS NULL"
+        } else {
+            "SELECT 1 FROM messages WHERE id = $1 AND from_slug = $2 AND to_slug = $3"
+        };
         let known = !mid.is_empty()
-            && db::query_opt(&c, "SELECT 1 FROM messages WHERE id = $1 AND from_slug = $2 AND to_slug = $3", &[&mid, &frm, &to]).await?.is_some();
+            && db::query_opt(&c, retry_sql, &[&mid, &frm, &to]).await?.is_some();
         if !known {
             if let Some(b) = crate::blocks::refusal(&c, &frm, &to).await? {
                 return Err(ApiError::Body(StatusCode::FORBIDDEN, b));
@@ -1518,11 +1526,8 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             && r.get::<_, String>(1) == to
             && r.get::<_, Option<i64>>(2) == thread_n
             && (into_thread.is_none() || thread_n.is_some())
+            && (!RECEIVER_ONLY || r.get::<_, Option<Value>>(3).is_none())
     });
-    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
-    if known && prior.as_ref().is_some_and(|r| r.get::<_, Option<Value>>(3).is_some()) {
-        return refuse(StatusCode::CONFLICT, "reserved message id");
-    }
     let taken = prior.is_some() && !known;
     let rows = db::query(
         &tx,
