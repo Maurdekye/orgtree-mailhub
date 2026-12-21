@@ -442,6 +442,8 @@ impl App {
                 break;
             }
             let result = async {
+                // A hub counts a device from its first finished receive: don't park that one.
+                let wait = if registered { 25. } else { 0. };
                 if !registered {
                     self.clients
                         .borrow_mut()
@@ -452,7 +454,7 @@ impl App {
                     registered = true;
                     last.clear();
                 }
-                self.deliver(p, &h, 25., true, hubs.len() > 1, &mut stream)
+                self.deliver(p, &h, wait, true, hubs.len() > 1, &mut stream)
                     .await
             }
             .await;
