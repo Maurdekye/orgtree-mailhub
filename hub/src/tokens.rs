@@ -428,6 +428,18 @@ impl TokenGuard {
     }
 }
 
+/// Read-only snapshot of an already-cached access token by hash, without
+/// mutating `state`, `touches`, or `rate`. `cancel` is `Some` only when
+/// `st.cancels` currently holds an active cancellation token for `rec.id`
+/// (never synthesized for a cached-inactive record).
+#[cfg(feature = "account-observe")]
+#[derive(Clone)]
+pub(crate) struct CachedTokenObservation {
+    pub(crate) id: String,
+    pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) cancel: Option<CancellationToken>,
+}
+
 /// Authoritative in-memory token table + rate limiter owned by `Hub`.
 pub struct Tokens {
     state: RwLock<TokenState>,
@@ -747,6 +759,71 @@ impl Tokens {
         let ip = peer_ip?;
         let mut g = self.rate.lock().unwrap_or_else(|e| e.into_inner());
         g.check_and_record_bad(ip, Instant::now())
+    }
+
+    /// Read-only peek of an already-cached token by hash without mutating
+    /// `state`, `touches`, or `rate`. `cancel` is `Some` only when `st.cancels`
+    /// currently holds an entry for `rec.id` (never synthesized).
+    #[cfg(feature = "account-observe")]
+    pub(crate) fn peek_cached_by_hash(&self, hash: &[u8; 32]) -> Option<CachedTokenObservation> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let rec = st.by_hash.get(hash)?;
+        let cancel = st.cancels.get(&rec.id).cloned();
+        Some(CachedTokenObservation {
+            id: rec.id.clone(),
+            expires_at: rec.expires_at,
+            cancel,
+        })
+    }
+
+    /// Record a rejected syntactically-valid hub token against `peer_ip`
+    /// (called only after releasing any database transaction/connection).
+    #[cfg(feature = "account-observe")]
+    pub(crate) fn record_bad_token_ip(&self, peer_ip: Option<IpAddr>) -> Option<i64> {
+        self.check_rate_limit(peer_ip)
+    }
+
+    #[cfg(all(test, feature = "account-observe"))]
+    pub(crate) fn test_snapshot_counts(&self) -> (usize, usize, usize, usize) {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let touches = self.touches.lock().unwrap_or_else(|e| e.into_inner());
+        let rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.by_hash.len(),
+            touches.dirty.len(),
+            touches.last_flushed.len(),
+            rate.entries.len(),
+        )
+    }
+
+    #[cfg(all(test, feature = "account-observe"))]
+    pub(crate) fn test_seed_cached_token(
+        &self,
+        hash: [u8; 32],
+        id: &str,
+        kind: TokenKind,
+        expires_at: Option<DateTime<Utc>>,
+        revoked_at: Option<DateTime<Utc>>,
+        cancel: Option<CancellationToken>,
+    ) {
+        let rec = TokenRecord {
+            id: id.to_string(),
+            kind,
+            label: "test".to_string(),
+            expires_at,
+            revoked_at,
+        };
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.by_hash.insert(hash, rec.clone());
+        st.by_id.insert(rec.id.clone(), rec);
+        match cancel {
+            Some(ct) => {
+                st.cancels.insert(id.to_string(), ct);
+            }
+            None => {
+                st.cancels.remove(id);
+            }
+        }
     }
 
     fn looks_like_token(raw: &str) -> bool {

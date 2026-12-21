@@ -9,6 +9,9 @@ description = "The orgtree mail hub: org-to-org mail across machines (Rust + Pos
 [features]
 # Opt-in public history and authenticated reads of retained copies only.
 receiver-read = ["dep:aes-gcm"]
+# Opt-in fixed-secure read-only account observation endpoint (POST /api/account/v1/observe).
+# Independent of receiver-read/F4/FEATURES; default-off.
+account-observe = []
 # Private protocol fixtures only. Never advertised to deployed clients.
 route-test = []
 copy-test = ["route-test", "receiver-read"]

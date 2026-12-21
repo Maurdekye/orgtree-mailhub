@@ -1,26 +1,50 @@
-//! Dormant pure ingress, parser, credential-verification, and wire codec
-//! primitives for `mailhub.account_observation.v1` (Slice A).
+//! Account observation ingress, parser, credential-verification, wire codec
+//! (Slice A), and opt-in fixed-secure read-only endpoint handler (Slice B,
+//! `feature = "account-observe"`, default-off).
 //!
-//! No endpoint registration, dispatch wiring, auth-cache mutation, database
-//! I/O, or capability advertisement lives here. Every secret-bearing type
-//! redacts its secret material in `Debug`, and every syntax/schema error stays
-//! strictly `400`/`413` rather than `401`.
+//! When `account-observe` is disabled, no route, dispatch hook, cache access,
+//! or database I/O is active. Every secret-bearing type redacts its secret
+//! material in `Debug`, every response carries `Cache-Control: no-store`, and
+//! every syntax/schema error stays strictly `400`/`413` rather than `401`.
 
 use std::fmt;
 use std::io::{self, Write};
+#[cfg(feature = "account-observe")]
+use std::net::IpAddr;
+#[cfg(feature = "account-observe")]
+use std::sync::Arc;
+#[cfg(feature = "account-observe")]
+use std::time::{Duration, Instant as StdInstant};
 
+use axum::body::Body;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use chrono::{DateTime, Utc};
+#[cfg(feature = "account-observe")]
+use deadpool_postgres::Object;
 use ed25519_dalek::{Signature, VerifyingKey};
-use http::{header, HeaderMap, Method, StatusCode};
+use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
+#[cfg(feature = "account-observe")]
+use http_body_util::BodyExt;
 use orgtree_mailhub_routing::wire::parse_unique;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "account-observe")]
+use tokio::time::Instant;
+#[cfg(feature = "account-observe")]
+use tokio_postgres::IsolationLevel;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::api::{mail::valid_slug, pictures::owner_token, sync::DEVICE_ID_MAX};
+use crate::api::{mail::valid_slug, pictures::owner_token, sync::DEVICE_ID_MAX, Resp};
+#[cfg(feature = "account-observe")]
+use crate::api::{Hub, Req};
 use crate::auth::{self, CALL_SKEW_MS};
 use crate::db::SecretParam;
+#[cfg(feature = "account-observe")]
+use crate::tokens::CachedTokenObservation;
 use crate::tokens::HEADER_NAME;
+#[cfg(feature = "account-observe")]
+use crate::{clock, db};
 
 const SCHEMA_V1: &str = "mailhub.account_observation.v1";
 const OBSERVE_PATH: &str = "/api/account/v1/observe";
@@ -277,11 +301,11 @@ impl Write for Remaining {
     }
 }
 
-fn is_observe_path(path: &str) -> bool {
+pub(crate) fn is_observe_path(path: &str) -> bool {
     path == OBSERVE_PATH
 }
 
-fn is_observe_trailing_slash_path(path: &str) -> bool {
+pub(crate) fn is_observe_trailing_slash_path(path: &str) -> bool {
     path == OBSERVE_PATH_TRAILING_SLASH
 }
 
@@ -675,6 +699,759 @@ fn parse_observation_v1(raw: &[u8]) -> Result<ObservationV1, IngressError> {
     }
     Ok(obs)
 }
+
+struct CachedTokenView<'a> {
+    id: &'a str,
+    expires_at: Option<DateTime<Utc>>,
+    cancel: Option<&'a CancellationToken>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemberTokenDecision {
+    Active,
+    RateLimited(IngressError),
+    Direct(IngressError),
+}
+
+/// Evaluate an authoritative locked `access_tokens` row against an optional
+/// read-only cache snapshot using an explicit fresh clock instant `at`:
+/// 1. Corrupt stored `id` (`!tok_<16hex>`) -> `503 hub_state_unavailable`.
+/// 2. Authoritative DB `revoked_at` -> `403 hub_token_revoked` (rate-limited).
+/// 3. Natural expiry (`at >= expires_at`) -> `403 hub_token_expired` (rate-limited)
+///    strictly BEFORE checking cached `CancellationToken` ([P2-B2]).
+/// 4. Non-member scope -> `403 hub_token_scope` (no IP rate-limit bump).
+/// 5. Cache cross-check: metadata mismatch or inactive cache without cancel ->
+///    `503 hub_busy_retry`; cancelled active cache (non-expired) -> `403 hub_token_revoked`.
+fn evaluate_member_token_row(
+    row_id: &str,
+    row_kind: &str,
+    row_expires_at: Option<DateTime<Utc>>,
+    row_revoked_at: Option<DateTime<Utc>>,
+    cached: Option<&CachedTokenView<'_>>,
+    at: DateTime<Utc>,
+) -> MemberTokenDecision {
+    if !is_canonical_member_id(row_id) {
+        return MemberTokenDecision::Direct(IngressError::HubStateUnavailable);
+    }
+    if row_revoked_at.is_some() {
+        return MemberTokenDecision::RateLimited(IngressError::HubTokenRevoked);
+    }
+    if row_expires_at.is_some_and(|e| at >= e) {
+        return MemberTokenDecision::RateLimited(IngressError::HubTokenExpired);
+    }
+    if row_kind != "member" {
+        return MemberTokenDecision::Direct(IngressError::HubTokenScope);
+    }
+    if let Some(c) = cached {
+        if c.id != row_id || c.expires_at != row_expires_at {
+            return MemberTokenDecision::Direct(IngressError::HubBusyRetry);
+        }
+        match c.cancel {
+            Some(ct) if ct.is_cancelled() => {
+                return MemberTokenDecision::RateLimited(IngressError::HubTokenRevoked);
+            }
+            Some(_) => {}
+            None => {
+                // Cache removed the cancel handle (marked inactive) while DB row
+                // passed revoked/expiry checks: fail closed transiently.
+                return MemberTokenDecision::Direct(IngressError::HubBusyRetry);
+            }
+        }
+    }
+    MemberTokenDecision::Active
+}
+
+/// Pre-commit and post-commit liveness recheck with an explicit fresh clock
+/// instant `at`. Classifies expiry (`at >= expires_at`) strictly BEFORE cached
+/// cancellation so natural expiry is never misclassified as revocation ([P2-B2]).
+fn check_liveness(
+    secure: bool,
+    has_runtime_config_file: bool,
+    shutdown: bool,
+    within_deadline: bool,
+    row_expires_at: Option<DateTime<Utc>>,
+    opt_cancel: Option<&CancellationToken>,
+    at: DateTime<Utc>,
+) -> MemberTokenDecision {
+    if let Err(err) = check_fixed_secure(secure, has_runtime_config_file) {
+        return MemberTokenDecision::Direct(err);
+    }
+    if shutdown || !within_deadline {
+        return MemberTokenDecision::Direct(IngressError::HubBusyRetry);
+    }
+    if row_expires_at.is_some_and(|e| at >= e) {
+        return MemberTokenDecision::RateLimited(IngressError::HubTokenExpired);
+    }
+    if opt_cancel.is_some_and(CancellationToken::is_cancelled) {
+        return MemberTokenDecision::RateLimited(IngressError::HubTokenRevoked);
+    }
+    MemberTokenDecision::Active
+}
+
+fn map_pg_error_code(code: Option<&str>) -> IngressError {
+    match code {
+        Some("40001") | Some("55P03") | Some("57014") => IngressError::HubBusyRetry,
+        Some(c) if c.starts_with("42") || c.starts_with("22") || c.starts_with("23") => {
+            IngressError::HubStateUnavailable
+        }
+        _ => IngressError::HubBusyRetry,
+    }
+}
+
+#[cfg(feature = "account-observe")]
+fn map_pg_error(err: &tokio_postgres::Error) -> IngressError {
+    map_pg_error_code(err.code().map(|s| s.code()))
+}
+
+fn json_no_store(status: StatusCode, body: Vec<u8>) -> Resp {
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn error_response(err: IngressError, retry_after: Option<i64>) -> Resp {
+    let body = serde_json::to_vec(&err.error_json()).unwrap_or_default();
+    let mut resp = json_no_store(err.status(), body);
+    if let Some(allow) = err.allow_header() {
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static(allow));
+    }
+    if err == IngressError::HubTokenRateLimited {
+        if let Some(secs) = retry_after {
+            if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+        }
+    }
+    resp
+}
+
+fn trailing_slash_not_found() -> Resp {
+    let body = serde_json::to_vec(&json!({ "detail": "Not Found" })).unwrap_or_default();
+    json_no_store(StatusCode::NOT_FOUND, body)
+}
+
+#[cfg(feature = "account-observe")]
+const OBSERVE_DEADLINE: Duration = Duration::from_secs(2);
+
+#[cfg(feature = "account-observe")]
+const TX_SETTINGS: [&str; 3] = [
+    "SET LOCAL lock_timeout = '100ms'",
+    "SET LOCAL statement_timeout = '500ms'",
+    "SET LOCAL idle_in_transaction_session_timeout = '2s'",
+];
+
+#[cfg(feature = "account-observe")]
+const METADATA_SQL: &str = "SELECT
+    COALESCE((
+        SELECT count(*) = 4
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'mailhub'
+          AND c.relname IN ('hub_meta', 'access_tokens', 'identities', 'devices')
+          AND c.relkind = 'r'
+          AND NOT c.relhassubclass
+          AND NOT c.relrowsecurity
+          AND NOT c.relforcerowsecurity
+          AND NOT pg_catalog.row_security_active(c.oid)
+    ), false),
+    COALESCE((
+        SELECT CASE
+            WHEN pg_catalog.pg_column_compression(v) IS NULL
+             AND pg_catalog.pg_column_size(v) <= 512
+            THEN v = pg_catalog.to_jsonb($1::text)
+            ELSE false
+        END
+        FROM mailhub.hub_meta
+        WHERE k = 'hub_id'
+    ), false)";
+
+#[cfg(feature = "account-observe")]
+const TOKEN_SQL: &str = "SELECT id, kind, expires_at, revoked_at
+    FROM mailhub.access_tokens
+    WHERE token_hash = $1
+    FOR SHARE";
+
+#[cfg(feature = "account-observe")]
+const IDENTITY_SQL: &str = "SELECT fingerprint, account_incarnation, shared_key_enabled
+    FROM mailhub.identities
+    WHERE slug = $1
+    FOR SHARE";
+
+#[cfg(feature = "account-observe")]
+const DEVICE_SQL: &str = "SELECT public_key
+    FROM mailhub.devices
+    WHERE slug = $1
+      AND device_id = $2
+      AND public_key IS NOT NULL
+      AND revoked_at IS NULL
+    FOR SHARE";
+
+// Fast recycling does not roll back. Arm synchronously on checkout, before
+// starting BEGIN; only an acknowledged commit() or rollback() disarms it.
+#[cfg(feature = "account-observe")]
+struct Checkout(Option<Object>);
+
+#[cfg(feature = "account-observe")]
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            drop(Object::take(c));
+        }
+    }
+}
+
+#[cfg(feature = "account-observe")]
+enum TxOutcome {
+    Ok {
+        bytes: Vec<u8>,
+        expires_at: Option<DateTime<Utc>>,
+    },
+    RateLimited(IngressError),
+    Err(IngressError),
+}
+
+#[cfg(feature = "account-observe")]
+enum ObserveResult {
+    Ok(Vec<u8>),
+    Err(IngressError, Option<i64>),
+}
+
+#[cfg(feature = "account-observe")]
+async fn rollback_with(
+    tx: deadpool_postgres::Transaction<'_>,
+    out: TxOutcome,
+) -> (TxOutcome, bool) {
+    let clean = tx.rollback().await.is_ok();
+    (out, clean)
+}
+
+#[cfg(feature = "account-observe")]
+async fn run_snapshot_tx(
+    hub: &Hub,
+    ingress: &ParsedIngress,
+    cached: Option<&CachedTokenObservation>,
+    opt_cancel: Option<&CancellationToken>,
+    until: Instant,
+    tx: deadpool_postgres::Transaction<'_>,
+    #[cfg(test)] audit: Option<&pg_tests::Audit<'_>>,
+) -> (TxOutcome, bool) {
+    for setting in TX_SETTINGS {
+        if let Err(e) = db::execute(&tx, setting, &[]).await {
+            let mapped = map_pg_error(&e);
+            if e.as_db_error().is_some() {
+                return rollback_with(tx, TxOutcome::Err(mapped)).await;
+            }
+            return (TxOutcome::Err(mapped), false);
+        }
+    }
+    if let Err(err) = check_fixed_secure(hub.cfg.secure, hub.cfg.runtime_config_file.is_some()) {
+        return rollback_with(tx, TxOutcome::Err(err)).await;
+    }
+    if hub.shutdown.is_cancelled() || Instant::now() >= until {
+        return rollback_with(tx, TxOutcome::Err(IngressError::HubBusyRetry)).await;
+    }
+    #[cfg(test)]
+    if let Some(a) = audit {
+        a.before_queries(&tx).await;
+    }
+
+    // 1. Base-table/RLS guard across all 4 tables + canonical hub_id check.
+    let meta = match db::query_one(&tx, METADATA_SQL, &[&hub.hub_id]).await {
+        Ok(row) => row,
+        Err(e) => {
+            #[cfg(test)]
+            if let Some(a) = audit {
+                a.record_sqlstate(&e);
+            }
+            let mapped = map_pg_error(&e);
+            if e.as_db_error().is_some() {
+                return rollback_with(tx, TxOutcome::Err(mapped)).await;
+            }
+            return (TxOutcome::Err(mapped), false);
+        }
+    };
+    let visible = meta.try_get::<_, bool>(0).unwrap_or(false);
+    let hub_id_ok = meta.try_get::<_, bool>(1).unwrap_or(false);
+    if !visible || !hub_id_ok {
+        return rollback_with(tx, TxOutcome::Err(IngressError::HubStateUnavailable)).await;
+    }
+
+    // 2. Authoritative member token check (`access_tokens FOR SHARE`, redacted param).
+    #[cfg(test)]
+    if let Some(a) = audit {
+        a.before_table_query(pg_tests::LockTable::Tokens, &tx).await;
+    }
+    let tok_res = db::query_opt(
+        &tx,
+        TOKEN_SQL,
+        &[&SecretParam(ingress.token_hash.0.as_slice())],
+    )
+    .await;
+    #[cfg(test)]
+    if let Some(a) = audit {
+        a.after_table_query(pg_tests::LockTable::Tokens, &tx, tok_res.as_ref().err())
+            .await;
+    }
+    let tok_row = match tok_res {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return rollback_with(tx, TxOutcome::RateLimited(IngressError::HubTokenInvalid)).await;
+        }
+        Err(e) => {
+            let mapped = map_pg_error(&e);
+            if e.as_db_error().is_some() {
+                return rollback_with(tx, TxOutcome::Err(mapped)).await;
+            }
+            return (TxOutcome::Err(mapped), false);
+        }
+    };
+    let (Ok(member_id), Ok(kind), Ok(expires_at), Ok(revoked_at)) = (
+        tok_row.try_get::<_, String>(0),
+        tok_row.try_get::<_, String>(1),
+        tok_row.try_get::<_, Option<DateTime<Utc>>>(2),
+        tok_row.try_get::<_, Option<DateTime<Utc>>>(3),
+    ) else {
+        return rollback_with(tx, TxOutcome::Err(IngressError::HubStateUnavailable)).await;
+    };
+    let cached_view = cached.map(|c| CachedTokenView {
+        id: c.id.as_str(),
+        expires_at: c.expires_at,
+        cancel: c.cancel.as_ref(),
+    });
+    match evaluate_member_token_row(
+        &member_id,
+        &kind,
+        expires_at,
+        revoked_at,
+        cached_view.as_ref(),
+        clock::now(),
+    ) {
+        MemberTokenDecision::Active => {}
+        MemberTokenDecision::RateLimited(err) => {
+            return rollback_with(tx, TxOutcome::RateLimited(err)).await;
+        }
+        MemberTokenDecision::Direct(err) => {
+            return rollback_with(tx, TxOutcome::Err(err)).await;
+        }
+    }
+
+    // 3. Authoritative account, owner & incarnation (`identities FOR SHARE`).
+    #[cfg(test)]
+    if let Some(a) = audit {
+        a.before_table_query(pg_tests::LockTable::Identities, &tx)
+            .await;
+    }
+    let id_res = db::query_opt(&tx, IDENTITY_SQL, &[&ingress.request.slug]).await;
+    #[cfg(test)]
+    if let Some(a) = audit {
+        a.after_table_query(pg_tests::LockTable::Identities, &tx, id_res.as_ref().err())
+            .await;
+    }
+    let id_row = match id_res {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return rollback_with(tx, TxOutcome::Err(IngressError::AccountAuthFailed)).await;
+        }
+        Err(e) => {
+            let mapped = map_pg_error(&e);
+            if e.as_db_error().is_some() {
+                return rollback_with(tx, TxOutcome::Err(mapped)).await;
+            }
+            return (TxOutcome::Err(mapped), false);
+        }
+    };
+    let (Ok(stored_fp), Ok(account_incarnation), Ok(shared_key_enabled)) = (
+        id_row.try_get::<_, String>(0),
+        id_row.try_get::<_, String>(1),
+        id_row.try_get::<_, bool>(2),
+    ) else {
+        return rollback_with(tx, TxOutcome::Err(IngressError::HubStateUnavailable)).await;
+    };
+    if !is_canonical_lower_hex(&stored_fp, HEX64_LEN) || !is_canonical_uuid_v4(&account_incarnation)
+    {
+        return rollback_with(tx, TxOutcome::Err(IngressError::HubStateUnavailable)).await;
+    }
+
+    // Shared-secret-first credential verification, then strict unpadded `dev1.`
+    // against locked `devices FOR SHARE` using explicit fresh clock::now().
+    let presented_fp = auth::fingerprint(ingress.org_auth.secret());
+    let verified = if shared_key_enabled
+        && auth::ct_eq(stored_fp.as_bytes(), presented_fp.as_bytes())
+    {
+        VerifiedAccount {
+            auth_kind: AuthKind::SharedSecret,
+            device_id: None,
+            owner: owner_token(&ingress.request.slug, &stored_fp),
+        }
+    } else {
+        let Some(parsed_dev) = parse_device_auth_strict(ingress.org_auth.secret()) else {
+            return rollback_with(tx, TxOutcome::Err(IngressError::AccountAuthFailed)).await;
+        };
+        #[cfg(test)]
+        if let Some(a) = audit {
+            a.before_table_query(pg_tests::LockTable::Devices, &tx)
+                .await;
+        }
+        let dev_res = db::query_opt(
+            &tx,
+            DEVICE_SQL,
+            &[&ingress.request.slug, &parsed_dev.device_id],
+        )
+        .await;
+        #[cfg(test)]
+        if let Some(a) = audit {
+            a.after_table_query(pg_tests::LockTable::Devices, &tx, dev_res.as_ref().err())
+                .await;
+        }
+        let dev_row = match dev_res {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return rollback_with(tx, TxOutcome::Err(IngressError::AccountAuthFailed)).await;
+            }
+            Err(e) => {
+                let mapped = map_pg_error(&e);
+                if e.as_db_error().is_some() {
+                    return rollback_with(tx, TxOutcome::Err(mapped)).await;
+                }
+                return (TxOutcome::Err(mapped), false);
+            }
+        };
+        let Ok(stored_pub) = dev_row.try_get::<_, String>(0) else {
+            return rollback_with(tx, TxOutcome::Err(IngressError::HubStateUnavailable)).await;
+        };
+        if let Err(err) = verify_device_auth_strict(
+            &ingress.request.slug,
+            &parsed_dev,
+            &stored_pub,
+            clock::now().timestamp_millis(),
+        ) {
+            return rollback_with(tx, TxOutcome::Err(err)).await;
+        }
+        VerifiedAccount {
+            auth_kind: AuthKind::DeviceKey,
+            device_id: Some(parsed_dev.device_id.to_string()),
+            owner: owner_token(&ingress.request.slug, &stored_fp),
+        }
+    };
+
+    let obs = ObservationV1 {
+        request_id: ingress.request.request_id.clone(),
+        purpose: ingress.request.purpose,
+        hub_id: hub.hub_id.clone(),
+        member_id,
+        slug: ingress.request.slug.clone(),
+        owner: verified.owner,
+        account_incarnation,
+        auth_kind: verified.auth_kind,
+        device_id: verified.device_id,
+    };
+    let bytes = match encode_observation_v1(&obs) {
+        Ok(b) => b,
+        Err(err) => return rollback_with(tx, TxOutcome::Err(err)).await,
+    };
+
+    // Pre-commit liveness recheck using explicit fresh clock::now().
+    match check_liveness(
+        hub.cfg.secure,
+        hub.cfg.runtime_config_file.is_some(),
+        hub.shutdown.is_cancelled(),
+        Instant::now() < until,
+        expires_at,
+        opt_cancel,
+        clock::now(),
+    ) {
+        MemberTokenDecision::Active => {}
+        MemberTokenDecision::RateLimited(err) => {
+            return rollback_with(tx, TxOutcome::RateLimited(err)).await;
+        }
+        MemberTokenDecision::Direct(err) => {
+            return rollback_with(tx, TxOutcome::Err(err)).await;
+        }
+    }
+
+    match tx.commit().await {
+        Ok(()) => (TxOutcome::Ok { bytes, expires_at }, true),
+        Err(e) => (TxOutcome::Err(map_pg_error(&e)), false),
+    }
+}
+
+#[cfg(feature = "account-observe")]
+fn apply_rate_limit(hub: &Hub, peer_ip: Option<IpAddr>, err: IngressError) -> ObserveResult {
+    if let Some(retry_after) = hub.tokens.record_bad_token_ip(peer_ip) {
+        ObserveResult::Err(IngressError::HubTokenRateLimited, Some(retry_after))
+    } else {
+        ObserveResult::Err(err, None)
+    }
+}
+
+#[cfg(feature = "account-observe")]
+async fn observe_snapshot(
+    hub: &Hub,
+    ingress: &ParsedIngress,
+    peer_ip: Option<IpAddr>,
+    #[cfg(test)] audit: Option<&pg_tests::Audit<'_>>,
+) -> ObserveResult {
+    if let Err(err) = check_fixed_secure(hub.cfg.secure, hub.cfg.runtime_config_file.is_some()) {
+        return ObserveResult::Err(err, None);
+    }
+    if !is_canonical_uuid_non_nil(&hub.hub_id) {
+        return ObserveResult::Err(IngressError::HubStateUnavailable, None);
+    }
+    if hub.shutdown.is_cancelled() {
+        return ObserveResult::Err(IngressError::HubBusyRetry, None);
+    }
+
+    let until = Instant::now() + OBSERVE_DEADLINE;
+    // Read-only cache peek (zero mutation of `state`, `touches`, or `rate`).
+    let cached = hub.tokens.peek_cached_by_hash(&ingress.token_hash.0);
+    let opt_cancel = cached.as_ref().and_then(|c| c.cancel.clone());
+    // Only arm the `select!` abort branch on a currently-uncancelled live handle so
+    // an already-cancelled expired handle still reaches the authoritative DB expiry check.
+    let live_cancel = opt_cancel.as_ref().filter(|ct| !ct.is_cancelled()).cloned();
+    let cancel_wait = async {
+        match &live_cancel {
+            Some(ct) => ct.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+
+    let work = async {
+        let conn = match hub.db.get().await {
+            Ok(c) => c,
+            Err(_) => return TxOutcome::Err(IngressError::HubBusyRetry),
+        };
+        let mut guard = Checkout(Some(conn));
+        if let Err(err) = check_fixed_secure(hub.cfg.secure, hub.cfg.runtime_config_file.is_some())
+        {
+            drop(guard.0.take());
+            return TxOutcome::Err(err);
+        }
+        if hub.shutdown.is_cancelled() || Instant::now() >= until {
+            drop(guard.0.take());
+            return TxOutcome::Err(IngressError::HubBusyRetry);
+        }
+        let (tx_outcome, clean_end) = {
+            let Some(c) = guard.0.as_mut() else {
+                return TxOutcome::Err(IngressError::HubBusyRetry);
+            };
+            #[cfg(test)]
+            if let Some(a) = audit {
+                a.checked(c).await;
+            }
+            let tx = match c
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(false)
+                .start()
+                .await
+            {
+                Ok(tx) => tx,
+                Err(e) => return TxOutcome::Err(map_pg_error(&e)),
+            };
+            run_snapshot_tx(
+                hub,
+                ingress,
+                cached.as_ref(),
+                opt_cancel.as_ref(),
+                until,
+                tx,
+                #[cfg(test)]
+                audit,
+            )
+            .await
+        };
+        if clean_end {
+            // Only an acknowledged commit() or rollback() permits ordinary pool return.
+            drop(guard.0.take());
+        }
+        drop(guard);
+        #[cfg(test)]
+        if let Some(a) = audit {
+            a.on_tx_finished(clean_end, matches!(tx_outcome, TxOutcome::Ok { .. }));
+        }
+        tx_outcome
+    };
+
+    let outcome = tokio::select! {
+        biased;
+        _ = hub.shutdown.cancelled() => TxOutcome::Err(IngressError::HubBusyRetry),
+        _ = cancel_wait => TxOutcome::Err(IngressError::HubBusyRetry),
+        _ = tokio::time::sleep_until(until) => TxOutcome::Err(IngressError::HubBusyRetry),
+        res = work => res,
+    };
+
+    // By this point `work`, `tx`, and `Checkout` are completely dropped/released.
+    // Rate-limiter calls below never hold a PG transaction or connection ([P2-B2]).
+    match outcome {
+        TxOutcome::Ok { bytes, expires_at } => match check_liveness(
+            hub.cfg.secure,
+            hub.cfg.runtime_config_file.is_some(),
+            hub.shutdown.is_cancelled(),
+            Instant::now() < until,
+            expires_at,
+            opt_cancel.as_ref(),
+            clock::now(),
+        ) {
+            MemberTokenDecision::Active => ObserveResult::Ok(bytes),
+            MemberTokenDecision::RateLimited(err) => {
+                #[cfg(test)]
+                if let Some(a) = audit {
+                    a.before_rate_limit().await;
+                }
+                apply_rate_limit(hub, peer_ip, err)
+            }
+            MemberTokenDecision::Direct(err) => ObserveResult::Err(err, None),
+        },
+        TxOutcome::RateLimited(err) => {
+            #[cfg(test)]
+            if let Some(a) = audit {
+                a.before_rate_limit().await;
+            }
+            apply_rate_limit(hub, peer_ip, err)
+        }
+        TxOutcome::Err(err) => ObserveResult::Err(err, None),
+    }
+}
+
+#[cfg(feature = "account-observe")]
+fn finish_err(
+    path: &'static str,
+    slugs: &[String],
+    err: IngressError,
+    retry_after: Option<i64>,
+    t0: StdInstant,
+) -> Resp {
+    let resp = error_response(err, retry_after);
+    let status = resp.status();
+    let refusal = status.is_client_error().then_some(crate::log::Refusal {
+        to: None,
+        detail: Some(err.detail()),
+    });
+    crate::log::request_line(path, slugs, status.as_u16(), t0.elapsed(), refusal);
+    resp
+}
+
+/// Dedicated fixed-secure, read-only, non-CORS, non-echoing handler for
+/// `/api/account/v1/observe` and `/api/account/v1/observe/`, intercepted in
+/// `api::dispatch` before `auth::logged_slugs`, `web::cors`, and `authorize()`.
+#[cfg(feature = "account-observe")]
+#[tracing::instrument(level = "debug", skip_all)]
+pub(crate) async fn dispatch_observe(hub: Arc<Hub>, mut req: Req, t0: StdInstant) -> Resp {
+    let empty_slugs = safe_logged_slugs(None);
+    if is_observe_trailing_slash_path(&req.path) {
+        let resp = trailing_slash_not_found();
+        crate::log::request_line(
+            OBSERVE_PATH_TRAILING_SLASH,
+            &empty_slugs,
+            StatusCode::NOT_FOUND.as_u16(),
+            t0.elapsed(),
+            Some(crate::log::Refusal {
+                to: None,
+                detail: Some("Not Found"),
+            }),
+        );
+        return resp;
+    }
+
+    if let Err(err) = check_fixed_secure(hub.cfg.secure, hub.cfg.runtime_config_file.is_some()) {
+        return finish_err(OBSERVE_PATH, &empty_slugs, err, None, t0);
+    }
+    if req.method != Method::POST {
+        return finish_err(
+            OBSERVE_PATH,
+            &empty_slugs,
+            IngressError::MethodNotAllowed,
+            None,
+            t0,
+        );
+    }
+    let token_hash = match parse_hub_token_header(&req.headers) {
+        Ok(h) => h,
+        Err(err) => return finish_err(OBSERVE_PATH, &empty_slugs, err, None, t0),
+    };
+    let org_auth = match parse_org_auth_header(&req.headers) {
+        Ok(a) => a,
+        Err(err) => return finish_err(OBSERVE_PATH, &empty_slugs, err, None, t0),
+    };
+    let body = std::mem::take(&mut req.body);
+    let body_bytes = match http_body_util::Limited::new(body, MAX_REQUEST_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+            return finish_err(
+                OBSERVE_PATH,
+                &empty_slugs,
+                IngressError::BodyTooLarge,
+                None,
+                t0,
+            );
+        }
+        Err(_) => {
+            return finish_err(
+                OBSERVE_PATH,
+                &empty_slugs,
+                IngressError::InvalidRequest,
+                None,
+                t0,
+            );
+        }
+    };
+    let request = match parse_observe_request(&body_bytes) {
+        Ok(r) => r,
+        Err(err) => return finish_err(OBSERVE_PATH, &empty_slugs, err, None, t0),
+    };
+    if org_auth.slug() != request.slug {
+        return finish_err(
+            OBSERVE_PATH,
+            &empty_slugs,
+            IngressError::InvalidRequest,
+            None,
+            t0,
+        );
+    }
+
+    let ingress = ParsedIngress {
+        token_hash,
+        org_auth,
+        request,
+    };
+    match observe_snapshot(
+        &hub,
+        &ingress,
+        req.peer_ip,
+        #[cfg(test)]
+        None,
+    )
+    .await
+    {
+        ObserveResult::Ok(bytes) => {
+            let slugs = safe_logged_slugs(Some(&ingress));
+            crate::log::request_line(
+                OBSERVE_PATH,
+                &slugs,
+                StatusCode::OK.as_u16(),
+                t0.elapsed(),
+                None,
+            );
+            json_no_store(StatusCode::OK, bytes)
+        }
+        ObserveResult::Err(err, retry_after) => {
+            finish_err(OBSERVE_PATH, &empty_slugs, err, retry_after, t0)
+        }
+    }
+}
+
+#[cfg(all(test, feature = "account-observe"))]
+mod pg_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1445,6 +2222,613 @@ mod tests {
             let j = err.error_json();
             assert_eq!(j["code"], code);
             assert!(!j["detail"].as_str().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn expiry_classified_before_cached_cancellation_and_custody_rules() {
+        let now = DateTime::parse_from_rfc3339("2026-12-21T15:00:00.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let future = now + chrono::Duration::milliseconds(1);
+        let past = now - chrono::Duration::milliseconds(1);
+
+        // Corrupt stored member ID fails closed as 503 even if expired/revoked.
+        for bad_id in ["bad_id", "tok_0123456789abcdeF", "tok_short"] {
+            assert_eq!(
+                evaluate_member_token_row(bad_id, "member", Some(past), Some(past), None, now),
+                MemberTokenDecision::Direct(IngressError::HubStateUnavailable)
+            );
+        }
+
+        // Authoritative DB revoked_at beats non-revoked states and is rate-limited.
+        assert_eq!(
+            evaluate_member_token_row(
+                VALID_MEMBER_ID,
+                "member",
+                Some(future),
+                Some(past),
+                None,
+                now
+            ),
+            MemberTokenDecision::RateLimited(IngressError::HubTokenRevoked)
+        );
+
+        // [P2-B2] Natural expiry (at >= expires_at) MUST classify as HubTokenExpired
+        // strictly BEFORE checking a cancelled cached CancellationToken (whether
+        // cancelled or removed from st.cancels by reconcile_memory/reload).
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cached_cancelled_at_boundary = CachedTokenView {
+            id: VALID_MEMBER_ID,
+            expires_at: Some(now),
+            cancel: Some(&cancelled),
+        };
+        assert_eq!(
+            evaluate_member_token_row(
+                VALID_MEMBER_ID,
+                "member",
+                Some(now),
+                None,
+                Some(&cached_cancelled_at_boundary),
+                now
+            ),
+            MemberTokenDecision::RateLimited(IngressError::HubTokenExpired)
+        );
+        let cached_removed_expired = CachedTokenView {
+            id: VALID_MEMBER_ID,
+            expires_at: Some(past),
+            cancel: None,
+        };
+        assert_eq!(
+            evaluate_member_token_row(
+                VALID_MEMBER_ID,
+                "member",
+                Some(past),
+                None,
+                Some(&cached_removed_expired),
+                now
+            ),
+            MemberTokenDecision::RateLimited(IngressError::HubTokenExpired)
+        );
+
+        // Active operator token -> 403 hub_token_scope (direct, no IP rate-limit);
+        // expired operator token -> 403 hub_token_expired (rate-limited).
+        assert_eq!(
+            evaluate_member_token_row(VALID_MEMBER_ID, "operator", Some(future), None, None, now),
+            MemberTokenDecision::Direct(IngressError::HubTokenScope)
+        );
+        assert_eq!(
+            evaluate_member_token_row(VALID_MEMBER_ID, "operator", Some(now), None, None, now),
+            MemberTokenDecision::RateLimited(IngressError::HubTokenExpired)
+        );
+
+        // Cold cache (None) succeeds against authoritative DB row.
+        assert_eq!(
+            evaluate_member_token_row(VALID_MEMBER_ID, "member", Some(future), None, None, now),
+            MemberTokenDecision::Active
+        );
+
+        // Cache metadata mismatch or inactive cache disagreement -> 503 hub_busy_retry.
+        let live_ct = CancellationToken::new();
+        let bad_id_cache = CachedTokenView {
+            id: "tok_fedcba9876543210",
+            expires_at: Some(future),
+            cancel: Some(&live_ct),
+        };
+        assert_eq!(
+            evaluate_member_token_row(
+                VALID_MEMBER_ID,
+                "member",
+                Some(future),
+                None,
+                Some(&bad_id_cache),
+                now
+            ),
+            MemberTokenDecision::Direct(IngressError::HubBusyRetry)
+        );
+        let bad_exp_cache = CachedTokenView {
+            id: VALID_MEMBER_ID,
+            expires_at: None,
+            cancel: Some(&live_ct),
+        };
+        assert_eq!(
+            evaluate_member_token_row(
+                VALID_MEMBER_ID,
+                "member",
+                Some(future),
+                None,
+                Some(&bad_exp_cache),
+                now
+            ),
+            MemberTokenDecision::Direct(IngressError::HubBusyRetry)
+        );
+        let missing_cancel_cache = CachedTokenView {
+            id: VALID_MEMBER_ID,
+            expires_at: Some(future),
+            cancel: None,
+        };
+        assert_eq!(
+            evaluate_member_token_row(
+                VALID_MEMBER_ID,
+                "member",
+                Some(future),
+                None,
+                Some(&missing_cancel_cache),
+                now
+            ),
+            MemberTokenDecision::Direct(IngressError::HubBusyRetry)
+        );
+
+        // Non-expired cancelled handle -> 403 hub_token_revoked; live handle -> Active.
+        let non_expired_cancelled = CachedTokenView {
+            id: VALID_MEMBER_ID,
+            expires_at: Some(future),
+            cancel: Some(&cancelled),
+        };
+        assert_eq!(
+            evaluate_member_token_row(
+                VALID_MEMBER_ID,
+                "member",
+                Some(future),
+                None,
+                Some(&non_expired_cancelled),
+                now
+            ),
+            MemberTokenDecision::RateLimited(IngressError::HubTokenRevoked)
+        );
+        let active_cache = CachedTokenView {
+            id: VALID_MEMBER_ID,
+            expires_at: Some(future),
+            cancel: Some(&live_ct),
+        };
+        assert_eq!(
+            evaluate_member_token_row(
+                VALID_MEMBER_ID,
+                "member",
+                Some(future),
+                None,
+                Some(&active_cache),
+                now
+            ),
+            MemberTokenDecision::Active
+        );
+
+        // Pre/post-commit liveness recheck: expiry strictly before cached cancellation.
+        assert_eq!(
+            check_liveness(false, false, false, true, Some(future), Some(&live_ct), now),
+            MemberTokenDecision::Direct(IngressError::HubNotSecure)
+        );
+        assert_eq!(
+            check_liveness(true, true, false, true, Some(future), Some(&live_ct), now),
+            MemberTokenDecision::Direct(IngressError::HubPolicyNotFixed)
+        );
+        assert_eq!(
+            check_liveness(true, false, true, true, Some(future), Some(&live_ct), now),
+            MemberTokenDecision::Direct(IngressError::HubBusyRetry)
+        );
+        assert_eq!(
+            check_liveness(true, false, false, false, Some(future), Some(&live_ct), now),
+            MemberTokenDecision::Direct(IngressError::HubBusyRetry)
+        );
+        assert_eq!(
+            check_liveness(true, false, false, true, Some(now), Some(&cancelled), now),
+            MemberTokenDecision::RateLimited(IngressError::HubTokenExpired)
+        );
+        assert_eq!(
+            check_liveness(
+                true,
+                false,
+                false,
+                true,
+                Some(future),
+                Some(&cancelled),
+                now
+            ),
+            MemberTokenDecision::RateLimited(IngressError::HubTokenRevoked)
+        );
+        assert_eq!(
+            check_liveness(true, false, false, true, Some(future), Some(&live_ct), now),
+            MemberTokenDecision::Active
+        );
+
+        // SQLSTATE mapping: zero plain-text 500 leaks.
+        for retry_code in [
+            Some("40001"),
+            Some("55P03"),
+            Some("57014"),
+            Some("08006"),
+            None,
+        ] {
+            assert_eq!(map_pg_error_code(retry_code), IngressError::HubBusyRetry);
+        }
+        for unavail_code in [Some("42P01"), Some("42501"), Some("22P02"), Some("23505")] {
+            assert_eq!(
+                map_pg_error_code(unavail_code),
+                IngressError::HubStateUnavailable
+            );
+        }
+
+        // Every error response and trailing-slash 404 sets JSON + Cache-Control: no-store.
+        let r_404 = trailing_slash_not_found();
+        assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            r_404.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(
+            r_404.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert!(r_404.headers().get(header::LOCATION).is_none());
+
+        let r_405 = error_response(IngressError::MethodNotAllowed, None);
+        assert_eq!(r_405.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(r_405.headers().get(header::ALLOW).unwrap(), "POST");
+        assert_eq!(
+            r_405.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        let r_429 = error_response(IngressError::HubTokenRateLimited, Some(45));
+        assert_eq!(r_429.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r_429.headers().get(header::RETRY_AFTER).unwrap(), "45");
+        assert_eq!(
+            r_429.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+    }
+
+    fn offline_dispatch_hub(
+        secure: bool,
+        runtime_file: Option<&str>,
+        web_origins: &str,
+    ) -> std::sync::Arc<crate::api::Hub> {
+        let mut vars: std::collections::HashMap<String, String> = [
+            (
+                "HUB_DATABASE_URL".into(),
+                "postgres://hubtest:unused@127.0.0.1:1/unused".into(),
+            ),
+            ("HUB_SECURE".into(), if secure { "1" } else { "0" }.into()),
+            ("HUB_WEB_ORIGINS".into(), web_origins.into()),
+        ]
+        .into_iter()
+        .collect();
+        if let Some(path) = runtime_file {
+            vars.insert("HUB_RUNTIME_CONFIG_FILE".into(), path.into());
+        }
+        let cfg = crate::config::Config::from_vars(&vars).unwrap();
+        let db = crate::db::Db::from_pg(crate::db::Db::config_for(&cfg).unwrap(), 1).unwrap();
+        std::sync::Arc::new(crate::api::Hub {
+            cfg,
+            db,
+            hub_id: VALID_HUB_UUID.into(),
+            #[cfg(feature = "copy-test")]
+            route_key: crate::route_history::SignerState {
+                key: SigningKey::from_bytes(&[7u8; 32]),
+                version: "1".into(),
+                history: Vec::new(),
+            },
+            #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+            route_keys: Vec::new(),
+            presence: Default::default(),
+            routes: Default::default(),
+            typing: Default::default(),
+            shutdown: CancellationToken::new(),
+            writing: papaya::HashSet::new(),
+            door: Default::default(),
+            push_dns: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            push_delivery_dns: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            push_dns_addresses: std::sync::Arc::new(papaya::HashSet::new()),
+            translate: Default::default(),
+            blocks: Default::default(),
+            lockdown: Default::default(),
+            streams: Default::default(),
+            reactions_rate: Default::default(),
+            tokens: Default::default(),
+            _watch_stop: crate::api::CancelOnDrop(CancellationToken::new()),
+            feed_fanout: std::sync::Arc::new(tokio::sync::Notify::new()),
+            feed_viewers: Default::default(),
+        })
+    }
+
+    async fn send_offline(
+        hub: &std::sync::Arc<crate::api::Hub>,
+        public: bool,
+        req: http::Request<Body>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        use http_body_util::BodyExt as _;
+        let resp = if public {
+            crate::api::dispatch_public(hub.clone(), req).await
+        } else {
+            crate::api::dispatch(hub.clone(), req).await
+        };
+        let (parts, body) = resp.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes().to_vec();
+        (parts.status, parts.headers, bytes)
+    }
+
+    #[cfg(not(feature = "account-observe"))]
+    #[tokio::test]
+    async fn dispatch_feature_off_preserves_legacy_route_cors_and_features() {
+        assert!(!crate::api::ops::FEATURES
+            .iter()
+            .any(|f| f.contains("account_observ") || f.contains("account-observ")));
+
+        // Open hub with CORS enabled: route is absent (legacy 404 without no-store;
+        // OPTIONS hits legacy CORS preflight 204).
+        let open = offline_dispatch_hub(false, None, "*");
+        for path in [OBSERVE_PATH, OBSERVE_PATH_TRAILING_SLASH] {
+            let req = http::Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::ORIGIN, "https://chat.example.com")
+                .body(Body::empty())
+                .unwrap();
+            let (st, hdrs, body) = send_offline(&open, false, req).await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+            assert!(hdrs.get(header::CACHE_CONTROL).is_none());
+            assert_eq!(
+                hdrs.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                "https://chat.example.com"
+            );
+            let j: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(j["detail"], "Not Found");
+        }
+        let preflight = http::Request::builder()
+            .method(Method::OPTIONS)
+            .uri(OBSERVE_PATH)
+            .header(header::ORIGIN, "https://chat.example.com")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap();
+        let (st, hdrs, _) = send_offline(&open, false, preflight).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        assert_eq!(
+            hdrs.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "https://chat.example.com"
+        );
+
+        // Secure hub: missing token hits legacy authorize() 403 without no-store.
+        let secure = offline_dispatch_hub(true, None, "*");
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri(OBSERVE_PATH)
+            .header(header::ORIGIN, "https://chat.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let (st, hdrs, body) = send_offline(&secure, false, req).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(hdrs.get(header::CACHE_CONTROL).is_none());
+        assert_eq!(
+            hdrs.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+            "https://chat.example.com"
+        );
+        let j: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j["code"], "hub_token_required");
+    }
+
+    #[cfg(feature = "account-observe")]
+    #[tokio::test]
+    async fn dispatch_feature_on_intercepts_canonical_trailing_slash_cors_options_and_redacts_logs()
+    {
+        assert!(!crate::api::ops::FEATURES
+            .iter()
+            .any(|f| f.contains("account_observ") || f.contains("account-observ")));
+
+        crate::log::arm_capture();
+        let sentinel = "SECRET_SENTINEL_OBSERVE_LEAK";
+        let leak_hdr = format!("{sentinel}:raw_secret bob:extra");
+
+        let assert_no_cors_no_store = |hdrs: &HeaderMap| {
+            assert_eq!(hdrs.get(header::CONTENT_TYPE).unwrap(), "application/json");
+            assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+            assert!(hdrs.get(header::LOCATION).is_none());
+            assert!(hdrs.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+            assert!(hdrs.get(header::ACCESS_CONTROL_ALLOW_METHODS).is_none());
+            assert!(hdrs.get(header::ACCESS_CONTROL_ALLOW_HEADERS).is_none());
+            assert!(hdrs.get(header::ACCESS_CONTROL_EXPOSE_HEADERS).is_none());
+            assert!(hdrs.get(header::VARY).is_none());
+        };
+
+        // 1. Trailing-slash route (raw and percent-encoded) on both main and public
+        //    listeners: 404 JSON + no-store, zero 307, zero CORS, zero authorize().
+        let fixed = offline_dispatch_hub(true, None, "*");
+        for public in [false, true] {
+            for (method, path) in [
+                (Method::POST, OBSERVE_PATH_TRAILING_SLASH),
+                (Method::GET, OBSERVE_PATH_TRAILING_SLASH),
+                (Method::OPTIONS, OBSERVE_PATH_TRAILING_SLASH),
+                (Method::POST, "/api/account/v1/observe%2F"),
+            ] {
+                let req = http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::ORIGIN, "https://chat.example.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(ORG_AUTH_HEADER, leak_hdr.as_str())
+                    .body(Body::empty())
+                    .unwrap();
+                let (st, hdrs, body) = send_offline(&fixed, public, req).await;
+                assert_eq!(st, StatusCode::NOT_FOUND);
+                assert_no_cors_no_store(&hdrs);
+                let j: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(j, json!({ "detail": "Not Found" }));
+            }
+        }
+
+        // 2. Open hub -> 403 hub_not_secure; runtime-config hub -> 503 hub_policy_not_fixed
+        //    even on OPTIONS CORS preflight, with zero CORS headers and no-store.
+        let open = offline_dispatch_hub(false, None, "*");
+        let rt_file = offline_dispatch_hub(true, Some("nonexistent-runtime-cfg.json"), "*");
+        for (hub, want_st, want_code) in [
+            (&open, StatusCode::FORBIDDEN, "hub_not_secure"),
+            (
+                &rt_file,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "hub_policy_not_fixed",
+            ),
+        ] {
+            for method in [Method::OPTIONS, Method::POST] {
+                let req = http::Request::builder()
+                    .method(method)
+                    .uri(OBSERVE_PATH)
+                    .header(header::ORIGIN, "https://chat.example.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(ORG_AUTH_HEADER, leak_hdr.as_str())
+                    .body(Body::empty())
+                    .unwrap();
+                let (st, hdrs, body) = send_offline(hub, false, req).await;
+                assert_eq!(st, want_st);
+                assert_no_cors_no_store(&hdrs);
+                let j: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(j["code"], want_code);
+                assert!(!String::from_utf8_lossy(&body).contains(sentinel));
+            }
+        }
+
+        // 3. Fixed-secure canonical route: OPTIONS/GET -> 405 Allow: POST (no CORS),
+        //    WebSocket -> 403 plain text, pre-DB 403/400/413 with zero echo and zero
+        //    hub.tokens cache/touch/rate writes.
+        for public in [false, true] {
+            for (method, uri) in [
+                (Method::OPTIONS, OBSERVE_PATH),
+                (Method::GET, OBSERVE_PATH),
+                (Method::OPTIONS, "/api/account/v1/%6fbserve"),
+            ] {
+                let req = http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::ORIGIN, "https://chat.example.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(ORG_AUTH_HEADER, leak_hdr.as_str())
+                    .body(Body::empty())
+                    .unwrap();
+                let (st, hdrs, body) = send_offline(&fixed, public, req).await;
+                assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+                assert_no_cors_no_store(&hdrs);
+                assert_eq!(hdrs.get(header::ALLOW).unwrap(), "POST");
+                let j: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(j["code"], "method_not_allowed");
+            }
+        }
+
+        // WebSocket upgrade refused 403 before observe on both listeners.
+        for public in [false, true] {
+            let ws_req = http::Request::builder()
+                .method(Method::GET)
+                .uri(OBSERVE_PATH)
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap();
+            let (st, _, _) = send_offline(&fixed, public, ws_req).await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+        }
+
+        let tok = valid_hub_token();
+        // Missing X-Hub-Token -> 403 hub_token_required.
+        let req_no_tok = http::Request::builder()
+            .method(Method::POST)
+            .uri(OBSERVE_PATH)
+            .header(header::ORIGIN, "https://chat.example.com")
+            .header(ORG_AUTH_HEADER, leak_hdr.as_str())
+            .body(Body::from(valid_body("alice", "register")))
+            .unwrap();
+        let (st, hdrs, body) = send_offline(&fixed, false, req_no_tok).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_no_cors_no_store(&hdrs);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["code"],
+            "hub_token_required"
+        );
+
+        // Sec-WebSocket-Protocol -> 400 invalid_hub_token_header.
+        let req_ws_hdr = http::Request::builder()
+            .method(Method::POST)
+            .uri(OBSERVE_PATH)
+            .header(HEADER_NAME, tok.as_str())
+            .header(header::SEC_WEBSOCKET_PROTOCOL, "orgtree-hub-token.fake")
+            .body(Body::from(valid_body("alice", "register")))
+            .unwrap();
+        let (st, hdrs, body) = send_offline(&fixed, false, req_ws_hdr).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_no_cors_no_store(&hdrs);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["code"],
+            "invalid_hub_token_header"
+        );
+
+        // Malformed/multiplexed X-Org-Auth -> 400 invalid_request (never 401), no echo.
+        let req_bad_org = http::Request::builder()
+            .method(Method::POST)
+            .uri(OBSERVE_PATH)
+            .header(HEADER_NAME, tok.as_str())
+            .header(ORG_AUTH_HEADER, leak_hdr.as_str())
+            .body(Body::from(valid_body("alice", "register")))
+            .unwrap();
+        let (st, hdrs, body) = send_offline(&fixed, false, req_bad_org).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_no_cors_no_store(&hdrs);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["code"],
+            "invalid_request"
+        );
+        assert!(!String::from_utf8_lossy(&body).contains(sentinel));
+
+        // Body > 1,024 B -> 413 body_too_large.
+        let req_big = http::Request::builder()
+            .method(Method::POST)
+            .uri(OBSERVE_PATH)
+            .header(HEADER_NAME, tok.as_str())
+            .header(ORG_AUTH_HEADER, "alice:secret-val")
+            .body(Body::from(vec![b' '; MAX_REQUEST_BYTES + 1]))
+            .unwrap();
+        let (st, hdrs, body) = send_offline(&fixed, false, req_big).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_no_cors_no_store(&hdrs);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["code"],
+            "body_too_large"
+        );
+
+        // Slug mismatch -> 400 invalid_request (never 401), never echoes request_id/slug.
+        let req_mismatch = http::Request::builder()
+            .method(Method::POST)
+            .uri(OBSERVE_PATH)
+            .header(HEADER_NAME, tok.as_str())
+            .header(ORG_AUTH_HEADER, "alice:secret-val")
+            .body(Body::from(valid_body("bob", "register")))
+            .unwrap();
+        let (st, hdrs, body) = send_offline(&fixed, false, req_mismatch).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_no_cors_no_store(&hdrs);
+        let body_str = String::from_utf8_lossy(&body);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["code"],
+            "invalid_request"
+        );
+        assert!(!body_str.contains(VALID_REQ_UUID4) && !body_str.contains("bob"));
+
+        // Zero cache, touch, or rate-limiter mutation across every pre-DB call.
+        assert_eq!(fixed.tokens.test_snapshot_counts(), (0, 0, 0, 0));
+
+        // Captured stdout request lines never echo untrusted slugs, secrets, or request_id.
+        let lines = crate::log::captured_lines();
+        let obs_lines: Vec<&String> = lines.iter().filter(|l| l.contains(OBSERVE_PATH)).collect();
+        assert!(!obs_lines.is_empty());
+        for line in obs_lines {
+            assert!(!line.contains(sentinel), "secret leaked to log: {line}");
+            assert!(!line.contains("raw_secret"), "secret leaked to log: {line}");
+            assert!(
+                !line.contains(VALID_REQ_UUID4),
+                "request_id leaked to log: {line}"
+            );
+            let parsed: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                parsed["slugs"],
+                json!([]),
+                "unexpected slugs in log: {line}"
+            );
         }
     }
 }

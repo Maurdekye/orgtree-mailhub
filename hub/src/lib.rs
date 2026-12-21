@@ -18,23 +18,29 @@
 //!   UI at `/` is unauthenticated by ruling: hub access is read access to
 //!   all mail on the closed network it is built for.
 
-// The isolated member unit fixture reuses tests/support's integration imports.
+// The isolated member/observe unit fixtures reuse tests/support's integration imports.
 #[cfg(all(
     test,
-    feature = "receiver-read",
-    not(any(
-        feature = "route-test",
-        feature = "copy-test",
-        feature = "push-test",
-        feature = "test-clock",
-        feature = "translate-test"
-    ))
+    any(
+        feature = "account-observe",
+        all(
+            feature = "receiver-read",
+            not(any(
+                feature = "route-test",
+                feature = "copy-test",
+                feature = "push-test",
+                feature = "test-clock",
+                feature = "translate-test"
+            ))
+        )
+    )
 ))]
 extern crate self as mailhub;
 
-// Dormant account-observation ingress/parser primitives (Slice A); no callers or routes yet.
+// Account-observation ingress/parser primitives (Slice A) and opt-in fixed-secure
+// read-only handler (Slice B, feature `account-observe`, default-off).
 #[cfg_attr(not(test), allow(dead_code))]
-mod account_observe;
+pub(crate) mod account_observe;
 pub mod api;
 pub mod auth;
 pub mod blobs;

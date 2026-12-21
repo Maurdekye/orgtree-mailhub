@@ -550,6 +550,15 @@ pub async fn dispatch(hub: Arc<Hub>, req: Request<Body>) -> Resp {
         return websocket_refused();
     }
     let t0 = Instant::now();
+    #[cfg(feature = "account-observe")]
+    {
+        let decoded = wire::decoded_path(req.uri().path());
+        if crate::account_observe::is_observe_path(&decoded)
+            || crate::account_observe::is_observe_trailing_slash_path(&decoded)
+        {
+            return crate::account_observe::dispatch_observe(hub, Req::new(req), t0).await;
+        }
+    }
     let slugs = crate::auth::logged_slugs(req.headers().get("x-org-auth"));
     let mut req = Req::new(req);
     let path = req.path.clone();
