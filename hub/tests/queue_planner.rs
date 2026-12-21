@@ -379,3 +379,130 @@ fn split_tree_stops_at_singletons() {
     }
     assert_eq!((nodes, leaves, depth), (63, 32, 5));
 }
+
+// Model one cancellation-size choice ahead of one optional receipt.
+// Sizes include the corresponding final controls. A position is only an
+// opaque test label. There is no cursor parsing, persistence or scheduling.
+fn one_event_path(mail: &Lane, receipts: &Lane, base: usize, event: usize) -> (Decision, bool) {
+    assert_eq!(mail.rows.len(), mail.reserved);
+    assert_eq!(receipts.reserved, 0);
+    assert!(receipts.rows.len() <= 1);
+    let cost = |include: bool, r: usize| {
+        base + if include { event } else { 26 } + if r < receipts.rows.len() { 24 } else { 0 }
+    };
+    // On this bounded path the event must fit alongside the reserves
+    // before surplus is considered. Do not try the full Cartesian product.
+    let empty = select(&[None], &[], true);
+    let include = matches!(
+        plan(1, mail, &empty, 4096, |_, _| cost(true, 0)),
+        Decision::Fit { .. }
+    );
+    let decision = plan(1, mail, receipts, 4096, |_, r| cost(include, r));
+    (decision, include)
+}
+
+fn joint_inputs() -> (Lane, Lane) {
+    let mail = select(&[Some(row(0, 1, Class::Ordinary, 8))], &[], true);
+    let receipts = select(&[None], &[row(0, 2, Class::Protected, 23)], true);
+    (mail, receipts)
+}
+
+#[test]
+fn joint_shrink_can_fit_outside_the_bounded_path() {
+    let (mail, receipts) = joint_inputs();
+    // The three visited sizes are 4097, 4098 and 4097. Each omitted
+    // tuple costs one byte more in deferred controls than its inclusion.
+    assert_eq!(
+        one_event_path(&mail, &receipts, 4040, 25),
+        (Decision::Capacity, false)
+    );
+    // Counterfactual only. Clearing both indications would fit exactly.
+    assert_eq!(
+        plan(1, &mail, &receipts, 4096, |_, r| 4040
+            + 25
+            + if r == 0 { 24 } else { 0 }),
+        Decision::Fit {
+            mail: 1,
+            receipts: 1,
+            bytes: 4096
+        }
+    );
+    // One byte less overhead makes the first event fit before surplus.
+    assert_eq!(
+        one_event_path(&mail, &receipts, 4039, 25),
+        (
+            Decision::Fit {
+                mail: 1,
+                receipts: 1,
+                bytes: 4095
+            },
+            true
+        )
+    );
+}
+
+#[test]
+fn hintless_capacity_allows_two_independent_recovery_turns() {
+    let (mail, receipts) = joint_inputs();
+    let empty = select(&[None], &[], true);
+    assert_eq!(
+        one_event_path(&mail, &receipts, 4040, 25).0,
+        Decision::Capacity
+    );
+    // Supply each independent turn explicitly, with no hints from mail.
+    let receipt_turn = |base: usize| {
+        plan(1, &empty, &receipts, 4096, |_, r| {
+            base + if r == 0 { 24 } else { 0 }
+        })
+    };
+    let event_turn = |base| one_event_path(&empty, &empty, base, 25);
+    assert_eq!(
+        receipt_turn(4040),
+        Decision::Fit {
+            mail: 0,
+            receipts: 1,
+            bytes: 4063
+        }
+    );
+    assert_eq!(
+        event_turn(4040),
+        (
+            Decision::Fit {
+                mail: 0,
+                receipts: 0,
+                bytes: 4065
+            },
+            true
+        )
+    );
+    // Increasing just one base can block that turn in isolation.
+    assert_eq!(receipt_turn(4074), Decision::Capacity);
+    assert_eq!(event_turn(4072), (Decision::Capacity, false));
+    // After both independent selections make progress, only mail remains.
+    assert_eq!(
+        plan(1, &mail, &empty, 4096, |_, _| 4040),
+        Decision::Fit {
+            mail: 1,
+            receipts: 0,
+            bytes: 4048
+        }
+    );
+}
+
+#[test]
+fn first_event_over_budget_keeps_position_without_empty_continuation() {
+    let (mail, _) = joint_inputs();
+    let empty = select(&[None], &[], true);
+    let choice = |reserved: &Lane, size| {
+        let (decision, included) = one_event_path(reserved, &empty, 4040, size);
+        assert!(matches!(decision, Decision::Fit { mail: m, .. } if m == reserved.reserved));
+        // Two events are due. Only the first is a candidate in this model.
+        let positions = ["prior", "after-first"];
+        let count = included as usize;
+        let more = count > 0 && count < 2;
+        (positions[count], count, more)
+    };
+    assert_eq!(choice(&mail, 49), ("prior", 0, false));
+    assert_eq!(choice(&mail, 48), ("after-first", 1, true));
+    assert_eq!(choice(&empty, 49), ("after-first", 1, true));
+}
