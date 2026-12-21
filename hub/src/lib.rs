@@ -32,6 +32,9 @@
 ))]
 extern crate self as mailhub;
 
+// Dormant account-observation ingress/parser primitives (Slice A); no callers or routes yet.
+#[cfg_attr(not(test), allow(dead_code))]
+mod account_observe;
 pub mod api;
 pub mod auth;
 pub mod blobs;
