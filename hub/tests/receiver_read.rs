@@ -327,3 +327,66 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
     .unwrap();
     assert!(mailhub::server::prepare(cfg).await.is_err());
 }
+
+// Reserving a non-legacy row must not bypass either send guard. The
+// reservation depends only on envelope presence, even before verification.
+#[cfg(feature = "receiver-read")]
+#[tokio::test]
+async fn retained_ids_obey_send_guards_but_legacy_retries_survive() {
+    let (_pg, url, h) = feed_hub("readguards", &[]).await;
+    let a = register(&h, "sender").await;
+    let b = register_kind(&h, "recipient", "org").await;
+    let send = |id: &str, part: Value| {
+        Call::new("POST", "/api/send")
+            .auth(pair(&a.0, &a.1))
+            .json(json!({"id":id,"to":b.0,"body":"original","body_part":part}))
+    };
+    for id in ["ordinary", "reserved"] {
+        assert_eq!(send(id, Value::Null).send(&h).await.code(), 200);
+    }
+    let c = sql_client(&url).await;
+    assert_eq!(
+        c.execute(
+            "UPDATE messages SET copy_envelope='{}' WHERE id='reserved'",
+            &[]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(send("reserved", Value::Null).send(&h).await.code(), 409);
+    // Block alone exercises the locked decision. During lockdown a bad
+    // body_part would instead give 422 if we skipped the pre-body decision.
+    for (locked, blocked) in [(false, true), (true, true), (true, false)] {
+        post(&h, &b, "/api/lockdown", json!({"on":locked,"allow":[]})).await;
+        post(
+            &h,
+            &b,
+            "/api/blocks",
+            json!({"address":a.0,"blocked":blocked}),
+        )
+        .await;
+        let refusal = send("unseen", Value::Null).send(&h).await;
+        assert_eq!(refusal.code(), 403);
+        let expected = refusal.json();
+        assert_eq!(expected[if blocked { "blocked_by" } else { "locked" }], b.0);
+        for part in [Value::Null, json!(false)] {
+            if !locked && !part.is_null() {
+                continue;
+            }
+            let result = send("reserved", part).send(&h).await;
+            assert_eq!(result.code(), 403);
+            assert_eq!(result.json(), expected);
+        }
+        let retry = send("ordinary", Value::Null).send(&h).await;
+        assert_eq!(retry.code(), 200);
+        assert_eq!(retry.json()["duplicate"], true);
+    }
+    assert_eq!(
+        c.query_one("SELECT count(*) FROM messages WHERE body='original'", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        2
+    );
+}

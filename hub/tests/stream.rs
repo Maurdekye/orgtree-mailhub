@@ -904,3 +904,50 @@ async fn private_route_pages_on_both_frame_types() {
     assert_eq!(poll["status"],200);
     assert!(poll["body"]["routes"][&a.0]["peers"].is_array());
 }
+
+#[tokio::test]
+async fn route_updates_optional_cursor_over_http_and_stream() {
+    let r = rig(&[]).await;
+    let a = register(&r.hub, "viewer", "person").await;
+    let header = pair(&a.0, &a.1);
+    let read = cfg!(feature = "receiver-read");
+    for (transport, device) in [("http", "one"), ("stream", "two")] {
+        let ws = if transport == "stream" {
+            let mut ws = open(r.full, Some(&header)).await;
+            hello(&mut ws, None).await;
+            Some(ws)
+        } else {
+            None
+        };
+        let mut d = Driver { hub: r.hub.clone(), header: header.clone(), ws, next_id: 0 };
+        let req = |cursor: Value| json!({"device_id":device,"wait":0,"route_updates":cursor});
+        for invalid in [json!(false), json!(0), json!([]), json!({})] {
+            let (code, answer) = d.sync(req(invalid)).await;
+            assert_eq!(code, if read { 422 } else { 200 }, "{transport}");
+            assert!(answer.get("route_updates").is_none());
+        }
+        for body in [json!({"device_id":device,"wait":0}), req(Value::Null)] {
+            let (code, answer) = d.sync(body).await;
+            assert_eq!(code, 200, "{transport}");
+            assert!(answer.get("route_updates").is_none());
+        }
+        for start in ["", "stale"] {
+            let (code, answer) = d.sync(req(json!(start))).await;
+            assert_eq!(code, 200, "{transport}");
+            if !read {
+                assert!(answer.get("route_updates").is_none());
+                continue;
+            }
+            let page = &answer["route_updates"];
+            assert_eq!(page["reset"], true);
+            assert_eq!(page["changes"], json!([]));
+            let cursor = page["cursor"].as_str().unwrap();
+            assert!(!cursor.is_empty());
+            let (code, resumed) = d.sync(req(json!(cursor))).await;
+            assert_eq!(code, 200, "{transport}");
+            assert_eq!(resumed["route_updates"]["reset"], false);
+            assert_eq!(resumed["route_updates"]["changes"], json!([]));
+        }
+    }
+    r.hub.shutdown.cancel();
+}
