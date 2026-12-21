@@ -59,7 +59,7 @@ All configuration is environment variables (compose reads `.env`; see
 | `HUB_PUBLIC_HOST_PORT` | `7378` | compose only: the host PORT mapped to the public listener's internal 7371. A bare port — the interface comes from `HUB_PUBLIC_BIND` |
 | `HUB_PUBLIC_ADVERTISE` | unset | where clients reach the public listener from outside, when that is not where it listens: under compose this host's address and `HUB_PUBLIC_HOST_PORT` (e.g. `100.64.1.2:7378`), or a tunnel's URL. `/healthz` on the main port shows it as `door.advertise`, so Hubchat can put it in a phone's setup code (v2.0.2) |
 | `HUB_STREAM_MAX` | `1000` | WebSocket streams (`GET /api/stream`, v2.5.0) that may be open at once. `0` turns the stream off: `/healthz` stops listing `stream` and clients long-poll as before. Environment only: a change needs a restart. See [The WebSocket stream](#the-websocket-stream) |
-| `HUB_MULTIHUB` | off | `1` serves [multi-hub delivery](multi-hub-v1.md): one message sent through several hubs and shown once. Only a hub built with the `multihub` feature accepts `1`; any other build refuses to start. The first start with it on creates the key this hub signs acceptances with, so keep that database's backups. Turning it off stops new copies; copies already here stay readable. Environment only: a change needs a restart |
+| `HUB_MULTIHUB` | off | `1` serves [multi-hub delivery](multi-hub-v1.md): one message sent through several hubs and shown once. The official image and release builds include it; a build without the `multihub` feature refuses to start with `1`. The first start with it on creates the key this hub signs acceptances with, so keep that database's backups. Turning it off stops new copies; copies already here stay readable. Environment only: a change needs a restart |
 | `HUB_THREADS_PER_PAIR` | `500` | threads (v2.7.0) two addresses keep between them, open and closed together. A whole number from 500 up: the limit can be raised, never lowered. At the limit a new thread is refused; the threads that exist still take mail and reopen. `/healthz` says it as `max_threads_per_pair`. Environment only: a change needs a restart. See [Threads](#threads) |
 | `HUB_SECURE` | `0` (off) | secure hubs (v2.10.0, feature `secure_hubs`): `1`/`true` requires a hub access token (`X-Hub-Token`) on every `/api/*` route except `POST /api/tokens/redeem`, on `/api/stream`, for outbound push, and on `/ui/*` (`/ui/data`, `/ui/messages`). Off by default (`0`/`false`/empty). `HUB_RUNTIME_CONFIG_FILE`'s `"secure"` boolean overrides it live without restart (malformed runtime file fails closed with `503 hub_config_invalid`). See [Secure hubs](#secure-hubs-optional-access-tokens-v2100) |
 | `HUB_WEB_ORIGINS` | unset | web apps allowed to reach the hub from a browser: comma-separated exact origins (`https://chat.example.com`), or `*`; the runtime file's `web_origins` list wins. A WebSocket handshake that carries an `Origin` header is allowed only for a listed origin (the literal `null` never); native clients send none |
@@ -312,6 +312,17 @@ an optional **hub-level admission layer** orthogonal to per-identity
       reconnects on its next retry without restarting.
 
 ## Backup and restore
+
+**Going from 2.12.0 back to 2.11.0 needs a backup from before the upgrade.**
+2.12.0 takes the database to schema 36 at its first start, even if
+`HUB_MULTIHUB` is never set. A 2.11.0 hub then refuses it ("the database schema
+is version 36, newer than this hub understands"). Take the two-volume backup
+below before the first 2.12.0 start; restoring it loses what arrived since.
+If `HUB_MULTIHUB` was on in between, the restored database no longer has the
+key other apps saved for this hub. After you upgrade and turn it on again, the
+hub makes a new one, and those apps use this hub for single-hub delivery only
+until its connection is removed and added again.
+
 
 v2: the state is TWO volumes — the PostgreSQL volume (`orgtree-hub-db`: the
 records) and `HUB_DATA` (`orgtree-hub-data`: the attachment blobs, plus a v1

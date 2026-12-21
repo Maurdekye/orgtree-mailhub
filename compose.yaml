@@ -46,6 +46,8 @@ services:
       HUB_THREADS_PER_PAIR: ${HUB_THREADS_PER_PAIR:-}
       # v2.10.0: set to 1 to require a per-hub access token (off by default)
       HUB_SECURE: ${HUB_SECURE:-}
+      # v2.12.0: set to 1 to carry messages sent through several hubs (off by default)
+      HUB_MULTIHUB: ${HUB_MULTIHUB:-}
       # set to 1 to serve the API-only public listener on 7371 (FR-10)
       HUB_PUBLIC: ${HUB_PUBLIC:-}
       # where clients reach that listener from outside (this host's address
