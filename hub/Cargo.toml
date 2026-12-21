@@ -12,6 +12,10 @@ receiver-read = ["dep:aes-gcm"]
 # Opt-in fixed-secure read-only account observation endpoint (POST /api/account/v1/observe).
 # Independent of receiver-read/F4/FEATURES; default-off.
 account-observe = []
+# Multi-hub delivery (docs/multi-hub-v1.md): route presence, direct copies,
+# signed route facts and per-registration push assignment. Release builds may
+# include it; it serves nothing until the operator sets HUB_MULTIHUB=1.
+multihub = ["receiver-read"]
 # Private protocol fixtures only. Never advertised to deployed clients.
 route-test = []
 copy-test = ["route-test", "receiver-read"]
