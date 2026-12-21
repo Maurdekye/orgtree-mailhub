@@ -30,7 +30,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::config::Config;
-use crate::server;
 use crate::tokens::TokenKind;
 use support::{replace_db, TestPg};
 
@@ -534,16 +533,59 @@ impl Fixture {
             ("HUB_DATA", data.to_str().unwrap()),
             ("HUB_NAME", "test-hub"),
             ("HUB_SECURE", "1"),
-            ("HUB_DB_POOL", "1"),
-            ("HUB_TOKEN_RECONCILE_MS", "600000"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
         let cfg = Config::from_vars(&vars).unwrap();
-        let hub = server::prepare(cfg).await.expect("prepare hub");
-        // Stop background watch_loop immediately so pool_size=1 stays 100% deterministic.
-        hub._watch_stop.0.cancel();
+
+        // Mirror F3: run migrations and hub_id init on a temporary setup pool,
+        // drop it, then construct Hub directly with a fresh exact 1-backend pool
+        // (bypassing Config::from_vars's clamp(2, 1024)) and zero background
+        // watch_loop or feeds::fanout tasks.
+        let setup_db = db::Db::from_pg(db::Db::config_for(&cfg).unwrap(), 1).unwrap();
+        assert_eq!(
+            setup_db.migrate().await.expect("migrate fixture database"),
+            db::latest_schema()
+        );
+        let hub_id = crate::tokens::ensure_hub_id(&setup_db)
+            .await
+            .expect("initialize fixture hub_id");
+        assert!(is_canonical_uuid_v4(&hub_id));
+        drop(setup_db);
+
+        let db = db::Db::from_pg(db::Db::config_for(&cfg).unwrap(), 1).unwrap();
+        let hub = Arc::new(Hub {
+            cfg,
+            db,
+            hub_id,
+            #[cfg(feature = "copy-test")]
+            route_key: crate::route_history::SignerState {
+                key: SigningKey::from_bytes(&[7u8; 32]),
+                version: "1".into(),
+                history: Vec::new(),
+            },
+            #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+            route_keys: Vec::new(),
+            presence: Default::default(),
+            routes: Default::default(),
+            typing: Default::default(),
+            shutdown: CancellationToken::new(),
+            writing: papaya::HashSet::new(),
+            door: Default::default(),
+            push_dns: Arc::new(tokio::sync::Semaphore::new(1)),
+            push_delivery_dns: Arc::new(tokio::sync::Semaphore::new(1)),
+            push_dns_addresses: Arc::new(papaya::HashSet::new()),
+            translate: Default::default(),
+            blocks: Default::default(),
+            lockdown: Default::default(),
+            streams: Default::default(),
+            reactions_rate: Default::default(),
+            tokens: Default::default(),
+            _watch_stop: crate::api::CancelOnDrop(CancellationToken::new()),
+            feed_fanout: Arc::new(Notify::new()),
+            feed_viewers: Default::default(),
+        });
 
         let c = Checkout(Some(hub.db.get().await.unwrap()));
         let a = target.inspect_a(c.0.as_ref().unwrap()).await;
