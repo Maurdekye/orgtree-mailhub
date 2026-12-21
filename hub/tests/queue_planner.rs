@@ -293,6 +293,40 @@ fn singleton_preserves_mail_and_allows_an_independent_receipt_turn() {
 }
 
 #[test]
+fn oversized_surplus_mail_leaves_a_fitting_receipt_for_its_own_turn() {
+    let mail = select(
+        &[Some(row(0, 1, Class::Ordinary, 1))],
+        &[row(0, 2, Class::Protected, 5000)],
+        true,
+    );
+    let extra = row(0, 4, Class::Protected, 32);
+    let receipts = select(&[Some(row(0, 3, Class::Ordinary, 1))], &[extra], true);
+    // Surplus is a single alternating prefix. Even with enough room for
+    // the second receipt, its turn cannot precede the oversized mail item.
+    let base = |_: usize, r: usize| if r < 2 { 104 } else { 100 };
+    assert_eq!(
+        plan(1, &mail, &receipts, 4096, base),
+        Decision::Fit {
+            mail: 1,
+            receipts: 1,
+            bytes: 106
+        }
+    );
+    // Model a separate receipt selection after the first claim. Scheduling
+    // this turn and preserving the unclaimed debt are external requirements.
+    let empty = select(&[None], &[], true);
+    let recovery = select(&[None], &[extra], true);
+    assert_eq!(
+        plan(1, &empty, &recovery, 4096, |_, _| 100),
+        Decision::Fit {
+            mail: 0,
+            receipts: 1,
+            bytes: 132
+        }
+    );
+}
+
+#[test]
 fn checked_sizes_cannot_wrap_or_exceed_the_ceiling() {
     let empty = select(&[None], &[], true);
     let overflow = select(
