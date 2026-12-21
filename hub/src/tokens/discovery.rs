@@ -95,44 +95,77 @@ fn bounded(rows: &[Row<'_>], loaded: usize, shown: usize) -> bool {
     (1..=MAX_KEYS).contains(&rows.len()) && loaded == rows.len() && shown == rows.len()
 }
 
-// Compare independently supplied rows to both the immutable startup keys
-// and the exact projected list. Recheck each link with the previous key.
-fn history(now: &Current<'_>, loaded: &[Entry], answer: &Value) -> Option<()> {
-    let id = now.scope.instance;
-    let rows = now.rows;
+fn canonical_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.is_ascii()
+        && matches!(Uuid::parse_str(id), Ok(parsed) if parsed.to_string() == id)
+}
+
+fn canonical_version(version: &str) -> Option<u64> {
+    if version.is_empty() || version.len() > 20 || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = version.parse::<u64>().ok()?;
+    (n > 0 && n.to_string() == version).then_some(n)
+}
+
+fn expected_marker(id: &str, loaded: &[Entry]) -> Option<Value> {
+    if !canonical_uuid(id) || !(1..=MAX_KEYS).contains(&loaded.len()) {
+        return None;
+    }
+    Some(json!({"hub_id": id, "root": sha256(loaded[0].key.as_bytes())}))
+}
+
+// Compare ordered public key rows to both the immutable startup keys and the
+// exact projected list. Recheck each link with the previous key and poll the
+// caller's remaining-time/current-authority predicate between endorsements.
+// Callers check the initialization marker at their own boundary.
+fn verify_history(
+    id: &str,
+    rows: &[Row<'_>],
+    loaded: &[Entry],
+    answer: &Value,
+    mut still_valid: impl FnMut() -> bool,
+) -> Option<()> {
     let shown = answer.get("route_keys")?.as_array()?;
-    if !bounded(rows, loaded.len(), shown.len())
-        || id.len() != 36
-        || Uuid::parse_str(id).ok()?.to_string() != id
-        || answer["hub_id"] != id
-        || now.marker != &json!({"hub_id":id,"root":sha256(loaded[0].key.as_bytes())})
+    if !still_valid()
+        || !bounded(rows, loaded.len(), shown.len())
+        || !canonical_uuid(id)
+        || answer.get("hub_id").and_then(Value::as_str) != Some(id)
     {
         return None;
     }
-    let mut last = 0;
+    let mut last = 0u64;
     for (i, row) in rows.iter().enumerate() {
+        if !still_valid() {
+            return None;
+        }
         let entry = &loaded[i];
+        let n = canonical_version(row.version)?;
+        let raw_key: [u8; 32] = row.key.try_into().ok()?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&raw_key).ok()?;
         if row.instance != id
-            || row.version.len() > 20
             || row.version != entry.version
+            || n <= last
             || row.current != (i + 1 == rows.len())
-            || row.key != entry.key.as_bytes()
             || entry.key.is_weak()
+            || key.is_weak()
+            || key != entry.key
+            || row.key != entry.key.as_bytes()
         {
             return None;
         }
-        let n = row.version.parse::<u64>().ok()?;
-        if n <= last || n.to_string() != row.version {
-            return None;
-        }
         let encoded = B64.encode(row.key);
-        let mut wire = json!({"version":row.version, "public_key":encoded});
-        if row.current && answer["route_key"] != wire {
+        let mut wire = json!({"version": row.version, "public_key": encoded});
+        if row.current && answer.get("route_key") != Some(&wire) {
             return None;
         }
         match (i, row.previous, row.endorsement) {
             (0, None, None) if n == 1 => {}
             (1.., Some(prev), Some(sig)) if prev == rows[i - 1].version => {
+                if sig.len() != 64 || !still_valid() {
+                    return None;
+                }
                 let bytes = canonical(&json!([
                     "mailhub/rotation/v1",
                     id,
@@ -145,6 +178,9 @@ fn history(now: &Current<'_>, loaded: &[Entry], answer: &Value) -> Option<()> {
                     .key
                     .verify_strict(&bytes, &Signature::from_slice(sig).ok()?)
                     .ok()?;
+                if !still_valid() {
+                    return None;
+                }
                 wire["previous"] = json!(prev);
                 wire["endorsement"] = json!(B64.encode(sig));
             }
@@ -155,7 +191,17 @@ fn history(now: &Current<'_>, loaded: &[Entry], answer: &Value) -> Option<()> {
         }
         last = n;
     }
-    Some(())
+    still_valid().then_some(())
+}
+
+// Keep F2's supplied marker comparison at F2's boundary and share strict row
+// verification with F4 without fabricating Current or marker reads.
+fn history(now: &Current<'_>, loaded: &[Entry], answer: &Value) -> Option<()> {
+    let marker = expected_marker(now.scope.instance, loaded)?;
+    if now.marker != &marker {
+        return None;
+    }
+    verify_history(now.scope.instance, now.rows, loaded, answer, || true)
 }
 
 struct Probe<'a> {
@@ -207,6 +253,7 @@ fn eligible(
         && history(row, probe.loaded, answer).is_some()
 }
 
+mod history;
 mod member;
 
 #[cfg(test)]
