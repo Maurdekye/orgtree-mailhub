@@ -129,6 +129,11 @@ fn alive(pid: u32) -> bool {
 }
 
 impl TestPg {
+    /// Test-only identity check against the actual spawned child and its private run.
+    pub fn owned_run(&mut self) -> Option<(&Path, &mut Child)> {
+        Some((self.run_dir.as_deref()?, self.child.as_mut()?))
+    }
+
     pub fn start() -> TestPg {
         if let Ok(url) = std::env::var("HUB_TEST_DATABASE_URL") {
             assert!(std::env::var_os("HUB_TEST_PG_ISOLATED").is_none(),
