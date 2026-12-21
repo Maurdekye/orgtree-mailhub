@@ -3,7 +3,7 @@
 Structured, zero-app-state Rust client library for the **Orgtree Mail hub** protocol (`1.x`–`2.11.x`).
 
 - **Cross-target:** Windows, macOS, Linux, Android (`aarch64-linux-android`), and browsers (`wasm32-unknown-unknown` via browser `fetch` + `WebSocket`).
-- **Client features:** `/healthz` capability cache + clock offset, secure hub tokens and invite redemption, symmetric `ClientKind` (`person`, `agent/*`, `agent/org/*`, `system/*`, custom), WebSocket `/api/stream` carrier with automatic HTTP long-poll fallback, `SyncSession`, first-class multiplexed `PollSession` + `ack`, `ConnectorRunner` with crash-safe cursor checkpointing, `cancel_send`, threads + `thread_pictures`, feeds (Mail hub 2.11.0: posts, reads and marks, subscriptions with delivery and feed news, files, long bodies, name, picture, reactions; `feed_references`: the reference mark on posts and `references_only`), 8 MiB resumable uploads, `Range`/`If-Range` resumable downloads with EOF rewind protection, receipts (`delivered`/`read`/`seen`), presence/status/typing, profile LWW + pictures, blocks/lockdown, and structured typed `Refusal` errors.
+- **Client features:** `/healthz` capability cache + clock offset, secure hub tokens and invite redemption, symmetric `ClientKind` (`person`, `agent/*`, `agent/org/*`, `system/*`, custom), WebSocket `/api/stream` carrier with automatic HTTP long-poll fallback, `SyncSession`, first-class multiplexed `PollSession` + `ack`, `ConnectorRunner` with crash-safe cursor checkpointing, `cancel_send`, threads + `thread_pictures`, feeds (Mail hub 2.11.0: posts, reads and marks, subscriptions with delivery and feed news, files, long bodies, name, picture, reactions; `feed_references`: the reference mark on posts and `references_only`), multi-hub copies of one message (`message_copies_v1`: `SendRequest::copy`, route facts; the planner is `mailhub_client::routing`), 8 MiB resumable uploads, `Range`/`If-Range` resumable downloads with EOF rewind protection, receipts (`delivered`/`read`/`seen`), presence/status/typing, profile LWW + pictures, blocks/lockdown, and structured typed `Refusal` errors.
 - **Zero central infrastructure:** consume via pinned Cargo Git tag (`v2.11.0`) or workspace path dependency.
 
 ## Documentation
@@ -42,7 +42,7 @@ copies. These helpers do not verify signatures, select routes or start I/O.
 
 ```bash
 # Hermetic unit + mock-hub tests (no PostgreSQL required)
-cargo test -p orgtree-mailhub-client --features mock-hub,pictures --lib --test unit_core --test unit_protocol --test unit_feeds --test feeds_wire --test feeds_stall
+cargo test -p orgtree-mailhub-client --features mock-hub,pictures --lib --test copies --test unit_core --test unit_protocol --test unit_feeds --test feeds_wire --test feeds_stall
 
 # Full real-server contract suite against a disposable private PostgreSQL
 # (hubtool_real_hub runs the hubtool binary named by HUBTOOL_BIN; without it that file fails)

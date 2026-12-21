@@ -120,6 +120,38 @@ impl FeedErrorKind {
     }
 }
 
+/// Why a hub refused a direct copy or its route facts (docs/multi-hub-v1.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CopyErrorKind {
+    /// 409: the id already has other content, or the facts contradict what is recorded.
+    CopyConflict,
+    /// 409: a newer plan generation exists.
+    StaleGeneration,
+    /// 409: the thread was removed or made again.
+    ThreadChanged,
+    /// 409: an address has another owner now. Never resend to the new one.
+    OwnerChanged,
+    /// 422: malformed copy, or the digest doesn't match the content.
+    InvalidCopy,
+    /// 422: malformed route facts.
+    InvalidFacts,
+}
+
+impl CopyErrorKind {
+    fn from_code(status: u16, code: &str) -> Option<Self> {
+        Some(match (status, code) {
+            (409, "copy_conflict") => Self::CopyConflict,
+            (409, "stale_generation") => Self::StaleGeneration,
+            (409, "thread_changed") => Self::ThreadChanged,
+            (409, "owner_changed") => Self::OwnerChanged,
+            (422, "invalid_copy") => Self::InvalidCopy,
+            (422, "invalid_facts") => Self::InvalidFacts,
+            _ => return None,
+        })
+    }
+}
+
 /// Structured refusal from a feed route (`{"code":"feed_conflict","detail":"..."}`).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[error("{detail} ({code}, HTTP {status})")]
@@ -253,6 +285,13 @@ pub enum Refusal {
     /// A feed route's structured refusal (Mail hub 2.11.0 `feeds`).
     #[error("feed refusal: {0}")]
     Feed(Box<FeedRefusal>),
+    /// A direct copy or its route facts were refused (`message_copies_v1`).
+    #[error("copy refused ({kind:?}): {detail}")]
+    Copy {
+        status: u16,
+        kind: CopyErrorKind,
+        detail: String,
+    },
     #[error("hub error ({status}): {detail}")]
     Other {
         status: u16,
@@ -316,6 +355,13 @@ pub fn classify_error(status: u16, retry_after_header: Option<&str>, body: Value
                 })));
             }
         }
+    }
+    if let Some(kind) = body
+        .get("code")
+        .and_then(Value::as_str)
+        .and_then(|c| CopyErrorKind::from_code(status, c))
+    {
+        return Error::Refused(Refusal::Copy { status, kind, detail });
     }
     match status {
         401 => Error::Unauthorized { detail },

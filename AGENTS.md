@@ -107,6 +107,28 @@
   from mail batch decoding and out of logs and reserialized batches.
   [verified: client/src/route_exchange.rs, client/tests/route_exchange.rs]
 
+- 2026-12-22: Multi-hub in the client crate and hubtool (docs/multi-hub-v1.md).
+  - The crate: `SendRequest::copy`/`ThreadSendRequest::copy` with
+    `content_digest` (compute once, reuse for every hub and retry),
+    `message_routes`, `publish_message_routes` with `RouteFacts::union`,
+    `Refusal::Copy`, `Health::route_key(s)`. It checks what a hub would
+    refuse before sending. It never picks hubs, retries, stores or verifies
+    signatures: those are the caller's. `MockHub::enable_multihub` serves
+    main-conversation text copies with a placeholder signature.
+  - hubtool RECEIVES copies: a message is shown once per name across hubs
+    (`shown_copies`: hash of the declared digest and everything shown), and
+    acknowledged and receipted on each hub. No await between that check and
+    `Store::seen` in `delivery::deliver`, or two pumps show it twice. Every
+    receive on a `device_routes_v1` hub carries `receiver_dedup_v1`; one
+    without it makes senders fall back to a single hub. Only the listener
+    advertises a device (`route_installation`): a one-off `hub_read` with a
+    higher generation would end the listener's lease.
+  - hubtool SENDS to one hub. Choosing several needs fresh device
+    observations, which live in memory on a standing connection; a one-shot
+    command has none, and asking per send is ruled out by the design.
+  [verified: client/tests/copies.rs, hubtool/tests/multihub.rs,
+  hubtool/src/{copies,delivery}.rs]
+
 - 2026-12-20: Optional direct routing v1, docs/multi-hub-v1.md.
   client/routing is a pure planner, re-exported by the client. Give it one authorized,
   epoch-consistent view and revalidate before dispatch. A pending search

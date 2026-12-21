@@ -430,7 +430,7 @@ impl App {
             "register"=>"register <name>","list"=>"list <name>","unregister"=>"unregister <name>","fetch"=>"fetch <name> <attachment-id> [dir]",
             "history"=>"history <name> [<peer-slug> [<cursor>]]","message"=>"message <name> <message-id>","threads"=>"threads <name> [<peer-slug>]",
             "thread"=>"thread <name> create|close|reopen <peer-slug> <thread> [--ref <ref>] [--rev <rev>] [--hub <hub>] (close and reopen only; --hub: the hub that listed them)",
-            "send"=>"send <name> <to-slug> [--thread <thread>] [--ref <ref> [--hub <hub>]] <message…> (--ref: with --thread)",
+            "send"=>"send <name> <to-slug> [--thread <thread>] [--ref <ref> [--hub <hub>]] <message…> (--ref: with --thread; sent through one hub, also when you share several)",
             "react"=>"react <name> <message-id> <emoji> [--remove] [--hub <hub>]",_=>HELP
         }));
         };

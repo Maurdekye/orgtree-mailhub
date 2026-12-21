@@ -75,6 +75,26 @@ pub struct Health {
     pub door: Option<DoorInfo>,
     #[serde(default)]
     pub translation: Option<Value>,
+    /// The key this hub signs route facts with now (`message_copies_v1`). Pin it from this
+    /// signed-in connection only; never from a message or another hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_key: Option<RouteKey>,
+    /// Every key so far, oldest first, ending with [`Health::route_key`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_keys: Vec<RouteKey>,
+}
+
+/// One Ed25519 key of a hub (unpadded base64url). `endorsement` is the previous key's
+/// signature over `["mailhub/rotation/v1", hub_id, previous, version, public_key]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RouteKey {
+    pub version: String,
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endorsement: Option<String>,
 }
 
 /// Parsed hub feature flags, version, limits, and estimated clock offset from `/healthz`.
@@ -131,6 +151,14 @@ pub struct Capabilities {
     /// Mail hub feeds 5b: the reference mark on posts and `references_only`
     /// (`feed_references`).
     pub feed_references: bool,
+    /// Multi-hub delivery (docs/multi-hub-v1.md): private device observations.
+    pub device_routes_v1: bool,
+    /// Multi-hub delivery: idempotent direct copies ([`crate::CopyExtension`]).
+    pub message_copies_v1: bool,
+    /// Multi-hub delivery: signed facts and their journal.
+    pub route_facts_v1: bool,
+    /// Multi-hub delivery: browser alerts assigned per registration.
+    pub push_ids_v1: bool,
 }
 
 impl Capabilities {
@@ -183,6 +211,10 @@ impl Capabilities {
             secure_hubs: has("secure_hubs"),
             feeds: has("feeds"),
             feed_references: has("feed_references"),
+            device_routes_v1: has("device_routes_v1"),
+            message_copies_v1: has("message_copies_v1"),
+            route_facts_v1: has("route_facts_v1"),
+            push_ids_v1: has("push_ids_v1"),
             health,
             features,
             clock_offset_ms,

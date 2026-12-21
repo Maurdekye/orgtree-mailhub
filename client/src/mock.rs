@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::address::HubAddress;
 use crate::rt;
 
+mod copies;
 mod feeds;
 pub use feeds::{FeedRequestRecord, MOCK_HUB_ID};
 
@@ -84,6 +85,8 @@ struct StoredMessage {
     acked: bool,
     delivered_at: Option<String>,
     read_at: Option<String>,
+    /// The members a direct copy adds to its envelope (mock/copies.rs).
+    copy: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -158,6 +161,7 @@ struct MockState {
     http_sync_calls: u64,
     http_poll_calls: u64,
     receipts_recorded: u64,
+    receipts: Vec<Value>,
     range_headers: Vec<String>,
     last_register_bodies: Vec<Value>,
 
@@ -195,6 +199,7 @@ impl Default for MockState {
             http_sync_calls: 0,
             http_poll_calls: 0,
             receipts_recorded: 0,
+            receipts: Vec::new(),
             range_headers: Vec::new(),
             last_register_bodies: Vec::new(),
             feeds: feeds::FeedsState::default(),
@@ -486,6 +491,7 @@ fn envelope_json(m: &StoredMessage) -> Value {
     if let Some(t) = &m.thread {
         v["thread"] = json!(t);
     }
+    copies::extend(&mut v, m.copy.as_ref());
     v
 }
 
@@ -504,6 +510,7 @@ fn roster_json(state: &MockState) -> Vec<Value> {
                 "dnd": false,
                 "kind": r.kind,
                 "active": false,
+                "picture_owner": crate::types::owner_token(&r.slug, &r.secret_fp),
             })
         })
         .collect()
@@ -861,6 +868,15 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
         return feeds::handle(&mut s.feeds, feeds_on, &slugs, &method, &path, &query, &headers, &body_bytes);
     }
 
+    if let Some(id) = path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/routes")) {
+        let mut s = state.lock().unwrap();
+        let slugs = authed_slugs(&s, &pairs);
+        let input = (method == Method::POST)
+            .then(|| serde_json::from_slice::<Value>(&body_bytes).unwrap_or_default());
+        let (code, v) = copies::routes(&mut s, &slugs, id, input.as_ref());
+        return json_resp(code, v);
+    }
+
     match (method, path.as_str()) {
         (Method::GET, "/healthz") => {
             let mut s = state.lock().unwrap();
@@ -887,6 +903,7 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
                     out["max_feed_history"] = json!(max);
                 }
             }
+            copies::health(&s, &mut out);
             json_resp(StatusCode::OK, out)
         }
         (Method::POST, "/api/register") => {
@@ -989,15 +1006,23 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let received_at = rt::now_utc().to_rfc3339();
+            let copy = match copies::accept(&s, &body, &from, &to, &received_at) {
+                Ok(c) => c,
+                Err((code, v)) => return json_resp(code, v),
+            };
             if let Some(prev) = s.messages.iter().find(|m| m.id == id) {
-                return json_resp(
-                    StatusCode::OK,
-                    json!({"id": prev.id, "received_at": prev.received_at, "duplicate": true}),
-                );
+                if let Err((code, v)) = copies::replay(prev, copy.as_ref()) {
+                    return json_resp(code, v);
+                }
+                let mut out = json!({"id": prev.id, "received_at": prev.received_at, "duplicate": true});
+                copies::extend(&mut out, prev.copy.as_ref());
+                return json_resp(StatusCode::OK, out);
             }
             s.next_seq += 1;
             let seq = s.next_seq;
-            let received_at = rt::now_utc().to_rfc3339();
+            let mut out = json!({"id": id, "received_at": received_at, "duplicate": false});
+            copies::extend(&mut out, copy.as_ref());
             s.messages.push(StoredMessage {
                 seq,
                 id: id.clone(),
@@ -1005,15 +1030,13 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
                 to,
                 body: text,
                 thread: None,
-                received_at: received_at.clone(),
+                received_at,
                 acked: false,
                 delivered_at: None,
                 read_at: None,
+                copy,
             });
-            json_resp(
-                StatusCode::OK,
-                json!({"id": id, "received_at": received_at, "duplicate": false}),
-            )
+            json_resp(StatusCode::OK, out)
         }
         (Method::POST, "/api/sync") => {
             let body: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
@@ -1076,6 +1099,9 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
                 .map(Vec::len)
                 .unwrap_or(0);
             s.receipts_recorded += count as u64;
+            if let Some(items) = body.get("receipts").and_then(Value::as_array) {
+                s.receipts.extend(items.iter().cloned());
+            }
             json_resp(StatusCode::OK, json!({"recorded": count}))
         }
         (Method::POST, "/api/attachments") => {

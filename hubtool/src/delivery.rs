@@ -17,6 +17,10 @@ pub struct FeedNewsBatch {
 pub struct Stream {
     cursor: String,
     retry: Vec<V>,
+    /// Whether this hub takes the multi-hub receive fields; `None`: not asked yet.
+    multihub: Option<bool>,
+    /// The listener's own device entry; a one-off read has none.
+    lease: Option<V>,
 }
 fn line(m: &V, via: Option<&str>) -> String {
     let mut out = format!("[hub mail from {}", s(m, "from"));
@@ -208,11 +212,24 @@ impl App {
             } else {
                 json!({})
             };
+            if stream.multihub.is_none() {
+                stream.multihub = self.has(p, h, "device_routes_v1").await.ok();
+            }
+            let multihub = stream.multihub == Some(true);
+            if multihub {
+                // Every receive says so: one without it looks like a session that would
+                // show each copy, and senders then use a single hub.
+                body["receiver_dedup_v1"] = json!({(p.id.slug()): true});
+                if let Some(ad) = &stream.lease {
+                    body["routes"] = json!({(p.id.slug()): ad});
+                }
+            }
             if ask {
                 if let Some(c) = &news.cursor {
                     body["feeds"] = json!({(p.id.slug()): c});
                 }
             }
+            let asked = Instant::now();
             let path = format!("/api/poll?wait={left}");
             let out = match self
                 .request(
@@ -225,7 +242,13 @@ impl App {
                 .await
             {
                 Ok(v) => v,
+                Err(e) if multihub && e.status == 422 => {
+                    // The optional fields may be what it refuses: ordinary mail comes first.
+                    stream.multihub = Some(false);
+                    continue;
+                }
                 Err(e) => {
+                    stream.multihub = None;
                     if ask && e.status == 422 {
                         stream.cursor.clear();
                         if news.cursor.is_some() {
@@ -252,6 +275,21 @@ impl App {
                     }
                 }
                 return Ok((out, news));
+            }
+            let rest = wait - start.elapsed().as_secs_f64();
+            if multihub
+                && left > 25.
+                && asked.elapsed() >= Duration::from_secs(20)
+                && rest > 0.
+                && list(&out, "messages").is_empty()
+                && ["changes", "more", "reset"].iter().all(|k| list(mine, k).is_empty() && mine[k] != true)
+            {
+                // Such a hub answers after 25 s at most: keep waiting as long as asked.
+                if let Some(next) = mine["cursor"].as_str() {
+                    stream.cursor = next.into()
+                }
+                left = (rest * 1000.).round() / 1000.;
+                continue;
             }
             if !ask || !mine.is_object() {
                 return Ok((out, news));
@@ -297,11 +335,19 @@ impl App {
             "SELECT id FROM seen_ids WHERE name=? AND hub=?",
             [&p.name, h],
         )?;
-        let fresh: Vec<_> = msgs
+        // New on this hub, and of those the ones not shown through another hub. No await
+        // from here to `seen`: the other hubs' pumps would show the same message.
+        let new: Vec<_> = msgs
             .iter()
             .filter(|m| !seen.iter().any(|id| m["id"] == *id))
             .cloned()
             .collect();
+        let mut fresh = vec![];
+        for m in &new {
+            if !copies::shown(&self.store.db, &p.name, m)? {
+                fresh.push(m.clone())
+            }
+        }
         // Flush the complete batch before marking, acknowledging or receipting it.
         if listen {
             let mut out = io::stdout().lock();
@@ -316,14 +362,15 @@ impl App {
             }
             out.flush().map_err(anyhow::Error::from)?;
         }
+        self.store.seen(&p.name, h, &new)?;
         // Taken: drop the digests from the pending table and mark exactly the shown posts.
         self.feed_finish(p, h, &digests).await;
-        self.store.seen(&p.name, h, &fresh)?;
         let ids: Vec<_> = msgs.iter().map(|m| s(m, "id")).collect();
         if !ids.is_empty() {
             let _ = self.client(p, h)?.ack(&ids).await;
         }
-        for m in &fresh {
+        // Each hub gets the receipt of its own copy.
+        for m in &new {
             if !s(m, "id").is_empty() {
                 stream
                     .retry
@@ -395,15 +442,19 @@ impl App {
                 break;
             }
             let result = async {
+                // A hub counts a device from its first finished receive: don't park that one.
+                let wait = if registered { 25. } else { 0. };
                 if !registered {
                     self.clients
                         .borrow_mut()
                         .remove(&(p.id.slug().into(), h.clone()));
                     self.join(p, &h).await?;
+                    stream.multihub = None;
+                    stream.lease = Some(copies::lease(&self.store.db, p.id.slug())?);
                     registered = true;
                     last.clear();
                 }
-                self.deliver(p, &h, 25., true, hubs.len() > 1, &mut stream)
+                self.deliver(p, &h, wait, true, hubs.len() > 1, &mut stream)
                     .await
             }
             .await;

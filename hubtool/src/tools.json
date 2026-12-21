@@ -22,7 +22,7 @@
   },
   {
     "name": "hub_send",
-    "description": "Send mail to any hub client (org or chat) by its slug from hub_list. On a multi-hub identity the hub is resolved by roster (several hold the target → the local one wins; none → refused naming the hubs searched — never guessed). `thread` sends it into the thread of that name you have with `to` (see hub_threads): answer mail that arrived in a thread with the same `thread`. The thread must exist: an unknown name is refused, never created, and the message is not sent as a plain one instead. Without `thread` it goes to the main conversation. `thread_ref` (the `ref` hub_threads lists for the thread) sends it only into that very thread, never into one made later under the same name.",
+    "description": "Send mail to any hub client (org or chat) by its slug from hub_list. On a multi-hub identity the hub is resolved by roster (several hold the target → the local one wins; none → refused naming the hubs searched — never guessed). It is sent through that ONE hub, also when you share several with the target; a message sent to you through several hubs is shown once. `thread` sends it into the thread of that name you have with `to` (see hub_threads): answer mail that arrived in a thread with the same `thread`. The thread must exist: an unknown name is refused, never created, and the message is not sent as a plain one instead. Without `thread` it goes to the main conversation. `thread_ref` (the `ref` hub_threads lists for the thread) sends it only into that very thread, never into one made later under the same name.",
     "inputSchema": {
       "type": "object",
       "properties": {

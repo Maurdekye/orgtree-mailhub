@@ -32,7 +32,7 @@ mod wire;
 
 pub use address::{HubAddress, DEFAULT_PORT, DISCOVERY_PORTS};
 pub use auth::{valid_slug, Auth, Identity, Secret, Slug};
-pub use capabilities::{Capabilities, DoorInfo, Health, TokenProbe, LEGACY_MAX_ATTACHMENT_BYTES};
+pub use capabilities::{Capabilities, DoorInfo, Health, RouteKey, TokenProbe, LEGACY_MAX_ATTACHMENT_BYTES};
 pub use client::{HubClient, HubClientBuilder};
 #[cfg(not(target_arch = "wasm32"))]
 pub use connector::FileCursorStore;
@@ -40,7 +40,7 @@ pub use connector::{
     ConnectorConfig, ConnectorCursors, ConnectorRunner, CursorStore, MemoryCursorStore,
 };
 pub use error::{
-    classify_error, hub_token_error_from_code, CancelRejectReason, Error, FeedErrorKind,
+    classify_error, hub_token_error_from_code, CancelRejectReason, CopyErrorKind, Error, FeedErrorKind,
     FeedRefusal, HubTokenError,
     HubTokenErrorKind, Refusal, Result,
 };

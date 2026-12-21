@@ -20,7 +20,7 @@ pub struct Run {
     pub stderr: String,
 }
 
-fn command(bin: &Path, home: &Path, url: &str) -> Command {
+pub fn command(bin: &Path, home: &Path, url: &str) -> Command {
     let mut c = Command::new(bin);
     c.env("USERPROFILE", home)
         .env("HOME", home)
@@ -110,6 +110,14 @@ impl Listener {
             text.push('\n');
         }
         text
+    }
+}
+
+impl Listener {
+    /// Everything printed within `span`, matching or not.
+    pub fn quiet(&self, span: Duration) -> String {
+        std::thread::sleep(span);
+        self.lines.try_iter().map(|l| l + "\n").collect()
     }
 }
 
