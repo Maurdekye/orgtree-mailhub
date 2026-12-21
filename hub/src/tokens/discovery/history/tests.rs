@@ -32,10 +32,9 @@ const OTHER: &str = "95ab826a-1406-46a2-b5be-dfb138ae3d99";
 
 // Shared SQL shape-and-mask projection applied to synthetic VALUES rows for
 // states excluded by migration 0033's normal table constraints.
-const SYNTHETIC_MASK: &str = concat!(
-    ROW_MASK_PREFIX,
+const SYNTHETIC_MASK: &str = row_mask_sql!(
     "(VALUES ($1::text, $2::text, $3::bytea, $4::text, $5::bytea, $6::boolean)) \
-     AS t(hub_id, version, public_key, previous, endorsement, is_current)) s"
+     AS t(hub_id, version, public_key, previous, endorsement, is_current)"
 );
 
 struct Vector {
@@ -528,26 +527,29 @@ fn cardinality_64_and_65_shape_independent_of_signatures() {
     assert!(order_rows(&sixty_five_foreign, || true).is_none());
 }
 
+fn padded_answer(mut answer: Value, target_bytes: usize) -> (Value, Vec<u8>) {
+    let mut name = String::from("名😀\n\"\\\u{0001}");
+    answer["name"] = json!(name);
+    let base_len = serde_json::to_vec(&answer).unwrap().len();
+    assert!(base_len <= target_bytes);
+    name.push_str(&"a".repeat(target_bytes - base_len));
+    answer["name"] = json!(name);
+    let serialized = serde_json::to_vec(&answer).unwrap();
+    assert_eq!(serialized.len(), target_bytes);
+    (answer, serialized)
+}
+
 #[test]
 fn compact_utf8_json_65536_and_65537_with_late_result_denial() {
     let v = Vector::load();
     let entries = v.entries(true);
     let rows = order_rows(&v.raw_rows(true), || true).unwrap();
-    let mut answer = v.answer(true);
-    let mut name = String::from("名😀\n\"\\\u{0001}");
-    answer["name"] = json!(name);
-    let base_len = serde_json::to_vec(&answer).unwrap().len();
-    assert!(base_len < 65_536);
-    name.push_str(&"a".repeat(65_536 - base_len));
     for expected in [65_536, 65_537] {
-        answer["name"] = json!(name);
-        let serialized = serde_json::to_vec(&answer).unwrap();
-        assert_eq!(serialized.len(), expected);
+        let (answer, serialized) = padded_answer(v.answer(true), expected);
         assert!(verify_history(INSTANCE, &rows, &entries, &answer, || true).is_some());
         assert_eq!(fits(&answer), expected == 65_536);
         // Never mutate or truncate the answer.
         assert_eq!(serde_json::to_vec(&answer).unwrap(), serialized);
-        name.push('b');
     }
 
     // Predicate expiry/cancellation at every call index inside order_rows and
@@ -696,17 +698,40 @@ impl Drop for Driver {
     }
 }
 
-struct Checkout(Option<Object>);
-impl Drop for Checkout {
+struct Checkout<'a> {
+    conn: Option<Object>,
+    discards: Option<&'a Cell<usize>>,
+}
+
+impl<'a> Checkout<'a> {
+    fn new(conn: Object) -> Self {
+        Self {
+            conn: Some(conn),
+            discards: None,
+        }
+    }
+
+    fn tracked(conn: Object, discards: &'a Cell<usize>) -> Self {
+        Self {
+            conn: Some(conn),
+            discards: Some(discards),
+        }
+    }
+}
+
+impl Drop for Checkout<'_> {
     fn drop(&mut self) {
-        if let Some(c) = self.0.take() {
+        if let Some(c) = self.conn.take() {
+            if let Some(count) = self.discards {
+                count.set(count.get() + 1);
+            }
             drop(Object::take(c));
         }
     }
 }
 
-fn drop_clean(mut c: Checkout) {
-    drop(c.0.take());
+fn drop_clean(mut c: Checkout<'_>) {
+    drop(c.conn.take());
 }
 
 struct Target {
@@ -842,7 +867,11 @@ pub(super) struct Audit<'a> {
     mode: Mode,
     alive: Cell<bool>,
     checked: Cell<bool>,
+    settings_verified: Cell<bool>,
+    before_return_hit: Cell<bool>,
+    inner_result: Cell<Option<bool>>,
     ended: Cell<Option<bool>>,
+    discarded: Cell<usize>,
     meta: RefCell<Option<(bool, bool, bool)>>,
     rows: RefCell<Option<Vec<ObservedRow>>>,
     sqlstate: Cell<Option<&'static str>>,
@@ -856,8 +885,7 @@ impl Audit<'_> {
         assert!(!self.checked.replace(true));
     }
 
-    pub(super) async fn before_meta(&self, tx: &Transaction<'_>) {
-        assert!(self.checked.get());
+    async fn verify_tx_settings(&self, tx: &Transaction<'_>) {
         let r = tx
             .query_one(
                 "SELECT current_setting('transaction_isolation'),
@@ -877,6 +905,17 @@ impl Audit<'_> {
             assert_eq!(r.get::<_, &str>(i), *expected);
         }
         assert_eq!(r.get::<_, i32>(5), self.a.session.pid);
+        assert!(!self.settings_verified.replace(true));
+    }
+
+    pub(super) async fn before_meta(&self, tx: &Transaction<'_>) {
+        assert!(self.checked.get());
+        // In PauseAfterMeta, METADATA must execute as the first query in the
+        // REPEATABLE READ transaction so it establishes A's snapshot itself;
+        // verify transaction settings immediately after METADATA instead.
+        if self.mode != Mode::PauseAfterMeta {
+            self.verify_tx_settings(tx).await;
+        }
     }
 
     pub(super) async fn after_meta(
@@ -898,6 +937,7 @@ impl Audit<'_> {
                     .unwrap();
             }
             Mode::PauseAfterMeta => {
+                self.verify_tx_settings(tx).await;
                 self.ready.notify_one();
                 self.proceed.notified().await;
             }
@@ -914,6 +954,7 @@ impl Audit<'_> {
     }
 
     pub(super) async fn before_return(&self) {
+        self.before_return_hit.set(true);
         if self.mode == Mode::DropPredicateBeforeReturn {
             self.alive.set(false);
         }
@@ -976,8 +1017,8 @@ impl Fixture {
             name: name.into(),
         };
         let peer = target.inspect(b).await;
-        let c = Checkout(Some(hub.db.get().await.unwrap()));
-        let a = target.inspect_a(c.0.as_ref().unwrap()).await;
+        let c = Checkout::new(hub.db.get().await.unwrap());
+        let a = target.inspect_a(c.conn.as_ref().unwrap()).await;
         assert_eq!(a.session.oid, peer.oid);
         assert_ne!(a.session.pid, peer.pid);
         assert_eq!(a.session.settings, peer.settings);
@@ -1084,7 +1125,11 @@ impl Fixture {
             mode,
             alive: Cell::new(true),
             checked: Cell::new(false),
+            settings_verified: Cell::new(false),
+            before_return_hit: Cell::new(false),
+            inner_result: Cell::new(None),
             ended: Cell::new(None),
+            discarded: Cell::new(0),
             meta: RefCell::new(None),
             rows: RefCell::new(None),
             sqlstate: Cell::new(None),
@@ -1100,6 +1145,7 @@ impl Fixture {
         audit: &Audit<'_>,
         filtered_role: bool,
     ) -> bool {
+        assert!(!filtered_role || audit.mode != Mode::PauseAfterMeta);
         let until = Instant::now() + Duration::from_secs(2);
         let current = || {
             audit.alive.get()
@@ -1111,11 +1157,11 @@ impl Fixture {
             return false;
         }
         let work = async {
-            let mut guard = Checkout(Some(self.hub.db.get().await.ok()?));
+            let mut guard = Checkout::tracked(self.hub.db.get().await.ok()?, &audit.discarded);
             if !current() {
                 return None;
             }
-            let c = guard.0.as_mut()?;
+            let c = guard.conn.as_mut()?;
             audit.checked(c).await;
             let tx = c
                 .build_transaction()
@@ -1162,7 +1208,10 @@ impl Fixture {
             }
             let result = check(&tx, &self.hub, answer, &current, audit).await;
             let matched = match result {
-                Ok(yes) => yes,
+                Ok(yes) => {
+                    audit.inner_result.set(Some(yes));
+                    yes
+                }
                 Err(e) if e.as_db_error().is_some() => {
                     let code = match e.code().map(|s| s.code()) {
                         Some("55P03") => "55P03",
@@ -1182,7 +1231,7 @@ impl Fixture {
             } else {
                 tx.rollback().await.ok()?;
             }
-            drop(guard.0.take());
+            drop_clean(guard);
             audit.ended.set(Some(yes));
             Some(yes)
         };
@@ -1223,15 +1272,18 @@ impl Fixture {
 
     async fn reuse(&self, b: &Client) {
         self.idle(b, false).await;
-        let c = Checkout(Some(self.hub.db.get().await.unwrap()));
-        assert_eq!(self.target.inspect_a(c.0.as_ref().unwrap()).await, self.a);
+        let c = Checkout::new(self.hub.db.get().await.unwrap());
+        assert_eq!(
+            self.target.inspect_a(c.conn.as_ref().unwrap()).await,
+            self.a
+        );
         drop_clean(c);
     }
 
     async fn replacement(&mut self, b: &Client) {
         self.idle(b, true).await;
-        let c = Checkout(Some(self.hub.db.get().await.unwrap()));
-        let next = self.target.inspect_a(c.0.as_ref().unwrap()).await;
+        let c = Checkout::new(self.hub.db.get().await.unwrap());
+        let next = self.target.inspect_a(c.conn.as_ref().unwrap()).await;
         assert_ne!(next.object, self.a.object);
         assert_ne!(next.session.pid, self.a.session.pid);
         assert_ne!(next.session.pid, self.b);
@@ -1247,13 +1299,94 @@ impl Fixture {
     }
 }
 
+async fn assert_meta_denied(
+    f: &Fixture,
+    answer: &Value,
+    cancel: &CancellationToken,
+    expected: (bool, bool, bool),
+    filtered_role: bool,
+) {
+    let audit = f.audit(Mode::Plain);
+    assert!(!f.run_guarded(answer, cancel, &audit, filtered_role).await);
+    assert!(audit.settings_verified.get());
+    assert_eq!(*audit.meta.borrow(), Some(expected));
+    assert!(audit.rows.borrow().is_none());
+    assert!(!audit.before_return_hit.get());
+    assert_eq!(audit.inner_result.get(), Some(false));
+    assert_eq!(audit.ended.get(), Some(false));
+    assert_eq!(audit.discarded.get(), 0);
+}
+
+async fn assert_rls_active_for_filtered(f: &Fixture, relation: &str, expected_rows: Option<i64>) {
+    let mut guard = Checkout::new(f.hub.db.get().await.unwrap());
+    let tx = guard
+        .conn
+        .as_mut()
+        .unwrap()
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .unwrap();
+    tx.batch_execute("SET LOCAL ROLE f4_filtered")
+        .await
+        .unwrap();
+    let active: bool = tx
+        .query_one(
+            "SELECT pg_catalog.row_security_active($1::text::regclass)",
+            &[&relation],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(active, "expected row_security_active on {relation}");
+    if let Some(count) = expected_rows {
+        let visible_rows: i64 = tx
+            .query_one("SELECT count(*) FROM mailhub.route_public_keys", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(visible_rows, count);
+    }
+    tx.rollback().await.unwrap();
+    drop_clean(guard);
+}
+
+async fn assert_meta_storage(b: &Client, key: &str, expect_compressed: bool) {
+    let row = b
+        .query_one(
+            "SELECT pg_catalog.pg_column_compression(v), pg_catalog.pg_column_size(v)
+             FROM mailhub.hub_meta WHERE k = $1",
+            &[&key],
+        )
+        .await
+        .unwrap();
+    let alg: Option<String> = row.try_get(0).unwrap();
+    let size: i32 = row.try_get(1).unwrap();
+    if expect_compressed {
+        assert!(
+            alg.is_some() && size <= 512,
+            "expected compressed <=512B {key}, got alg={alg:?} size={size}"
+        );
+        eprintln!("F4 observed compressed {key} alg={alg:?} size={size}");
+    } else {
+        assert!(
+            alg.is_none() && size > 512,
+            "expected uncompressed >512B {key}, got alg={alg:?} size={size}"
+        );
+        eprintln!("F4 observed large uncompressed {key} size={size}");
+    }
+}
+
 async fn case_singleton_rotation_and_role_visibility(f: &mut Fixture, b: &Client) {
     let cancel = CancellationToken::new();
     let v1_answer = f.vector.answer(false);
 
-    // 1. Singleton v1 positive.
+    // 1. Singleton v1 positive, plus end-to-end 65,536 B pass and 65,537 B
+    //    refusal through check() using independent escaped UTF-8 counts.
     let audit = f.audit(Mode::Plain);
     assert!(f.run_guarded(&v1_answer, &cancel, &audit, false).await);
+    assert!(audit.settings_verified.get());
     assert_eq!(*audit.meta.borrow(), Some((true, true, true)));
     let rows = audit.rows.borrow().clone().unwrap();
     assert_eq!(rows.len(), 1);
@@ -1261,7 +1394,32 @@ async fn case_singleton_rotation_and_role_visibility(f: &mut Fixture, b: &Client
     assert_eq!(rows[0].instance.as_deref(), Some(INSTANCE));
     assert_eq!(rows[0].version.as_deref(), Some("1"));
     assert_eq!(rows[0].current, Some(true));
+    assert!(audit.before_return_hit.get());
+    assert_eq!(audit.inner_result.get(), Some(true));
     assert_eq!(audit.ended.get(), Some(true));
+    assert_eq!(audit.discarded.get(), 0);
+
+    let (fit_ok, fit_ok_bytes) = padded_answer(v1_answer.clone(), 65_536);
+    let a_fit = f.audit(Mode::Plain);
+    assert!(f.run_guarded(&fit_ok, &cancel, &a_fit, false).await);
+    assert_eq!(*a_fit.meta.borrow(), Some((true, true, true)));
+    assert_eq!(a_fit.rows.borrow().as_ref().unwrap().len(), 1);
+    assert!(a_fit.before_return_hit.get());
+    assert_eq!(a_fit.inner_result.get(), Some(true));
+    assert_eq!(a_fit.ended.get(), Some(true));
+    assert_eq!(a_fit.discarded.get(), 0);
+    assert_eq!(serde_json::to_vec(&fit_ok).unwrap(), fit_ok_bytes);
+
+    let (fit_over, fit_over_bytes) = padded_answer(v1_answer.clone(), 65_537);
+    let a_over = f.audit(Mode::Plain);
+    assert!(!f.run_guarded(&fit_over, &cancel, &a_over, false).await);
+    assert_eq!(*a_over.meta.borrow(), Some((true, true, true)));
+    assert_eq!(a_over.rows.borrow().as_ref().unwrap().len(), 1);
+    assert!(!a_over.before_return_hit.get());
+    assert_eq!(a_over.inner_result.get(), Some(false));
+    assert_eq!(a_over.ended.get(), Some(false));
+    assert_eq!(a_over.discarded.get(), 0);
+    assert_eq!(serde_json::to_vec(&fit_over).unwrap(), fit_over_bytes);
     f.reuse(b).await;
 
     // 2. Reversed insertion order v2 then v1 sorts numerically and passes for v1+v2,
@@ -1355,55 +1513,11 @@ async fn case_singleton_rotation_and_role_visibility(f: &mut Fixture, b: &Client
 
     // Confirm on a direct check that PG18 RLS actually hides the foreign row
     // from f4_filtered and activates row_security_active.
-    {
-        let mut guard = Checkout(Some(f.hub.db.get().await.unwrap()));
-        let tx = guard
-            .0
-            .as_mut()
-            .unwrap()
-            .build_transaction()
-            .read_only(true)
-            .start()
-            .await
-            .unwrap();
-        tx.batch_execute("SET LOCAL ROLE f4_filtered")
-            .await
-            .unwrap();
-        let active: bool = tx
-            .query_one(
-                "SELECT pg_catalog.row_security_active('mailhub.route_public_keys'::regclass)",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        let visible_rows: i64 = tx
-            .query_one("SELECT count(*) FROM mailhub.route_public_keys", &[])
-            .await
-            .unwrap()
-            .get(0);
-        assert!(active && visible_rows == 1);
-        tx.rollback().await.unwrap();
-        drop_clean(guard);
-    }
+    assert_rls_active_for_filtered(f, "mailhub.route_public_keys", Some(1)).await;
 
-    // Filtered role denies with visible=false and never queries route_public_keys.
-    let rls_keys_role = f.audit(Mode::Plain);
-    assert!(
-        !f.run_guarded(&v1_answer, &cancel, &rls_keys_role, true)
-            .await
-    );
-    assert_eq!(*rls_keys_role.meta.borrow(), Some((false, true, true)));
-    assert!(rls_keys_role.rows.borrow().is_none());
-
-    // Superuser also denies while relrowsecurity is enabled on route_public_keys.
-    let rls_keys_super = f.audit(Mode::Plain);
-    assert!(
-        !f.run_guarded(&v1_answer, &cancel, &rls_keys_super, false)
-            .await
-    );
-    assert_eq!(*rls_keys_super.meta.borrow(), Some((false, true, true)));
-    assert!(rls_keys_super.rows.borrow().is_none());
+    // Both filtered role and superuser deny with visible=false and never query route_public_keys.
+    assert_meta_denied(f, &v1_answer, &cancel, (false, true, true), true).await;
+    assert_meta_denied(f, &v1_answer, &cancel, (false, true, true), false).await;
 
     // Now disable RLS on route_public_keys and enable RLS on mailhub.hub_meta.
     b.batch_execute(
@@ -1415,47 +1529,9 @@ async fn case_singleton_rotation_and_role_visibility(f: &mut Fixture, b: &Client
     )
     .await
     .unwrap();
-    {
-        let mut guard = Checkout(Some(f.hub.db.get().await.unwrap()));
-        let tx = guard
-            .0
-            .as_mut()
-            .unwrap()
-            .build_transaction()
-            .read_only(true)
-            .start()
-            .await
-            .unwrap();
-        tx.batch_execute("SET LOCAL ROLE f4_filtered")
-            .await
-            .unwrap();
-        let active_meta: bool = tx
-            .query_one(
-                "SELECT pg_catalog.row_security_active('mailhub.hub_meta'::regclass)",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        assert!(active_meta);
-        tx.rollback().await.unwrap();
-        drop_clean(guard);
-    }
-    let rls_meta_role = f.audit(Mode::Plain);
-    assert!(
-        !f.run_guarded(&v1_answer, &cancel, &rls_meta_role, true)
-            .await
-    );
-    assert_eq!(*rls_meta_role.meta.borrow(), Some((false, true, true)));
-    assert!(rls_meta_role.rows.borrow().is_none());
-
-    let rls_meta_super = f.audit(Mode::Plain);
-    assert!(
-        !f.run_guarded(&v1_answer, &cancel, &rls_meta_super, false)
-            .await
-    );
-    assert_eq!(*rls_meta_super.meta.borrow(), Some((false, true, true)));
-    assert!(rls_meta_super.rows.borrow().is_none());
+    assert_rls_active_for_filtered(f, "mailhub.hub_meta", None).await;
+    assert_meta_denied(f, &v1_answer, &cancel, (false, true, true), true).await;
+    assert_meta_denied(f, &v1_answer, &cancel, (false, true, true), false).await;
 
     // Disable RLS on hub_meta: f4_filtered now sees both rows and rejects the foreign row.
     b.batch_execute(
@@ -1496,19 +1572,13 @@ async fn case_guarded_metadata_compressed_and_large(f: &Fixture, b: &Client) {
     b.batch_execute("DELETE FROM mailhub.hub_meta WHERE k = 'hub_id'")
         .await
         .unwrap();
-    let a1 = f.audit(Mode::Plain);
-    assert!(!f.run_guarded(&answer, &cancel, &a1, false).await);
-    assert_eq!(*a1.meta.borrow(), Some((true, false, true)));
-    assert!(a1.rows.borrow().is_none());
+    assert_meta_denied(f, &answer, &cancel, (true, false, true), false).await;
 
     f.seed_valid_meta(b).await;
     b.batch_execute("DELETE FROM mailhub.hub_meta WHERE k = 'route_signer_initialized'")
         .await
         .unwrap();
-    let a2 = f.audit(Mode::Plain);
-    assert!(!f.run_guarded(&answer, &cancel, &a2, false).await);
-    assert_eq!(*a2.meta.borrow(), Some((true, true, false)));
-    assert!(a2.rows.borrow().is_none());
+    assert_meta_denied(f, &answer, &cancel, (true, true, false), false).await;
 
     // 2. Wrong hub_id values (foreign UUID, non-string integer, JSONB null).
     for bad_id in [json!(OTHER), json!(123), Value::Null] {
@@ -1519,10 +1589,7 @@ async fn case_guarded_metadata_compressed_and_large(f: &Fixture, b: &Client) {
         )
         .await
         .unwrap();
-        let a = f.audit(Mode::Plain);
-        assert!(!f.run_guarded(&answer, &cancel, &a, false).await);
-        assert_eq!(*a.meta.borrow(), Some((true, false, true)));
-        assert!(a.rows.borrow().is_none());
+        assert_meta_denied(f, &answer, &cancel, (true, false, true), false).await;
     }
 
     // 3. Wrong marker values (wrong hub_id, wrong root, extra key, JSONB null).
@@ -1540,10 +1607,7 @@ async fn case_guarded_metadata_compressed_and_large(f: &Fixture, b: &Client) {
         )
         .await
         .unwrap();
-        let a = f.audit(Mode::Plain);
-        assert!(!f.run_guarded(&answer, &cancel, &a, false).await);
-        assert_eq!(*a.meta.borrow(), Some((true, true, false)));
-        assert!(a.rows.borrow().is_none());
+        assert_meta_denied(f, &answer, &cancel, (true, true, false), false).await;
     }
 
     // 4. Observed compressed JSONB fixture (pg_column_compression IS NOT NULL
@@ -1561,25 +1625,8 @@ async fn case_guarded_metadata_compressed_and_large(f: &Fixture, b: &Client) {
     )
     .await
     .unwrap();
-    let comp_marker = b
-        .query_one(
-            "SELECT pg_catalog.pg_column_compression(v), pg_catalog.pg_column_size(v)
-             FROM mailhub.hub_meta WHERE k = 'route_signer_initialized'",
-            &[],
-        )
-        .await
-        .unwrap();
-    let comp_alg: Option<String> = comp_marker.try_get(0).unwrap();
-    let comp_size: i32 = comp_marker.try_get(1).unwrap();
-    assert!(
-        comp_alg.is_some() && comp_size <= 512,
-        "expected compressed <=512B marker, got alg={comp_alg:?} size={comp_size}"
-    );
-    eprintln!("F4 observed compressed marker alg={comp_alg:?} size={comp_size}");
-    let a_comp_m = f.audit(Mode::Plain);
-    assert!(!f.run_guarded(&answer, &cancel, &a_comp_m, false).await);
-    assert_eq!(*a_comp_m.meta.borrow(), Some((true, true, false)));
-    assert!(a_comp_m.rows.borrow().is_none());
+    assert_meta_storage(b, "route_signer_initialized", true).await;
+    assert_meta_denied(f, &answer, &cancel, (true, true, false), false).await;
 
     f.seed_valid_meta(b).await;
     b.batch_execute(
@@ -1589,24 +1636,8 @@ async fn case_guarded_metadata_compressed_and_large(f: &Fixture, b: &Client) {
     )
     .await
     .unwrap();
-    let comp_id = b
-        .query_one(
-            "SELECT pg_catalog.pg_column_compression(v), pg_catalog.pg_column_size(v)
-             FROM mailhub.hub_meta WHERE k = 'hub_id'",
-            &[],
-        )
-        .await
-        .unwrap();
-    let comp_id_alg: Option<String> = comp_id.try_get(0).unwrap();
-    let comp_id_size: i32 = comp_id.try_get(1).unwrap();
-    assert!(
-        comp_id_alg.is_some() && comp_id_size <= 512,
-        "expected compressed <=512B hub_id, got alg={comp_id_alg:?} size={comp_id_size}"
-    );
-    let a_comp_id = f.audit(Mode::Plain);
-    assert!(!f.run_guarded(&answer, &cancel, &a_comp_id, false).await);
-    assert_eq!(*a_comp_id.meta.borrow(), Some((true, false, true)));
-    assert!(a_comp_id.rows.borrow().is_none());
+    assert_meta_storage(b, "hub_id", true).await;
+    assert_meta_denied(f, &answer, &cancel, (true, false, true), false).await;
 
     // 5. Observed large uncompressed JSONB fixture (pg_column_compression IS NULL
     //    and pg_column_size > 512) on both hub_meta keys.
@@ -1623,25 +1654,8 @@ async fn case_guarded_metadata_compressed_and_large(f: &Fixture, b: &Client) {
     )
     .await
     .unwrap();
-    let big_marker = b
-        .query_one(
-            "SELECT pg_catalog.pg_column_compression(v), pg_catalog.pg_column_size(v)
-             FROM mailhub.hub_meta WHERE k = 'route_signer_initialized'",
-            &[],
-        )
-        .await
-        .unwrap();
-    let big_alg: Option<String> = big_marker.try_get(0).unwrap();
-    let big_size: i32 = big_marker.try_get(1).unwrap();
-    assert!(
-        big_alg.is_none() && big_size > 512,
-        "expected uncompressed >512B marker, got alg={big_alg:?} size={big_size}"
-    );
-    eprintln!("F4 observed large uncompressed marker size={big_size}");
-    let a_big_m = f.audit(Mode::Plain);
-    assert!(!f.run_guarded(&answer, &cancel, &a_big_m, false).await);
-    assert_eq!(*a_big_m.meta.borrow(), Some((true, true, false)));
-    assert!(a_big_m.rows.borrow().is_none());
+    assert_meta_storage(b, "route_signer_initialized", false).await;
+    assert_meta_denied(f, &answer, &cancel, (true, true, false), false).await;
 
     f.seed_valid_meta(b).await;
     b.batch_execute(
@@ -1651,29 +1665,15 @@ async fn case_guarded_metadata_compressed_and_large(f: &Fixture, b: &Client) {
     )
     .await
     .unwrap();
-    let big_id = b
-        .query_one(
-            "SELECT pg_catalog.pg_column_compression(v), pg_catalog.pg_column_size(v)
-             FROM mailhub.hub_meta WHERE k = 'hub_id'",
-            &[],
-        )
-        .await
-        .unwrap();
-    let big_id_alg: Option<String> = big_id.try_get(0).unwrap();
-    let big_id_size: i32 = big_id.try_get(1).unwrap();
-    assert!(
-        big_id_alg.is_none() && big_id_size > 512,
-        "expected uncompressed >512B hub_id, got alg={big_id_alg:?} size={big_id_size}"
-    );
-    let a_big_id = f.audit(Mode::Plain);
-    assert!(!f.run_guarded(&answer, &cancel, &a_big_id, false).await);
-    assert_eq!(*a_big_id.meta.borrow(), Some((true, false, true)));
-    assert!(a_big_id.rows.borrow().is_none());
+    assert_meta_storage(b, "hub_id", false).await;
+    assert_meta_denied(f, &answer, &cancel, (true, false, true), false).await;
 
     // Restore valid metadata and confirm reuse.
     f.seed_valid_meta(b).await;
     let ok_audit = f.audit(Mode::Plain);
     assert!(f.run_guarded(&answer, &cancel, &ok_audit, false).await);
+    assert_eq!(ok_audit.inner_result.get(), Some(true));
+    assert_eq!(ok_audit.discarded.get(), 0);
     f.reuse(b).await;
 }
 
@@ -1765,96 +1765,73 @@ async fn case_masked_shapes_foreign_and_overflow(f: &Fixture, b: &Client) {
 
     // 3. Synthetic PG18 projections for states excluded by migration 0033's
     //    normal table constraints (keeping real constraints untouched).
+    #[derive(Clone, Copy)]
+    struct SynRow<'a> {
+        id: Option<&'a str>,
+        ver: Option<&'a str>,
+        key: Option<&'a [u8]>,
+        prev: Option<&'a str>,
+        end: Option<&'a [u8]>,
+        curr: Option<bool>,
+    }
     let sig64 = f.vector.endorsement.as_slice();
     let key32 = f.vector.v1_key.as_slice();
     let long_ver = "1".repeat(21);
     let huge_key = vec![0x22u8; 4096];
-    let bad_synthetic: Vec<(
-        Option<&str>,
-        Option<&str>,
-        Option<&[u8]>,
-        Option<&str>,
-        Option<&[u8]>,
-        Option<bool>,
-    )> = vec![
-        (None, Some("1"), Some(key32), None, None, Some(true)),
-        (
-            Some(INSTANCE),
-            Some(""),
-            Some(key32),
-            None,
-            None,
-            Some(true),
-        ),
-        (
-            Some(INSTANCE),
-            Some(long_ver.as_str()),
-            Some(key32),
-            None,
-            None,
-            Some(true),
-        ),
-        (
-            Some(INSTANCE),
-            Some("1"),
-            Some(&key32[..31]),
-            None,
-            None,
-            Some(true),
-        ),
-        (
-            Some(INSTANCE),
-            Some("1"),
-            Some(huge_key.as_slice()),
-            None,
-            None,
-            Some(true),
-        ),
-        (
-            Some(INSTANCE),
-            Some("2"),
-            Some(key32),
-            Some("1"),
-            None,
-            Some(true),
-        ),
-        (
-            Some(INSTANCE),
-            Some("2"),
-            Some(key32),
-            None,
-            Some(sig64),
-            Some(true),
-        ),
-        (
-            Some(INSTANCE),
-            Some("2"),
-            Some(key32),
-            Some(""),
-            Some(sig64),
-            Some(true),
-        ),
-        (
-            Some(INSTANCE),
-            Some("2"),
-            Some(key32),
-            Some("1"),
-            Some(&sig64[..63]),
-            Some(true),
-        ),
-        (
-            Some(INSTANCE),
-            Some("2"),
-            Some(key32),
-            Some("1"),
-            Some(&[0u8; 65]),
-            Some(true),
-        ),
-        (Some(INSTANCE), Some("1"), Some(key32), None, None, None),
+    let base = SynRow {
+        id: Some(INSTANCE),
+        ver: Some("1"),
+        key: Some(key32),
+        prev: None,
+        end: None,
+        curr: Some(true),
+    };
+    let rot = SynRow {
+        ver: Some("2"),
+        prev: Some("1"),
+        end: Some(sig64),
+        ..base
+    };
+    let bad_synthetic = [
+        SynRow { id: None, ..base },
+        SynRow {
+            ver: Some(""),
+            ..base
+        },
+        SynRow {
+            ver: Some(long_ver.as_str()),
+            ..base
+        },
+        SynRow {
+            key: Some(&key32[..31]),
+            ..base
+        },
+        SynRow {
+            key: Some(huge_key.as_slice()),
+            ..base
+        },
+        SynRow { end: None, ..rot },
+        SynRow { prev: None, ..rot },
+        SynRow {
+            prev: Some(""),
+            ..rot
+        },
+        SynRow {
+            end: Some(&sig64[..63]),
+            ..rot
+        },
+        SynRow {
+            end: Some(&[0u8; 65]),
+            ..rot
+        },
+        SynRow { curr: None, ..base },
     ];
-    for (i, (id, ver, key, prev, end, curr)) in bad_synthetic.iter().enumerate() {
+    for (i, row) in bad_synthetic.iter().enumerate() {
         let rows = b
-            .query(SYNTHETIC_MASK, &[id, ver, key, prev, end, curr])
+            .query(
+                SYNTHETIC_MASK,
+                &[&row.id, &row.ver, &row.key, &row.prev, &row.end, &row.curr],
+            )
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -1869,12 +1846,7 @@ async fn case_masked_shapes_foreign_and_overflow(f: &Fixture, b: &Client) {
         .query(
             SYNTHETIC_MASK,
             &[
-                &Some(INSTANCE),
-                &Some("1"),
-                &Some(key32),
-                &None::<&str>,
-                &None::<&[u8]>,
-                &Some(true),
+                &base.id, &base.ver, &base.key, &base.prev, &base.end, &base.curr,
             ],
         )
         .await
@@ -1969,14 +1941,20 @@ async fn case_snapshot_foreign_and_bad_marker(f: &Fixture, b: &Client) {
     .await
     .expect("snapshot foreign deadline");
     assert!(ok_prior);
+    assert!(a_snap.settings_verified.get());
     assert_eq!(a_snap.rows.borrow().as_ref().unwrap().len(), 1);
+    assert!(a_snap.before_return_hit.get());
+    assert_eq!(a_snap.inner_result.get(), Some(true));
     assert_eq!(a_snap.ended.get(), Some(true));
+    assert_eq!(a_snap.discarded.get(), 0);
     f.reuse(b).await;
 
     // A fresh transaction now observes the committed foreign row and denies.
     let a_fresh = f.audit(Mode::Plain);
     assert!(!f.run_guarded(&answer, &cancel, &a_fresh, false).await);
     assert_eq!(a_fresh.rows.borrow().as_ref().unwrap().len(), 2);
+    assert_eq!(a_fresh.inner_result.get(), Some(false));
+    assert_eq!(a_fresh.discarded.get(), 0);
     f.reuse(b).await;
 
     // 2. A establishes its snapshot via a prior table SELECT, then B commits
@@ -2003,15 +1981,15 @@ async fn case_snapshot_foreign_and_bad_marker(f: &Fixture, b: &Client) {
     .await
     .expect("snapshot marker deadline");
     assert!(ok_pre);
+    assert!(a_pre.settings_verified.get());
     assert_eq!(*a_pre.meta.borrow(), Some((true, true, true)));
+    assert_eq!(a_pre.inner_result.get(), Some(true));
     assert_eq!(a_pre.ended.get(), Some(true));
+    assert_eq!(a_pre.discarded.get(), 0);
     f.reuse(b).await;
 
     // A fresh transaction now observes the bad marker and denies before key read.
-    let a_fresh_meta = f.audit(Mode::Plain);
-    assert!(!f.run_guarded(&answer, &cancel, &a_fresh_meta, false).await);
-    assert_eq!(*a_fresh_meta.meta.borrow(), Some((true, true, false)));
-    assert!(a_fresh_meta.rows.borrow().is_none());
+    assert_meta_denied(f, &answer, &cancel, (true, true, false), false).await;
     f.reuse(b).await;
 }
 
@@ -2060,8 +2038,12 @@ async fn case_atomic_v1_to_v2_snapshot_and_stale_projections(f: &mut Fixture, b:
     .await
     .expect("atomic rotation deadline");
     assert!(ok_prior);
+    assert!(a_snap.settings_verified.get());
     assert_eq!(a_snap.rows.borrow().as_ref().unwrap().len(), 1);
+    assert!(a_snap.before_return_hit.get());
+    assert_eq!(a_snap.inner_result.get(), Some(true));
     assert_eq!(a_snap.ended.get(), Some(true));
+    assert_eq!(a_snap.discarded.get(), 0);
     f.reuse(b).await;
 
     // Fresh transaction 1: stale v1 loaded keys + stale v1 answer must refuse
@@ -2070,6 +2052,7 @@ async fn case_atomic_v1_to_v2_snapshot_and_stale_projections(f: &mut Fixture, b:
     assert!(!f.run_guarded(&v1_answer, &cancel, &fresh_v1, false).await);
     assert_eq!(*fresh_v1.meta.borrow(), Some((true, true, true)));
     assert_eq!(fresh_v1.rows.borrow().as_ref().unwrap().len(), 2);
+    assert_eq!(fresh_v1.inner_result.get(), Some(false));
 
     // Fresh transaction 2: updated v1+v2 loaded keys + stale v1 answer refuses
     // at precheck before querying the database.
@@ -2079,7 +2062,9 @@ async fn case_atomic_v1_to_v2_snapshot_and_stale_projections(f: &mut Fixture, b:
         !f.run_guarded(&v1_answer, &cancel, &fresh_stale_list, false)
             .await
     );
+    assert!(!fresh_stale_list.settings_verified.get());
     assert!(fresh_stale_list.meta.borrow().is_none());
+    assert_eq!(fresh_stale_list.inner_result.get(), Some(false));
 
     // Fresh transaction 3: updated v1+v2 loaded keys + full route_keys array
     // with stale short route_key (still pointing to v1) refuses.
@@ -2092,12 +2077,15 @@ async fn case_atomic_v1_to_v2_snapshot_and_stale_projections(f: &mut Fixture, b:
     );
     assert_eq!(*fresh_stale_tip.meta.borrow(), Some((true, true, true)));
     assert_eq!(fresh_stale_tip.rows.borrow().as_ref().unwrap().len(), 2);
+    assert_eq!(fresh_stale_tip.inner_result.get(), Some(false));
 
     // Fresh transaction 4: complete v1+v2 loaded keys + matching v2 answer passes.
     let v2_answer = f.vector.answer(true);
     let fresh_v2 = f.audit(Mode::Plain);
     assert!(f.run_guarded(&v2_answer, &cancel, &fresh_v2, false).await);
+    assert_eq!(fresh_v2.inner_result.get(), Some(true));
     assert_eq!(fresh_v2.ended.get(), Some(true));
+    assert_eq!(fresh_v2.discarded.get(), 0);
     f.reuse(b).await;
 }
 
@@ -2120,6 +2108,8 @@ async fn interrupt_paused(f: &mut Fixture, b: &Client, stop: Stop) {
             _ = audit.ready.notified() => (),
             _ = &mut task => panic!("did not pause inside borrowed transaction"),
         }
+        assert!(audit.settings_verified.get());
+        assert_eq!(audit.discarded.get(), 0);
         // Independently confirm A holds an active transaction before interrupting.
         timeout(SHORT, async {
             loop {
@@ -2157,6 +2147,8 @@ async fn interrupt_paused(f: &mut Fixture, b: &Client, stop: Stop) {
         }
         assert!(audit.checked.get());
         assert_eq!(audit.ended.get(), None);
+        assert_eq!(audit.inner_result.get(), None);
+        assert_eq!(audit.discarded.get(), 1);
     }
     f.replacement(b).await;
 }
@@ -2171,16 +2163,23 @@ async fn case_failure_budget_cancel_late_and_discard(f: &mut Fixture, b: &mut Cl
     assert!(!f.run_guarded(&answer, &cancel, &drop_mid, false).await);
     assert_eq!(*drop_mid.meta.borrow(), Some((true, true, true)));
     assert!(drop_mid.rows.borrow().is_none());
+    assert!(!drop_mid.before_return_hit.get());
+    assert_eq!(drop_mid.inner_result.get(), Some(false));
     assert_eq!(drop_mid.ended.get(), Some(false));
+    assert_eq!(drop_mid.discarded.get(), 0);
     f.reuse(b).await;
 
     // 2. Late-result denial: predicate flips after Query 1, Query 2, verify_history
-    //    and fits all completed; check returns Ok(false) and owner rolls back cleanly.
+    //    and fits all completed; inner check() itself returns Ok(false) before
+    //    the owner's conjunction, and owner rolls back cleanly.
     let drop_late = f.audit(Mode::DropPredicateBeforeReturn);
     assert!(!f.run_guarded(&answer, &cancel, &drop_late, false).await);
     assert_eq!(*drop_late.meta.borrow(), Some((true, true, true)));
     assert_eq!(drop_late.rows.borrow().as_ref().unwrap().len(), 1);
+    assert!(drop_late.before_return_hit.get());
+    assert_eq!(drop_late.inner_result.get(), Some(false));
     assert_eq!(drop_late.ended.get(), Some(false));
+    assert_eq!(drop_late.discarded.get(), 0);
     f.reuse(b).await;
 
     // 3. Query failures on both Query 2 (route_public_keys) and Query 1 (hub_meta)
@@ -2194,9 +2193,12 @@ async fn case_failure_budget_cancel_late_and_discard(f: &mut Fixture, b: &mut Cl
         for (mode, code) in [(Mode::Plain, "55P03"), (Mode::StatementTimeout, "57014")] {
             let audit = f.audit(mode);
             assert!(!f.run_guarded(&answer, &cancel, &audit, false).await);
+            assert!(audit.settings_verified.get());
             assert_eq!(*audit.meta.borrow(), Some((true, true, true)));
             assert_eq!(audit.sqlstate.get(), Some(code));
+            assert_eq!(audit.inner_result.get(), None);
             assert_eq!(audit.ended.get(), Some(false));
+            assert_eq!(audit.discarded.get(), 0);
         }
         btx.rollback().await.unwrap();
         f.reuse(b).await;
@@ -2208,18 +2210,25 @@ async fn case_failure_budget_cancel_late_and_discard(f: &mut Fixture, b: &mut Cl
             .unwrap();
         let audit = f.audit(Mode::Plain);
         assert!(!f.run_guarded(&answer, &cancel, &audit, false).await);
+        assert!(audit.settings_verified.get());
         assert!(audit.meta.borrow().is_none());
         assert_eq!(audit.sqlstate.get(), Some("55P03"));
+        assert_eq!(audit.inner_result.get(), None);
         assert_eq!(audit.ended.get(), Some(false));
+        assert_eq!(audit.discarded.get(), 0);
         btx.rollback().await.unwrap();
         f.reuse(b).await;
     }
 
     // 4. Dropped future, cancelled work, exhausted 2s deadline and hub shutdown
-    //    all detach and discard the uncertain session instead of reusing it.
+    //    all detach and discard the uncertain session (Client Object::take = 1)
+    //    instead of reusing it.
     for stop in [Stop::Drop, Stop::Cancel, Stop::Deadline] {
         let ok = f.audit(Mode::Plain);
         assert!(f.run_guarded(&answer, &cancel, &ok, false).await);
+        assert_eq!(ok.inner_result.get(), Some(true));
+        assert!(ok.before_return_hit.get());
+        assert_eq!(ok.discarded.get(), 0);
         interrupt_paused(f, b, stop).await;
     }
     interrupt_paused(f, b, Stop::Shutdown).await;

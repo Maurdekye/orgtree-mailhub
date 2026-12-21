@@ -48,11 +48,16 @@ const METADATA: &str = "SELECT
         WHERE k = 'route_signer_initialized'
     ), false)";
 
-// Shared bounded shape-and-mask projection. Read directly from
-// mailhub.route_public_keys without WHERE, JOIN, DISTINCT, aggregate or
-// ORDER BY, capped at 65 rows (64 max valid + 1 overflow witness).
+// Shared bounded shape-and-mask SQL projection macro. Takes only a literal
+// source relation so both the real unfiltered base-table query and synthetic
+// test rows share the exact same compile-time static SQL projection.
+// Read directly from mailhub.route_public_keys without WHERE, JOIN, DISTINCT,
+// aggregate or ORDER BY, capped at 65 rows (64 max valid + 1 overflow witness).
 // Payload ceiling per valid row: 36 + 20 + 32 + 20 + 64 + 1 = 173 bytes.
-const ROW_MASK_PREFIX: &str = "SELECT
+macro_rules! row_mask_sql {
+    ($source:literal) => {
+        concat!(
+            "SELECT
     s.shape,
     CASE WHEN s.shape THEN s.hub_id END,
     CASE WHEN s.shape THEN s.version END,
@@ -82,9 +87,14 @@ FROM (
             ),
             false
         ) AS shape
-    FROM ";
+    FROM ",
+            $source,
+            ") s"
+        )
+    };
+}
 
-const KEYS: &str = concat!(ROW_MASK_PREFIX, "mailhub.route_public_keys LIMIT 65) s");
+const KEYS: &str = row_mask_sql!("mailhub.route_public_keys LIMIT 65");
 
 #[derive(Clone, Copy)]
 struct RawRow<'a> {
