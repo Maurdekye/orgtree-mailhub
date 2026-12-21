@@ -9,23 +9,23 @@
 #[path = "../../tests/support/mod.rs"]
 mod support;
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use deadpool_postgres::{GenericClient, Object, Transaction};
+use deadpool_postgres::{Object, Transaction as PoolTransaction};
 use ed25519_dalek::{Signer, SigningKey};
 use http::{HeaderMap, HeaderValue};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, NoTls, Transaction as PgTransaction};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
@@ -334,23 +334,82 @@ impl Target {
     }
 }
 
+const OPT_NONE: u8 = 0;
+const OPT_FALSE: u8 = 1;
+const OPT_TRUE: u8 = 2;
+
+const SQL_NONE: u8 = 0;
+const SQL_40001: u8 = 1;
+const SQL_55P03: u8 = 2;
+const SQL_57014: u8 = 3;
+
+fn encode_some_bool(v: bool) -> u8 {
+    if v {
+        OPT_TRUE
+    } else {
+        OPT_FALSE
+    }
+}
+
+fn decode_opt_bool(v: u8) -> Option<bool> {
+    match v {
+        OPT_NONE => None,
+        OPT_FALSE => Some(false),
+        OPT_TRUE => Some(true),
+        other => unreachable!("invalid opt bool state: {other}"),
+    }
+}
+
+fn decode_sqlstate(v: u8) -> Option<&'static str> {
+    match v {
+        SQL_NONE => None,
+        SQL_40001 => Some("40001"),
+        SQL_55P03 => Some("55P03"),
+        SQL_57014 => Some("57014"),
+        other => unreachable!("invalid sqlstate tag: {other}"),
+    }
+}
+
 pub(super) struct Audit<'a> {
     target: &'a Target,
     a: &'a Borrower,
     b_pid: i32,
     observer_sql: Option<&'a Client>,
     mode: Mode,
-    checked: Cell<bool>,
-    clean_ended: Cell<Option<bool>>,
-    tx_ok: Cell<Option<bool>>,
-    witness: Cell<bool>,
-    rate_limit_checked_idle: Cell<bool>,
+    checked: AtomicBool,
+    clean_ended: AtomicU8,
+    tx_ok: AtomicU8,
+    witness: AtomicBool,
+    rate_limit_checked_idle: AtomicBool,
     ready: Notify,
     attempting: Notify,
-    sqlstate: Cell<Option<&'static str>>,
+    sqlstate: AtomicU8,
 }
 
-async fn wait_blocked(c: &impl GenericClient, holder: i32, waiter: i32) {
+const _: fn() = || {
+    fn assert_sync<T: Sync>(_: &T) {}
+    fn assert_send<T: Send>(_: &T) {}
+    fn assert_future_send<F: std::future::Future + Send>(_: &F) {}
+    fn assert_audit_and_hooks(
+        audit: &Audit<'_>,
+        obj: &Object,
+        tx: &PoolTransaction<'_>,
+        hub: &Hub,
+        ingress: &ParsedIngress,
+    ) {
+        assert_sync(audit);
+        assert_send(&audit);
+        assert_future_send(&audit.checked(obj));
+        assert_future_send(&audit.before_queries(tx));
+        assert_future_send(&audit.before_table_query(LockTable::Tokens, tx));
+        assert_future_send(&audit.after_table_query(LockTable::Tokens, tx, None));
+        assert_future_send(&audit.before_rate_limit());
+        assert_future_send(&observe_snapshot(hub, ingress, None, Some(audit)));
+    }
+    let _ = assert_audit_and_hooks;
+};
+
+async fn wait_blocked(c: &PgTransaction<'_>, holder: i32, waiter: i32) {
     timeout(SHORT, async {
         loop {
             let pids: Vec<i32> = c
@@ -370,13 +429,37 @@ async fn wait_blocked(c: &impl GenericClient, holder: i32, waiter: i32) {
 }
 
 impl Audit<'_> {
-    pub(super) async fn checked(&self, c: &Object) {
-        assert_eq!(self.target.inspect_a(c).await, *self.a);
-        assert!(!self.checked.replace(true));
+    fn checked_flag(&self) -> bool {
+        self.checked.load(Ordering::Acquire)
     }
 
-    pub(super) async fn before_queries(&self, tx: &Transaction<'_>) {
-        assert!(self.checked.get());
+    fn clean_ended_val(&self) -> Option<bool> {
+        decode_opt_bool(self.clean_ended.load(Ordering::Acquire))
+    }
+
+    fn tx_ok_val(&self) -> Option<bool> {
+        decode_opt_bool(self.tx_ok.load(Ordering::Acquire))
+    }
+
+    fn witness_flag(&self) -> bool {
+        self.witness.load(Ordering::Acquire)
+    }
+
+    fn rate_limit_checked_idle_flag(&self) -> bool {
+        self.rate_limit_checked_idle.load(Ordering::Acquire)
+    }
+
+    fn sqlstate_val(&self) -> Option<&'static str> {
+        decode_sqlstate(self.sqlstate.load(Ordering::Acquire))
+    }
+
+    pub(super) async fn checked(&self, c: &Object) {
+        assert_eq!(self.target.inspect_a(c).await, *self.a);
+        assert!(!self.checked.swap(true, Ordering::AcqRel));
+    }
+
+    pub(super) async fn before_queries(&self, tx: &PoolTransaction<'_>) {
+        assert!(self.checked_flag());
         let r = tx
             .query_one(
                 "SELECT current_setting('transaction_isolation'),
@@ -404,7 +487,7 @@ impl Audit<'_> {
         }
     }
 
-    pub(super) async fn before_table_query(&self, table: LockTable, _tx: &Transaction<'_>) {
+    pub(super) async fn before_table_query(&self, table: LockTable, _tx: &PoolTransaction<'_>) {
         if self.mode == Mode::WriterFirst(table) {
             self.attempting.notify_one();
         }
@@ -412,18 +495,18 @@ impl Audit<'_> {
 
     pub(super) fn record_sqlstate(&self, e: &tokio_postgres::Error) {
         let code = match e.code().map(|s| s.code()) {
-            Some("40001") => "40001",
-            Some("55P03") => "55P03",
-            Some("57014") => "57014",
+            Some("40001") => SQL_40001,
+            Some("55P03") => SQL_55P03,
+            Some("57014") => SQL_57014,
             other => panic!("unexpected SQLSTATE: {other:?} ({e})"),
         };
-        self.sqlstate.set(Some(code));
+        self.sqlstate.store(code, Ordering::Release);
     }
 
     pub(super) async fn after_table_query(
         &self,
         table: LockTable,
-        tx: &Transaction<'_>,
+        tx: &PoolTransaction<'_>,
         err: Option<&tokio_postgres::Error>,
     ) {
         if let Some(e) = err {
@@ -434,7 +517,7 @@ impl Audit<'_> {
             self.ready.notify_one();
             self.attempting.notified().await;
             wait_blocked(&**tx, self.a.session.pid, self.b_pid).await;
-            self.witness.set(true);
+            self.witness.store(true, Ordering::Release);
         } else if self.mode == Mode::PauseAfter(table) {
             self.ready.notify_one();
             std::future::pending::<()>().await;
@@ -442,8 +525,9 @@ impl Audit<'_> {
     }
 
     pub(super) fn on_tx_finished(&self, clean_end: bool, ok: bool) {
-        self.clean_ended.set(Some(clean_end));
-        self.tx_ok.set(Some(ok));
+        self.clean_ended
+            .store(encode_some_bool(clean_end), Ordering::Release);
+        self.tx_ok.store(encode_some_bool(ok), Ordering::Release);
     }
 
     pub(super) async fn before_rate_limit(&self) {
@@ -469,7 +553,7 @@ impl Audit<'_> {
             })
             .await
             .expect("backend not idle before rate limiter");
-            self.rate_limit_checked_idle.set(true);
+            self.rate_limit_checked_idle.store(true, Ordering::Release);
         }
     }
 }
@@ -659,14 +743,14 @@ impl Fixture {
             b_pid: self.b_pid,
             observer_sql,
             mode,
-            checked: Cell::new(false),
-            clean_ended: Cell::new(None),
-            tx_ok: Cell::new(None),
-            witness: Cell::new(false),
-            rate_limit_checked_idle: Cell::new(false),
+            checked: AtomicBool::new(false),
+            clean_ended: AtomicU8::new(OPT_NONE),
+            tx_ok: AtomicU8::new(OPT_NONE),
+            witness: AtomicBool::new(false),
+            rate_limit_checked_idle: AtomicBool::new(false),
             ready: Notify::new(),
             attempting: Notify::new(),
-            sqlstate: Cell::new(None),
+            sqlstate: AtomicU8::new(SQL_NONE),
         }
     }
 
@@ -755,7 +839,7 @@ impl Fixture {
     }
 }
 
-async fn run_writer_sql(tx: &Transaction<'_>, table: LockTable, update_kind: u8) {
+async fn run_writer_sql(tx: &PgTransaction<'_>, table: LockTable, update_kind: u8) {
     match (table, update_kind) {
         (LockTable::Tokens, 0) => {
             assert_eq!(
@@ -844,7 +928,7 @@ async fn run_lock_order_pair(
         } else {
             audit.attempting.notified().await;
             wait_blocked(&tx, f.b_pid, f.a.session.pid).await;
-            audit.witness.set(true);
+            audit.witness.store(true, Ordering::Release);
         }
         tx.commit().await.unwrap();
     };
@@ -856,15 +940,15 @@ async fn run_lock_order_pair(
     })
     .await
     .expect("lock order deadline");
-    assert!(audit.witness.get());
-    assert_eq!(audit.clean_ended.get(), Some(true));
+    assert!(audit.witness_flag());
+    assert_eq!(audit.clean_ended_val(), Some(true));
     if reader_first {
-        assert_eq!(audit.sqlstate.get(), None);
-        assert_eq!(audit.tx_ok.get(), Some(true));
+        assert_eq!(audit.sqlstate_val(), None);
+        assert_eq!(audit.tx_ok_val(), Some(true));
         assert!(matches!(res, ObserveResult::Ok(_)));
     } else {
-        assert_eq!(audit.sqlstate.get(), Some("40001"));
-        assert_eq!(audit.tx_ok.get(), Some(false));
+        assert_eq!(audit.sqlstate_val(), Some("40001"));
+        assert_eq!(audit.tx_ok_val(), Some(false));
         assert!(matches!(
             res,
             ObserveResult::Err(IngressError::HubBusyRetry, None)
@@ -924,8 +1008,8 @@ async fn observe_both_lock_orders_and_contention_sqlstates() {
             res_rev,
             ObserveResult::Err(IngressError::HubTokenRevoked, None)
         ));
-        assert!(audit_rl.rate_limit_checked_idle.get());
-        assert_eq!(audit_rl.clean_ended.get(), Some(true));
+        assert!(audit_rl.rate_limit_checked_idle_flag());
+        assert_eq!(audit_rl.clean_ended_val(), Some(true));
         // Cache/touches untouched; only rate limiter recorded 1 IP entry.
         let after_counts = f.hub.tokens.test_snapshot_counts();
         assert_eq!(after_counts.0, before_counts.0);
@@ -960,7 +1044,7 @@ async fn observe_both_lock_orders_and_contention_sqlstates() {
             res_exp,
             ObserveResult::Err(IngressError::HubTokenExpired, None)
         ));
-        assert!(audit_exp.rate_limit_checked_idle.get());
+        assert!(audit_exp.rate_limit_checked_idle_flag());
 
         // Restore active token for timeout & destructive writer-first tests.
         let future = clock::now() + chrono::Duration::minutes(10);
@@ -992,8 +1076,8 @@ async fn observe_both_lock_orders_and_contention_sqlstates() {
                     res,
                     ObserveResult::Err(IngressError::HubBusyRetry, None)
                 ));
-                assert_eq!(audit_t.sqlstate.get(), Some(want_sqlstate));
-                assert_eq!(audit_t.clean_ended.get(), Some(true));
+                assert_eq!(audit_t.sqlstate_val(), Some(want_sqlstate));
+                assert_eq!(audit_t.clean_ended_val(), Some(true));
             }
             tx.rollback().await.unwrap();
         }
@@ -1015,7 +1099,7 @@ async fn observe_both_lock_orders_and_contention_sqlstates() {
             ObserveResult::Err(IngressError::HubBusyRetry, None)
         ));
         assert!(t0.elapsed() >= Duration::from_secs(2));
-        assert!(!audit_co.checked.get());
+        assert!(!audit_co.checked_flag());
         drop_clean(occupied);
         f.assert_reused(&b).await;
 
@@ -1028,7 +1112,7 @@ async fn observe_both_lock_orders_and_contention_sqlstates() {
             res_gone,
             ObserveResult::Err(IngressError::AccountAuthFailed, None)
         ));
-        assert_eq!(audit_gone.clean_ended.get(), Some(true));
+        assert_eq!(audit_gone.clean_ended_val(), Some(true));
         f.assert_reused(&b).await;
 
         drop(f);
@@ -1120,9 +1204,9 @@ async fn run_interruption(f: &mut Fixture, b: &Client, stop: Stop) {
                 ));
             }
         }
-        assert!(audit.checked.get());
-        assert_eq!(audit.clean_ended.get(), None);
-        assert_eq!(audit.tx_ok.get(), None);
+        assert!(audit.checked_flag());
+        assert_eq!(audit.clean_ended_val(), None);
+        assert_eq!(audit.tx_ok_val(), None);
     }
     f.assert_replaced(b).await;
 }
@@ -1180,7 +1264,7 @@ async fn observe_interrupted_cleanup_drop_deadline_cancel_and_shutdown() {
             observe_snapshot(&f.hub, &f.shared_ingress(), None, Some(&audit_after_shut)).await,
             ObserveResult::Err(IngressError::HubBusyRetry, None)
         ));
-        assert!(!audit_after_shut.checked.get());
+        assert!(!audit_after_shut.checked_flag());
 
         drop(f);
         drop(b);
