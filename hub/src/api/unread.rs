@@ -1,4 +1,4 @@
-//! Read-only unread membership for the private multi-hub fixture. Each
+//! Read-only unread membership for authenticated receivers. Each
 //! page is one MVCC snapshot. No sync, presence or delivery side effects.
 use super::{mail::valid_slug, ok, pictures::owner_token, refuse, ApiError, ApiResult, Hub, Req};
 use crate::{auth, clock, db, threads};
@@ -137,13 +137,8 @@ fn routed(hub: &Hub, q: &Value, id: &str, envelope: &Value) -> ApiResult<Value> 
         .as_str()
         .map(|name| format!("thread:{name}"))
         .unwrap_or_else(|| "main".to_owned());
-    let facts = envelope["route_facts"]["facts"]
-        .as_array()
-        .ok_or_else(reset)?;
-    let mut local = facts.iter().filter(|f| f["hub_id"] == hub.hub_id);
-    let f = local.next().ok_or_else(reset)?;
-    if local.next().is_some()
-        || !valid_route_id(id)
+    let f = super::retention::local(&envelope["route_facts"], hub, id).ok_or_else(reset)?;
+    if !valid_route_id(id)
         || f["id"] != id
         || f["from_owner"] != q["from_owner"]
         || f["to_owner"] != q["to_owner"]

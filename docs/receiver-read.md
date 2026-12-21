@@ -1,0 +1,69 @@
+# Private receiver verification
+
+This candidate uses a default-off Cargo feature, `receiver-read`. Build the
+server alone with that feature for disposable receiver checks. There is no
+runtime switch or capability announcement. The Dockerfile still selects the
+default build. A receiver cannot create signed traffic, even on a fresh hub.
+
+| Surface | Default | receiver-read alone | copy-test (debug only) |
+| --- | --- | --- | --- |
+| Schema at startup | 35 | 35 | 35 |
+| Public keys on admitted GET /healthz and local route-key list --json | absent | existing history only | fixture history |
+| Authenticated v2 envelope projections in sync, poll, history, conversations and threads | ordinary | verified local owner | fixture owner |
+| GET /api/messages/{id}/routes | unavailable | visible owner, original sender only after cancellation | same visibility |
+| POST /api/sync with route_updates, including sync frames | ignored | scoped journal reads | scoped journal reads |
+| POST /api/poll with route_updates | ignored | ignored | per-address journal |
+| POST /api/unread-membership | unavailable | authenticated snapshot | authenticated snapshot |
+| Explicit copy on /api/send or /api/threads/send | v2 ignores extension | 422 before enqueue | fixture acceptance |
+| POST /api/messages/{id}/routes | unavailable | unavailable | fixture publication |
+| New signer, observation exchange | off | off | fixture only |
+| Routing feature strings | none | none | none |
+
+`copy-test` includes `receiver-read` and `route-test`. The latter alone
+enables only fixture observations and still rejects non-debug builds. Never
+combine either test flag with an alpha build. Ordinary v2 sends, receipts,
+custody and cancellation remain available. A receiver refuses a plain send
+reusing a retained signed message for the same parties. A local cancellation
+may retain the existing tombstone outcome. No journal writer or settlement
+publisher is present in the receiver. Sync retains ordinary mail side effects.
+
+After existing migrations, receiver startup reads the public chain and checks
+the recorded hub UUID and root fingerprint. It never initializes signing
+state. A blank legacy store returns no comparison key. Retained evidence
+without its marker fails startup. The local inspection CLI still uses only
+the public view. That listing cannot establish signer recoverability.
+Secure anonymous health stays redacted. Only one matching local fact with
+a valid canonical signature under its recorded version can grant a read.
+Other holders' facts remain reports. Clients still verify their pinned
+keys, conversation binding, full body and ordered attachment bytes.
+
+## Verification plan pending clearance
+
+1. Build the pinned v2.11.0 baseline (1c1894a8) and the candidate in separate
+   serial phases. Record binary hashes before changing feature sets.
+   Use locked offline single-job builds. Check default and receiver-read
+   alone, including the actual optimized receiver binary. Confirm no debug
+   feature in either product build. Keep all runs on disposable PG18.
+2. For each mode create a distinct isolated cluster and data directory.
+   Check the connected data directory on the same connection before CREATE.
+   Use the baseline to populate schema 28 with a main and named message,
+   queued, delivered and read mail, a cancelled ID, an attachment and a
+   spilled body. Save IDs, owner tokens, UUID, cursor, receipt states and
+   byte hashes. Shut the baseline down before upgrading.
+3. Start the selected product binary, verify schema 35 and unchanged
+   identity, mail, states, blob hashes and cursor continuity. Verify no
+   signing initialization, advertisement or publication. Check ordinary
+   send, sync, attachment retrieval, receipt and cancellation. Reopen and
+   repeat the persistence comparisons. Never downgrade a database or
+   reuse the early schema 34 branch that skipped migration 33.
+4. Run both tests in `hub/tests/receiver_read.rs` serially with each mode.
+   The public-only synthetic fixture seeds a signed row and journal pointer
+   with no private key stored. Check receiver visibility, replacement owner,
+   tamper refusal, secure redaction, missing marker and unchanged signer table.
+   For binary-level verification separately prepare retained copies with
+   the reviewed debug fixture, stop it, then reopen with the receiver alone.
+   Verify the seed-denied operator view and journal reset and recovery
+   against those copies. Keep the prior debug pair receipts separate.
+5. Require named outcomes, exact flags and hashes, isolated teardown and
+   independent review. No sender dispatch, deployment or feature discovery
+   is part of this verification.

@@ -5,13 +5,27 @@ use serde_json::{json, Value};
 
 /// Only the hub's own immutable fact can establish ownership. A report
 /// from a different holder must never grant access to local metadata.
-pub(super) fn owns(facts: &Value, hub: &Hub, slug: &str, fp: &str, sent: bool) -> bool {
+pub(super) fn owns(facts: &Value, hub: &Hub, id: &str, slug: &str, fp: &str, sent: bool) -> bool {
     let role = if sent { "from_owner" } else { "to_owner" };
     let owner = owner_token(slug, fp);
-    facts["facts"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|f| f["hub_id"] == hub.hub_id))
-        .is_some_and(|f| f[role] == owner)
+    local(facts, hub, id).is_some_and(|f| f[role] == owner)
+}
+
+pub(super) fn local<'a>(facts: &'a Value, hub: &Hub, _id: &str) -> Option<&'a Value> {
+    let mut rows = facts["facts"]
+        .as_array()?
+        .iter()
+        .filter(|f| f["hub_id"] == hub.hub_id);
+    let f = rows.next()?;
+    #[cfg(feature = "receiver-read")]
+    if rows.next().is_some() {
+        return None;
+    }
+    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+    if !crate::route_history::public::verified(&hub.route_keys, _id, f) {
+        return None;
+    }
+    Some(f)
 }
 
 pub(super) enum Terminal {
@@ -59,7 +73,7 @@ pub(super) fn record_terminal(
 
 /// A single snapshot sees the live copy or its tombstone even when
 /// cancellation commits concurrently. Never fetch the body or mark it seen.
-#[cfg(feature = "copy-test")]
+#[cfg(feature = "receiver-read")]
 pub(super) async fn get(hub: &Hub, req: &mut super::Req, id: &str) -> super::ApiResult {
     use super::{mail::caller_with_owner, ok, refuse};
     use http::StatusCode;
@@ -81,7 +95,14 @@ pub(super) async fn get(hub: &Hub, req: &mut super::Req, id: &str) -> super::Api
     .await?;
     if let Some(row) = row {
         if let Some(facts) = row.get::<_, Option<Value>>(0) {
-            if owns(&facts, hub, &caller.slug, &caller.fingerprint, row.get(1)) {
+            if owns(
+                &facts,
+                hub,
+                id,
+                &caller.slug,
+                &caller.fingerprint,
+                row.get(1),
+            ) {
                 return ok(json!({"route_facts":facts}));
             }
         }

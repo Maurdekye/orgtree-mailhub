@@ -129,8 +129,86 @@ pub(crate) mod public {
     pub(crate) struct Entry {
         pub version: String,
         pub key: VerifyingKey,
-        #[cfg_attr(not(feature = "copy-test"), allow(dead_code))]
+        #[cfg_attr(not(feature = "receiver-read"), allow(dead_code))]
         pub wire: Value,
+    }
+
+    // A v2-only database has no route identity. Do not mint one, load the
+    // signing seed, or repair incomplete history on the receiver path.
+    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+    pub(crate) async fn receiver(db: &db::Db, id: &str) -> Result<Vec<Entry>> {
+        let mut c = db.get().await?;
+        let tx = c
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        let marker = db::query_opt(
+            &tx,
+            "SELECT v FROM hub_meta WHERE k='route_signer_initialized'",
+            &[],
+        )
+        .await?;
+        let history = if let Some(row) = marker {
+            let (stored, keys) = snapshot(&tx).await?;
+            let root = orgtree_mailhub_routing::wire::sha256(keys[0].key.as_bytes());
+            ensure!(
+                stored == id && row.try_get::<_, Value>(0)? == json!({"hub_id":id,"root":root}),
+                "route verification identity mismatch"
+            );
+            keys
+        } else {
+            let retained: bool = db::query_one(
+                &tx,
+                "SELECT EXISTS(SELECT FROM route_public_keys)
+                    OR EXISTS(SELECT FROM route_update_heads)
+                    OR EXISTS(SELECT FROM messages WHERE copy_envelope IS NOT NULL)
+                    OR EXISTS(SELECT FROM cancelled_messages WHERE route_facts IS NOT NULL)",
+                &[],
+            )
+            .await?
+            .get(0);
+            ensure!(!retained, "missing route verification identity");
+            Vec::new()
+        };
+        tx.commit().await?;
+        Ok(history)
+    }
+
+    // Only the local fact grants access. Remote facts remain reports for
+    // the client to verify against its own independently pinned history.
+    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+    pub(crate) fn verified(keys: &[Entry], id: &str, fact: &Value) -> bool {
+        if fact["id"] != id || !orgtree_mailhub_routing::wire::valid_route_id(id) {
+            return false;
+        }
+        let Some(entry) = keys.iter().find(|e| fact["key_version"] == e.version) else {
+            return false;
+        };
+        let Some(raw) = fact["signature"].as_str().filter(|s| s.len() == 86) else {
+            return false;
+        };
+        let Ok(bytes) = B64.decode(raw) else {
+            return false;
+        };
+        let Ok(sig) = Signature::from_slice(&bytes) else {
+            return false;
+        };
+        let Ok(input) = canonical(&json!([
+            "mailhub/fact/v1",
+            fact["hub_id"],
+            fact["name"],
+            id,
+            fact["from_owner"],
+            fact["to_owner"],
+            fact["content_digest"],
+            fact["accepted_at"],
+            fact["key_version"]
+        ])) else {
+            return false;
+        };
+        entry.key.verify_strict(&input, &sig).is_ok()
     }
 
     /// Exactly one public snapshot query. No call into signing or migration.

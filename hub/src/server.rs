@@ -39,6 +39,8 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
     let watch_stop = CancellationToken::new();
     let hub = Arc::new(Hub {
         cfg,
+        #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+        route_keys: crate::route_history::public::receiver(&db, &hub_id).await?,
         db,
         hub_id,
         #[cfg(feature = "copy-test")]

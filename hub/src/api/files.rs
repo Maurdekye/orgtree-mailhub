@@ -260,7 +260,7 @@ pub async fn message_body(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult 
     let Some(row) = row else { return refuse(StatusCode::NOT_FOUND, "no such message") };
     let sent = row.get::<_, &str>(2) == me;
     if let Some(env) = row.get::<_, Option<serde_json::Value>>(3) {
-        if !super::retention::owns(&env["route_facts"], hub, &me, &who.fingerprint, sent) {
+        if !super::retention::owns(&env["route_facts"], hub, id, &me, &who.fingerprint, sent) {
             return refuse(StatusCode::FORBIDDEN, "not yours");
         }
     }

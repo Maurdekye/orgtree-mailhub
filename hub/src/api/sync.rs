@@ -211,7 +211,7 @@ struct Cursor {
     base: Option<i64>,
 }
 
-#[cfg(feature = "copy-test")]
+#[cfg(feature = "receiver-read")]
 pub(super) fn membership_head(cursor: &Value) -> ApiResult<i64> {
     Cursor::parse(Some(cursor)).map(|c| c.mail)
 }
@@ -918,7 +918,7 @@ pub(crate) async fn sync_core(
     let Some(viewer_fp) = callers.iter().find(|c| c.slug == slug).map(|c| c.fingerprint.clone()) else {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
-    #[cfg(feature = "copy-test")]
+    #[cfg(feature = "receiver-read")]
     let updates = super::route_news::Request::sync(hub, &slug, &viewer_fp, &device, body.get("route_updates"))?;
     // feed_view: this request's viewer entries, made before its first check
     // (a change after it wakes the request) and dropped with the request's
@@ -975,9 +975,9 @@ pub(crate) async fn sync_core(
             }
             let slot = hub.presence.slot_of(&slug);
             let mut listener = hub.presence.sync_listener(&slot);
-            #[cfg(feature = "copy-test")]
+            #[cfg(feature = "receiver-read")]
             let route_ready = updates.ready(hub).await?;
-            #[cfg(not(feature = "copy-test"))]
+            #[cfg(not(feature = "receiver-read"))]
             let route_ready = false;
             // v2.6.0: soft roster changes so far (read before the check)
             let soft = hub.presence.soft_roster();
@@ -1071,10 +1071,12 @@ pub(crate) async fn sync_core(
     .await;
     parked.finish();
     let mut out = answer?;
-    #[cfg(feature = "copy-test")]
+    #[cfg(feature = "receiver-read")]
     updates.finish(hub, &mut out).await?;
     if cfg!(feature = "route-test") {
         exchange.finish(&mut out).await;
+    }
+    if cfg!(any(feature = "route-test", feature = "receiver-read")) {
         if let Some(g) = &guard {
             g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
         }

@@ -1,5 +1,12 @@
 # Mail hub development invariants
 
+- 2026-12-21: Private Cargo receiver-read adds verification of retained
+  local facts and authenticated reads only. No signing, copy submission,
+  route publication or advertised capability. Keep copy-test and route-test
+  debug-only. Existing migrations still apply in default builds. Use only
+  disposable data until cleared. [verified: docs/receiver-read.md,
+  hub/src/api/retention.rs, hub/src/route_history.rs, hub/tests/receiver_read.rs]
+
 - 2026-12-20: Private schema 35 on disposable databases only. Keep
   expected hashes separate from observed bytes. Copy acceptance requires
   upload-owner proof, full body bytes and ordered file descriptors. Count

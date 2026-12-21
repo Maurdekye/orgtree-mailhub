@@ -33,9 +33,9 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    // Private comparison fixture. Keep this away from the ordinary CLI
+    // Public-key inspection. Keep this away from the ordinary CLI
     // config diagnostics, startup routines, migrations and HTTP clients.
-    #[cfg(feature = "copy-test")]
+    #[cfg(feature = "receiver-read")]
     if cmd == "route-key" {
         if args.len() != 3 || args[1] != "list" || args[2] != "--json" {
             eprintln!("usage: orgtree-mailhub route-key list --json");

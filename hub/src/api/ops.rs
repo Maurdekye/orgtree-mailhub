@@ -65,6 +65,11 @@ pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if !redacted {
         #[cfg(feature = "copy-test")]
         super::copies::health(hub, &mut health);
+        #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+        if let Some(current) = hub.route_keys.last() {
+            health["route_keys"] = Value::Array(hub.route_keys.iter().map(|k| k.wire.clone()).collect());
+            health["route_key"] = json!({"version":current.version, "public_key":current.wire["public_key"]});
+        }
         let c = hub.db.get().await?;
         let row = db::query_one(
             &c,

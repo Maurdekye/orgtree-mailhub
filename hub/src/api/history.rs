@@ -485,7 +485,7 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         )
         .await?;
         if let Some(prev) = prev {
-            if prev.get::<_, Option<Value>>(1).is_some_and(|f| !super::retention::owns(&f, hub, &me, &viewer.fingerprint, true)) {
+            if prev.get::<_, Option<Value>>(1).is_some_and(|f| !super::retention::owns(&f, hub, id, &me, &viewer.fingerprint, true)) {
                 return refuse(StatusCode::NOT_FOUND, "no such message");
             }
             let mut ans = json!({ "cancelled": true, "already_cancelled": true });
@@ -509,7 +509,7 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
     let thread_name: Option<String> = row.get(10);
 
     let mut facts: Option<Value> = row.get(12);
-    if from_slug != me || sender_deleted || facts.as_ref().is_some_and(|f| !super::retention::owns(f, hub, &me, &viewer.fingerprint, true)) {
+    if from_slug != me || sender_deleted || facts.as_ref().is_some_and(|f| !super::retention::owns(f, hub, id, &me, &viewer.fingerprint, true)) {
         return refuse(StatusCode::NOT_FOUND, "no such message");
     }
     let is_set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());

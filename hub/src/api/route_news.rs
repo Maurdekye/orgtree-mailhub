@@ -1,8 +1,10 @@
 //! A private metadata journal. Pointers never grant message access. Read
 //! today's visible receipt in one snapshot, verifying its local signature
 //! still identifies the same acceptance. Never take or acknowledge mail.
-use super::{copies::conflict, pictures::owner_token, refuse, ApiError, ApiResult, Hub};
-use crate::{auth::Caller, db};
+#[cfg(feature = "copy-test")]
+use super::copies::conflict;
+use super::{pictures::owner_token, refuse, ApiError, ApiResult, Hub};
+use crate::db;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use deadpool_postgres::GenericClient;
 use hmac::{Hmac, Mac};
@@ -16,6 +18,7 @@ const REPLY_BYTES: usize = 1024 * 1024;
 
 // Acquire heads in owner order, after ordinary mailbox changes. No other
 // lock on a message or a mailbox may be taken after this call.
+#[cfg(feature = "copy-test")]
 pub(super) async fn append(
     tx: &impl GenericClient,
     hub: &Hub,
@@ -193,13 +196,8 @@ impl Viewer {
                 } else {
                     "to_owner"
                 };
-                if facts["facts"].as_array().is_some_and(|fs| {
-                    fs.iter().any(|f| {
-                        f["hub_id"] == hub.hub_id
-                            && f["signature"] == signature
-                            && f[role] == self.owner
-                            && f["id"] == id
-                    })
+                if super::retention::local(&facts, hub, id).is_some_and(|f| {
+                    f["signature"] == signature && f[role] == self.owner && f["id"] == id
                 }) {
                     changes.push(json!({"id":id,"route_facts":facts}));
                 }
@@ -234,7 +232,12 @@ impl Request {
             viewers,
         })
     }
-    pub(super) fn poll(hub: &Hub, callers: &[Caller], raw: Option<&Value>) -> ApiResult<Self> {
+    #[cfg(feature = "copy-test")]
+    pub(super) fn poll(
+        hub: &Hub,
+        callers: &[crate::auth::Caller],
+        raw: Option<&Value>,
+    ) -> ApiResult<Self> {
         let mut viewers = vec![];
         if let Some(input) = raw {
             let Some(map) = input.as_object() else {

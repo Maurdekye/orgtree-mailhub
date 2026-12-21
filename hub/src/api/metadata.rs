@@ -253,7 +253,7 @@ pub(super) async fn publish(hub: &Hub, req: &mut Req, id: &str) -> ApiResult {
         },
     };
     let old: Value = row.get::<_, Option<Value>>(0).ok_or_else(mismatch)?;
-    if !retention::owns(&old, hub, me, &caller.fingerprint, true) {
+    if !retention::owns(&old, hub, id, me, &caller.fingerprint, true) {
         return refuse(StatusCode::NOT_FOUND, "no such message");
     }
     let next = merge(&old, &input, &hub.hub_id, tombstone)?;

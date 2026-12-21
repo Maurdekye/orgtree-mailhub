@@ -68,12 +68,21 @@ pub(super) fn put_thread_for(
     _hub: &Hub, _slug: &str, _fp: &str,
 ) {
     put_thread(m, r);
-    #[cfg(feature = "copy-test")]
+    #[cfg(feature = "receiver-read")]
     if let Some(Value::Object(fields)) = r.get::<_, Option<Value>>("copy_envelope") {
         let sent = r.get::<_, &str>("from_slug") == _slug;
-        if (sent || r.get::<_, &str>("to_slug") == _slug)
-            && fields.get("route_facts").is_some_and(|f| super::retention::owns(f, _hub, _slug, _fp, sent)) {
-            m.extend(fields);
+        if !sent && r.get::<_, &str>("to_slug") != _slug {
+            return;
+        }
+        let role = if sent { "from_owner" } else { "to_owner" };
+        let valid = fields.get("route_facts")
+            .and_then(|facts| super::retention::local(facts, _hub, r.get("id")))
+            .is_some_and(|f| f[role] == super::pictures::owner_token(_slug, _fp)
+                && fields.get("content_digest") == Some(&f["content_digest"]));
+        if valid {
+            // A stored extension must never replace v2 identity or body fields.
+            m.extend(fields.into_iter().filter(|(k, _)| matches!(k.as_str(),
+                "conversation" | "thread_ref" | "thread" | "attachments" | "content_digest" | "route_facts")));
         }
     }
 }
@@ -1372,6 +1381,11 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     let Some(_sender) = callers.iter().find(|c| c.slug == frm) else {
         return refuse(StatusCode::UNAUTHORIZED, "sender credentials required");
     };
+    // A receiver must never acknowledge an explicit copy as an ordinary v2 send.
+    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+    if body.contains_key("copy") {
+        return refuse(StatusCode::UNPROCESSABLE_ENTITY, "direct copy sends disabled");
+    }
     let copying = cfg!(feature = "copy-test") && body.contains_key("copy");
     // v2.7.0: the thread a named send goes into, checked before anything is
     // written
@@ -1505,6 +1519,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             && r.get::<_, Option<i64>>(2) == thread_n
             && (into_thread.is_none() || thread_n.is_some())
     });
+    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+    if known && prior.as_ref().is_some_and(|r| r.get::<_, Option<Value>>(3).is_some()) {
+        return refuse(StatusCode::CONFLICT, "reserved message id");
+    }
     let taken = prior.is_some() && !known;
     let rows = db::query(
         &tx,

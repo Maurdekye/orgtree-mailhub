@@ -7,10 +7,11 @@ publish.workspace = true
 description = "The orgtree mail hub: org-to-org mail across machines (Rust + PostgreSQL)"
 
 [features]
+# Opt-in public history and authenticated reads of retained copies only.
 receiver-read = ["dep:aes-gcm"]
 # Private protocol fixtures only. Never advertised to deployed clients.
 route-test = []
-copy-test = ["route-test", "dep:aes-gcm"]
+copy-test = ["route-test", "receiver-read"]
 # Only for isolated integration tests. Release builds reject this feature.
 push-test = []
 # Only for tests: a presence clock they can move forward (tests/busy.rs).

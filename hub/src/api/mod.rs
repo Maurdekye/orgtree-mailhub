@@ -9,9 +9,9 @@
 mod retention;
 #[cfg(feature = "copy-test")]
 mod metadata;
-#[cfg(feature = "copy-test")]
+#[cfg(feature = "receiver-read")]
 mod route_news;
-#[cfg(feature = "copy-test")]
+#[cfg(feature = "receiver-read")]
 mod unread;
 #[cfg(feature = "copy-test")]
 mod payload;
@@ -72,6 +72,8 @@ pub struct Hub {
     pub hub_id: String,
     #[cfg(feature = "copy-test")]
     pub(crate) route_key: crate::route_history::SignerState,
+    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+    pub(crate) route_keys: Vec<crate::route_history::public::Entry>,
     pub presence: Presence,
     pub(crate) routes: crate::receiver_routes::Table,
     /// the typing heartbeats of the last seconds (feature `typing`; memory
@@ -373,9 +375,9 @@ enum Route {
     History,
     DeleteMessage,
     CancelMessage,
-    #[cfg(feature = "copy-test")]
+    #[cfg(feature = "receiver-read")]
     MessageRoutes,
-    #[cfg(feature = "copy-test")]
+    #[cfg(feature = "receiver-read")]
     UnreadMembership,
     MessageBody,
     DeleteConversation,
@@ -477,7 +479,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/presence" => (Busy, Method::POST),
         "/api/offline" => (Offline, Method::POST),
         "/api/status" => (Status, Method::POST),
-        #[cfg(feature = "copy-test")]
+        #[cfg(feature = "receiver-read")]
         "/api/unread-membership" => (UnreadMembership, Method::POST),
         "/api/conversations" => (Conversations, Method::GET),
         "/api/directory" => (Directory, Method::GET),
@@ -504,8 +506,9 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
                 if id.is_empty() {
                     return None;
                 }
-                #[cfg(feature = "copy-test")]
-                if (*method == Method::GET || *method == Method::POST) && id.strip_suffix("/routes").is_some_and(orgtree_mailhub_routing::wire::valid_route_id) {
+                #[cfg(feature = "receiver-read")]
+                if (*method == Method::GET || (cfg!(feature = "copy-test") && *method == Method::POST))
+                    && id.strip_suffix("/routes").is_some_and(orgtree_mailhub_routing::wire::valid_route_id) {
                     return Some(Ok(MessageRoutes));
                 }
                 match id.strip_suffix("/body") {
@@ -724,16 +727,16 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
             let id = req.path.strip_prefix("/api/messages/").unwrap_or_default().to_string();
             history::delete_message(hub, req, &id).await
         }
-        #[cfg(feature = "copy-test")]
+        #[cfg(feature = "receiver-read")]
         Route::UnreadMembership => unread::page(hub, req).await,
-        #[cfg(feature = "copy-test")]
+        #[cfg(feature = "receiver-read")]
         Route::MessageRoutes => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/routes")).unwrap_or_default().to_string();
+            #[cfg(feature = "copy-test")]
             if req.method == Method::POST {
-                metadata::publish(hub, req, &id).await
-            } else {
-                retention::get(hub, req, &id).await
+                return metadata::publish(hub, req, &id).await;
             }
+            retention::get(hub, req, &id).await
         }
         Route::CancelMessage => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/cancel")).unwrap_or_default().to_string();

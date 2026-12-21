@@ -215,6 +215,15 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
         405
     );
     assert_eq!(get(&a).send(&h).await.json()["route_facts"], facts);
+    assert_eq!(
+        Call::new("POST", "/api/send")
+            .auth(pair(&a.0, &a.1))
+            .json(json!({"id":"stored","body":"test","to":b.0}))
+            .send(&h)
+            .await
+            .code(),
+        409
+    );
     c.execute(
         "INSERT INTO route_update_heads(owner,seq) VALUES($1,1)",
         &[&to],
@@ -306,4 +315,15 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
     let redacted = Call::new("GET", "/healthz").send(&secure).await.json();
     assert_eq!(redacted["secure"], true);
     assert!(redacted.get("route_key").is_none() && redacted.get("route_keys").is_none());
+    let cfg = secure.cfg.clone();
+    drop(secure);
+    c.execute("UPDATE hub_meta SET v=jsonb_set(v,'{root}',to_jsonb('wrong'::text)) WHERE k='route_signer_initialized'",&[]).await.unwrap();
+    assert!(mailhub::server::prepare(cfg.clone()).await.is_err());
+    c.execute(
+        "DELETE FROM hub_meta WHERE k='route_signer_initialized'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(mailhub::server::prepare(cfg).await.is_err());
 }

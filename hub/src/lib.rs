@@ -38,7 +38,7 @@ pub mod reactions;
 #[allow(dead_code)]
 mod receiver_routes;
 mod route_history;
-#[cfg(feature = "copy-test")]
+#[cfg(feature = "receiver-read")]
 pub mod route_inspection;
 pub mod server;
 pub mod sweep;
