@@ -103,12 +103,12 @@ impl Table {
         self.entries.lock().unwrap_or_else(|p| p.into_inner())
     }
     pub(crate) fn signal(&self) {
-        if cfg!(feature = "route-test") {
+        if cfg!(mh_routes) {
             self.changed.send_replace(());
         }
     }
     pub(crate) fn revoke(&self, slug: &str, device: &str) {
-        if !cfg!(feature = "route-test") {
+        if !cfg!(mh_routes) {
             return;
         }
         let mut entries = self.lock();
@@ -120,7 +120,7 @@ impl Table {
         self.signal();
     }
     pub(crate) fn offline(&self, slugs: &[String]) {
-        if !cfg!(feature = "route-test") || slugs.is_empty() {
+        if !cfg!(mh_routes) || slugs.is_empty() {
             return;
         }
         let mut m = self.lock();
@@ -202,7 +202,7 @@ impl<'a> Exchange<'a> {
         guard: Option<&TokenGuard>,
         body: &Map<String, Value>,
     ) {
-        if !cfg!(feature = "route-test") || self.sessions.iter().any(|s| s.slug == slug) {
+        if !self.hub.routes_on() || self.sessions.iter().any(|s| s.slug == slug) {
             return;
         }
         let field = |name: &str| {

@@ -242,7 +242,7 @@ impl View {
     }
 }
 
-#[cfg(feature = "copy-test")]
+#[cfg(mh_copies)]
 impl Table {
     /// Called only for fresh messages under both owner locks. Invalid or
     /// expired handles confer no assignment. Never persist the handles.

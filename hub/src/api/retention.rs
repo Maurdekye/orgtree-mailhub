@@ -21,8 +21,8 @@ pub(super) fn local<'a>(facts: &'a Value, hub: &Hub, _id: &str) -> Option<&'a Va
     if rows.next().is_some() {
         return None;
     }
-    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
-    if !crate::route_history::public::verified(&hub.route_keys, _id, f) {
+    #[cfg(feature = "receiver-read")]
+    if !hub.copies_on() && !crate::route_history::public::verified(&hub.route_keys, _id, f) {
         return None;
     }
     Some(f)
@@ -204,7 +204,7 @@ pub(super) async fn claim(
 
 pub(super) enum Terminal {
     Cancelled,
-    #[cfg(feature = "copy-test")]
+    #[cfg(mh_copies)]
     Refused,
 }
 
@@ -218,7 +218,7 @@ pub(super) fn record_terminal(
 ) -> super::ApiResult<bool> {
     let state = match terminal {
         Terminal::Cancelled => "cancelled",
-        #[cfg(feature = "copy-test")]
+        #[cfg(mh_copies)]
         Terminal::Refused => "refused",
     };
     if facts.get("outcomes").is_none() {

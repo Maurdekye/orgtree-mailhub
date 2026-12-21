@@ -91,7 +91,7 @@ pub async fn start(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     }
     let owner = one_address(&slugs, body.get("slug").or(asked.as_ref()))?;
     let who = callers.iter().find(|c| c.slug == owner).expect("selected authenticated owner");
-    let proof = cfg!(feature="copy-test").then(|| super::files::token(who));
+    let proof = hub.copies_on().then(|| super::files::token(who));
     let tainted = body.get("name").and_then(Value::as_str).is_some_and(|s| s.contains('\0'));
     let total = match body.get("bytes").and_then(Value::as_i64) {
         Some(t) if t >= 0 => t,

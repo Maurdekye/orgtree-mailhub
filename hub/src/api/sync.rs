@@ -1085,10 +1085,10 @@ pub(crate) async fn sync_core(
     let mut out = answer?;
     #[cfg(feature = "receiver-read")]
     updates.finish(hub, &mut out).await?;
-    if cfg!(feature = "route-test") {
+    if hub.routes_on() {
         exchange.finish(&mut out).await;
     }
-    if cfg!(any(feature = "route-test", feature = "receiver-read")) {
+    if hub.routes_on() || cfg!(feature = "receiver-read") {
         if let Some(g) = &guard {
             g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
         }
@@ -1762,7 +1762,7 @@ pub async fn offline(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     )
     .await?;
     hub.presence.mark_offline(&target);
-    if cfg!(feature = "route-test") {
+    if hub.routes_on() {
         hub.routes.offline(&target);
     }
     ok(json!({ "offline": target }))

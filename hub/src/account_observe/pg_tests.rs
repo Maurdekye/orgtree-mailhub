@@ -643,13 +643,9 @@ impl Fixture {
             cfg,
             db,
             hub_id,
-            #[cfg(feature = "copy-test")]
-            route_key: crate::route_history::SignerState {
-                key: SigningKey::from_bytes(&[7u8; 32]),
-                version: "1".into(),
-                history: Vec::new(),
-            },
-            #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+            #[cfg(mh_copies)]
+            route_key: None,
+            #[cfg(feature = "receiver-read")]
             route_keys: Vec::new(),
             presence: Default::default(),
             routes: Default::default(),

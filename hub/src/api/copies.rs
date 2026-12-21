@@ -10,10 +10,11 @@ use orgtree_mailhub_routing::wire::{canonical, parse_unique, valid_route_id, Con
 use serde_json::{json, Map, Value};
 
 pub(super) fn health(hub: &Hub, out: &mut Value) {
-    let history = &hub.route_key.history;
+    let Some(signer) = &hub.route_key else { return };
+    let history = &signer.history;
     out["route_keys"] = json!(history);
-    out["route_key"] = json!({"version":hub.route_key.version,
-        "public_key":URL_SAFE_NO_PAD.encode(hub.route_key.key.verifying_key().as_bytes())});
+    out["route_key"] = json!({"version":signer.version,
+        "public_key":URL_SAFE_NO_PAD.encode(signer.key.verifying_key().as_bytes())});
 }
 pub(super) fn invalid() -> ApiError {
     ApiError::Body(
@@ -202,6 +203,7 @@ impl<'a> Request<'a> {
         h: &Hub,
         received: chrono::DateTime<chrono::Utc>,
     ) -> ApiResult<Value> {
+        let signer = h.route_key.as_ref().ok_or_else(invalid)?;
         let name = public_name(h);
         let at = clock::iso(received);
         let input = canonical(&json!([
@@ -213,15 +215,15 @@ impl<'a> Request<'a> {
             self.to,
             self.digest,
             at,
-            h.route_key.version
+            signer.version
         ]))
         .map_err(|_| invalid())?;
-        let signature = URL_SAFE_NO_PAD.encode(h.route_key.key.sign(&input).to_bytes());
+        let signature = URL_SAFE_NO_PAD.encode(signer.key.sign(&input).to_bytes());
         let mut out = json!({"content_digest": self.digest,"conversation":self.conversation,
         "route_facts":{"generation":self.generation,"settled":self.legs==1,"facts":[{
             "hub_id":h.hub_id,"name":name,"id":self.id,"from_owner":self.from,
             "to_owner":self.to,"content_digest":self.digest,"accepted_at":at,
-            "key_version":h.route_key.version,"signature":signature
+            "key_version":signer.version,"signature":signature
         }]}});
         if let Some(r) = self.thread_ref {
             out["thread_ref"] = json!(r);

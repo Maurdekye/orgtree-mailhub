@@ -7,16 +7,16 @@
 //! differs by its trailing slash.
 
 mod retention;
-#[cfg(feature = "copy-test")]
+#[cfg(mh_copies)]
 mod metadata;
 #[cfg(feature = "receiver-read")]
 mod route_news;
 #[cfg(feature = "receiver-read")]
 mod unread;
-#[cfg(feature = "copy-test")]
+#[cfg(mh_copies)]
 mod payload;
 pub mod blocks;
-#[cfg(feature = "copy-test")]
+#[cfg(mh_copies)]
 pub(crate) mod copies;
 pub mod feeds;
 pub mod lockdown;
@@ -65,14 +65,33 @@ impl Drop for CancelOnDrop {
     }
 }
 
+fn method_not_allowed(allow: &'static str) -> Resp {
+    let mut r = json(StatusCode::METHOD_NOT_ALLOWED, &serde_json::json!({ "detail": "Method Not Allowed" }));
+    r.headers_mut().insert(header::ALLOW, HeaderValue::from_static(allow));
+    r
+}
+
+impl Hub {
+    /// Route presence and push hints: compiled in and switched on
+    /// (`HUB_MULTIHUB`; the private fixtures are always on).
+    pub(crate) fn routes_on(&self) -> bool {
+        cfg!(mh_routes) && (cfg!(feature = "route-test") || self.cfg.multihub)
+    }
+    /// Accepting, signing and settling direct copies: the same switch.
+    pub(crate) fn copies_on(&self) -> bool {
+        cfg!(mh_copies) && (cfg!(feature = "copy-test") || self.cfg.multihub)
+    }
+}
+
 pub struct Hub {
     pub cfg: Config,
     pub db: Db,
     /// Stable non-secret hub identity UUID persisted in `hub_meta` (`hub_id`, v2.10.0).
     pub hub_id: String,
-    #[cfg(feature = "copy-test")]
-    pub(crate) route_key: crate::route_history::SignerState,
-    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+    /// Set while multi-hub delivery is on: only then does a hub sign copies.
+    #[cfg(mh_copies)]
+    pub(crate) route_key: Option<crate::route_history::SignerState>,
+    #[cfg(feature = "receiver-read")]
     pub(crate) route_keys: Vec<crate::route_history::public::Entry>,
     pub presence: Presence,
     pub(crate) routes: crate::receiver_routes::Table,
@@ -295,7 +314,7 @@ impl Req {
         let bytes = read_limited(body, MAX_JSON_BODY).await?;
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(o)) => {
-                #[cfg(feature = "copy-test")]
+                #[cfg(mh_copies)]
                 if _send && o.contains_key("copy") {
                     copies::validate_raw(&bytes)?;
                 }
@@ -507,7 +526,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
                     return None;
                 }
                 #[cfg(feature = "receiver-read")]
-                if (*method == Method::GET || (cfg!(feature = "copy-test") && *method == Method::POST))
+                if (*method == Method::GET || (cfg!(mh_copies) && *method == Method::POST))
                     && id.strip_suffix("/routes").is_some_and(orgtree_mailhub_routing::wire::valid_route_id) {
                     return Some(Ok(MessageRoutes));
                 }
@@ -615,9 +634,7 @@ pub async fn dispatch(hub: Arc<Hub>, req: Request<Body>) -> Resp {
                 }
             },
             Some(Err(allow)) => {
-                let mut r = json(StatusCode::METHOD_NOT_ALLOWED, &serde_json::json!({ "detail": "Method Not Allowed" }));
-                r.headers_mut().insert(header::ALLOW, HeaderValue::from_static(allow));
-                r
+                method_not_allowed(allow)
             }
             None => slash_redirect(&req).unwrap_or_else(|| json(StatusCode::NOT_FOUND, &serde_json::json!({ "detail": "Not Found" }))),
         }
@@ -741,8 +758,11 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
         #[cfg(feature = "receiver-read")]
         Route::MessageRoutes => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/routes")).unwrap_or_default().to_string();
-            #[cfg(feature = "copy-test")]
+            #[cfg(mh_copies)]
             if req.method == Method::POST {
+                if !hub.copies_on() {
+                    return Ok(method_not_allowed("GET"));
+                }
                 return metadata::publish(hub, req, &id).await;
             }
             retention::get(hub, req, &id).await

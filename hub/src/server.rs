@@ -34,16 +34,21 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
         tracing::info!(removed, "removed partial uploads left by a previous run");
     }
     let hub_id = crate::tokens::ensure_hub_id(&db).await.context("could not initialize hub_id")?;
-    #[cfg(feature = "copy-test")]
-    let route_key = crate::route_history::signer(&db, &hub_id).await?;
+    // Only a hub that serves direct copies ever mints a signer.
+    #[cfg(mh_copies)]
+    let route_key = if cfg!(feature = "copy-test") || cfg.multihub {
+        Some(crate::route_history::signer(&db, &hub_id).await?)
+    } else {
+        None
+    };
     let watch_stop = CancellationToken::new();
     let hub = Arc::new(Hub {
         cfg,
-        #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+        #[cfg(feature = "receiver-read")]
         route_keys: crate::route_history::public::receiver(&db, &hub_id).await?,
         db,
         hub_id,
-        #[cfg(feature = "copy-test")]
+        #[cfg(mh_copies)]
         route_key,
         presence: Presence::default(),
         typing: Default::default(),

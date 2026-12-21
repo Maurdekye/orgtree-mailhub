@@ -63,10 +63,11 @@ pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     });
     let on_door = req.on_door;
     if !redacted {
-        #[cfg(feature = "copy-test")]
+        #[cfg(mh_copies)]
         super::copies::health(hub, &mut health);
-        #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
-        if let Some(current) = hub.route_keys.last() {
+        #[cfg(feature = "receiver-read")]
+        if hub.copies_on() {
+        } else if let Some(current) = hub.route_keys.last() {
             health["route_keys"] = Value::Array(hub.route_keys.iter().map(|k| k.wire.clone()).collect());
             health["route_key"] = json!({"version":current.version, "public_key":current.wire["public_key"]});
         }
@@ -129,8 +130,14 @@ fn features(hub: &Hub) -> Vec<&'static str> {
     if hub.cfg.stream_max > 0 {
         f.push("stream");
     }
+    if cfg!(feature = "multihub") && hub.cfg.multihub {
+        f.extend(MULTIHUB_FEATURES);
+    }
     f
 }
+
+/// Multi-hub delivery (docs/multi-hub-v1.md), told only while it is served.
+const MULTIHUB_FEATURES: &[&str] = &["device_routes_v1", "message_copies_v1", "route_facts_v1", "push_ids_v1"];
 
 /// The protocol additions this hub serves (docs/v2-additions.md), so a
 /// client can tell what a hub supports without probing routes.

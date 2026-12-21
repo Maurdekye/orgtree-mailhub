@@ -912,8 +912,8 @@ pub(crate) async fn poll_core(
     let mut asked_cancels = poll_cancels(&slugs, cancels)?;
     let mut asked_feeds = poll_feeds(&slugs, feeds)?;
     let wait = if wait.is_nan() { 0.0 } else { wait.clamp(0.0, POLL_CEILING) };
-    #[cfg(feature = "copy-test")]
-    let updates = super::route_news::Request::poll(hub, &callers, route_body.get("route_updates"))?;
+    #[cfg(mh_copies)]
+    let updates = super::route_news::Request::poll(hub, &callers, route_body.get("route_updates").filter(|_| hub.copies_on()))?;
     let mut exchange = crate::receiver_routes::Exchange::new(hub, true);
     for caller in callers {
         exchange.add(&caller.slug, &caller.fingerprint, caller.device.as_deref(), guard.as_ref(), &route_body);
@@ -954,9 +954,9 @@ pub(crate) async fn poll_core(
             }
             let slots = hub.presence.slots_for(&slugs);
             let listener = Listener::new(&slots);
-            #[cfg(feature = "copy-test")]
+            #[cfg(mh_copies)]
             let route_ready = updates.ready(hub).await?;
-            #[cfg(not(feature = "copy-test"))]
+            #[cfg(not(mh_copies))]
             let route_ready = false;
             let (messages, receipts, news, rx_news, c_news) =
                 poll_check(hub, &slugs, &owner_fps, asked.as_deref(), asked_rx.as_deref(), asked_cancels.as_deref()).await?;
@@ -1016,11 +1016,11 @@ pub(crate) async fn poll_core(
     let mut out = answer?;
     // Poll may already have claimed mail. A failed optional read must
     // leave the normal answer intact and the caller's old cursor usable.
-    #[cfg(feature = "copy-test")]
+    #[cfg(mh_copies)]
     if updates.finish(hub, &mut out).await.is_err() {
         tracing::warn!("route metadata temporarily unavailable");
     }
-    if cfg!(feature = "route-test") {
+    if hub.routes_on() {
         exchange.finish(&mut out).await;
         if let Some(g) = &guard {
             g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
@@ -1428,11 +1428,11 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         return refuse(StatusCode::UNAUTHORIZED, "sender credentials required");
     };
     // A receiver must never acknowledge an explicit copy as an ordinary v2 send.
-    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
-    if body.contains_key("copy") {
+    let receiver_only = cfg!(feature = "receiver-read") && !hub.copies_on();
+    if receiver_only && body.contains_key("copy") {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "direct copy sends disabled");
     }
-    let copying = cfg!(feature = "copy-test") && body.contains_key("copy");
+    let copying = hub.copies_on() && body.contains_key("copy");
     // v2.7.0: the thread a named send goes into, checked before anything is
     // written
     let into_thread = if named {
@@ -1455,11 +1455,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     // the lockdown stays accepted.
     // In a receiver-only build a retained copy is a taken ID, never a
     // legacy retry. Apply this at both lookups so neither can skip refusal.
-    const RECEIVER_ONLY: bool = cfg!(all(feature = "receiver-read", not(feature = "copy-test")));
     if hub.lockdown.stops(&frm, &to) {
         let c = hub.db.get().await?;
         let mid = get_or(&body, "id").map(py_str).unwrap_or_default();
-        let retry_sql = if RECEIVER_ONLY {
+        let retry_sql = if receiver_only {
             "SELECT 1 FROM messages WHERE id = $1 AND from_slug = $2 AND to_slug = $3 AND copy_envelope IS NULL"
         } else {
             "SELECT 1 FROM messages WHERE id = $1 AND from_slug = $2 AND to_slug = $3"
@@ -1475,7 +1474,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             }
         }
     }
-    #[cfg(feature = "copy-test")]
+    #[cfg(mh_copies)]
     let copy = super::copies::Request::parse(hub, _sender, &body, named).await?;
     let proof = super::files::token(_sender);
     // G6: the body is kept whole. One too long for its row goes to a file
@@ -1494,7 +1493,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
                 return refuse(StatusCode::UNPROCESSABLE_ENTITY, "give body or body_part, not both");
             }
             let uploaded = LongBody::uploaded(hub, &frm, &proof, part).await;
-            #[cfg(feature = "copy-test")]
+            #[cfg(mh_copies)]
             let uploaded = uploaded.map_err(|err| match err {
                 ApiError::Http(StatusCode::UNPROCESSABLE_ENTITY, _) if copying => super::copies::invalid(),
                 other => other,
@@ -1515,7 +1514,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     }
     // Legacy requests can also name protected uploads. Lock both parties
     // in the same order before binding any new private attachment.
-    let protect = cfg!(feature = "copy-test")
+    let protect = hub.copies_on()
         && (long.is_some() || body.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
     if (into_thread.is_some() || copying || protect) && frm != to {
         let both: &[&str] = &[frm.as_str(), to.as_str()];
@@ -1572,7 +1571,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             && r.get::<_, String>(1) == to
             && r.get::<_, Option<i64>>(2) == thread_n
             && (into_thread.is_none() || thread_n.is_some())
-            && (!RECEIVER_ONLY || r.get::<_, Option<Value>>(3).is_none())
+            && (!receiver_only || r.get::<_, Option<Value>>(3).is_none())
     });
     let taken = prior.is_some() && !known;
     let rows = db::query(
@@ -1581,7 +1580,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         &[&locking],
     )
     .await?;
-    #[cfg(feature = "copy-test")]
+    #[cfg(mh_copies)]
     if let Some(request) = &copy {
         request.payload.check_locked(&rows, _sender, known.then_some(mid.as_str()))?;
     }
@@ -1686,7 +1685,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         if let Some(body) = crate::lockdown::refusal(&tx, &frm, &to).await? {
             return Err(ApiError::Body(StatusCode::FORBIDDEN, body));
         }
-        #[cfg(feature = "copy-test")]
+        #[cfg(mh_copies)]
         if copying && named && thread_ref.as_deref() != thread_n.map(crate::threads::id_of).as_deref() {
             return Err(super::copies::conflict("thread_changed"));
         }
@@ -1702,8 +1701,8 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             }
         }
         if taken {
-            #[cfg(feature = "copy-test")]
-            if copying || prior.as_ref().is_some_and(|r| r.get::<_, Option<Value>>(3).is_some()) {
+            #[cfg(mh_copies)]
+            if copying || hub.copies_on() && prior.as_ref().is_some_and(|r| r.get::<_, Option<Value>>(3).is_some()) {
                 return Err(super::copies::conflict("copy_conflict"));
             }
             return refuse(StatusCode::CONFLICT, "this message id is already used by another message");
@@ -1732,7 +1731,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             ));
         }
     }
-    #[cfg(feature = "copy-test")]
+    #[cfg(mh_copies)]
     let envelope = {
         if let Some(request) = &copy {
             request.verify(&tx, _sender, &to, thread_n).await?;
@@ -1747,14 +1746,14 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             }).transpose()?
         }
     };
-    #[cfg(not(feature = "copy-test"))]
+    #[cfg(not(mh_copies))]
     let envelope: Option<Value> = None;
-    #[cfg(feature = "copy-test")]
+    #[cfg(mh_copies)]
     let targets = match copy.as_ref().and_then(|c| c.selectors.map(|s| (c, s))) {
         Some((copy, selectors)) if !known => Some(hub.routes.targets(hub, &tx, (&frm, copy.from), (&to, copy.to), selectors).await?),
         _ => None
     };
-    #[cfg(not(feature = "copy-test"))]
+    #[cfg(not(mh_copies))]
     let targets: Option<Value> = None;
     let inserted = if known {
         None
@@ -1771,14 +1770,14 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     let fresh = inserted.is_some();
     // A concurrent different pair can win the unique ID after our lookup.
     // Never acknowledge its row or hand out an uncommitted fact.
-    #[cfg(feature = "copy-test")]
-    if !fresh && !known {
+    #[cfg(mh_copies)]
+    if hub.copies_on() && !fresh && !known {
         return Err(super::copies::conflict("copy_conflict"));
     }
     let mut reopened = false;
     let mut translating = false;
     let received = if let Some(row) = inserted {
-        #[cfg(feature = "copy-test")]
+        #[cfg(mh_copies)]
         if let Some(request) = &copy {
             request.payload.publish(&tx).await?;
             db::execute(&tx, "UPDATE messages SET copy_plan=$2 WHERE id=$1", &[&mid, &request.plan()]).await?;
@@ -1791,9 +1790,9 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             db::execute(&tx, "UPDATE attachments SET recipient_owner=$1 WHERE id=ANY($2) AND upload_owner IS NOT NULL",
                 &[recipient,&locking]).await?;
             if let Some(LongBody { uploaded: false, part, .. }) = &long {
-                #[cfg(feature = "copy-test")]
+                #[cfg(mh_copies)]
                 let digest = copy.as_ref().map(|request| &request.payload.body_hash);
-                #[cfg(not(feature = "copy-test"))]
+                #[cfg(not(mh_copies))]
                 let digest: Option<&String> = None;
                 db::execute(&tx, "UPDATE attachments SET upload_owner=$2, recipient_owner=$3, verified_sha256=$4 WHERE id=$1",
                     &[part, &proof, recipient, &digest]).await?;
@@ -1835,7 +1834,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         }
         // G1: both sides' devices see it (last: heads are already locked in sorted order)
         sync::log_changes(&tx, vec![(frm.clone(), row.get(0)), (to.clone(), row.get(0))]).await?;
-        #[cfg(feature = "copy-test")]
+        #[cfg(mh_copies)]
         if let Some(v) = &envelope {
             super::route_news::append(&tx, hub, &mid, &v["route_facts"]).await?;
         }

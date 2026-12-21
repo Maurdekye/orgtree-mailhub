@@ -45,7 +45,7 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let owner = callers[0].slug.clone();
-    let proof = cfg!(feature="copy-test").then(|| token(&callers[0]));
+    let proof = hub.copies_on().then(|| token(&callers[0]));
     let tainted = name.contains('\0');
     let mut hash = proof.as_ref().map(|_| Sha256::new());
     // the limit is read ONCE per upload: a change applies to later uploads
@@ -112,7 +112,7 @@ pub async fn download(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let c = hub.db.get().await?;
-    let file = readable(&c, &callers, &aid).await?;
+    let file = readable(hub, &c, &callers, &aid).await?;
     drop(c);
     let Some(path) = blobs::blob_path(&hub.cfg.blob_dir(), &aid) else { return refuse(StatusCode::GONE, "blob expired") };
     serve_file(RangeAsk::of(req), &path, Some(&file.name), "application/octet-stream").await
@@ -131,7 +131,7 @@ struct Readable {
 /// Who may read an attachment: its owner, or the recipient of the message it
 /// is bound to. The ONE rule, for a download and for a copy alike
 /// (`attachment-copy`): 404 for an unknown id, 403 for anyone else.
-async fn readable(c: &impl deadpool_postgres::GenericClient, callers: &[Caller], aid: &str) -> ApiResult<Readable> {
+async fn readable(hub: &Hub, c: &impl deadpool_postgres::GenericClient, callers: &[Caller], aid: &str) -> ApiResult<Readable> {
     let row = if aid.contains('\0') {
         None
     } else {
@@ -147,7 +147,7 @@ async fn readable(c: &impl deadpool_postgres::GenericClient, callers: &[Caller],
         let caller = callers.iter().find(|a| a.slug == slug && (!protected || Some(token(a)) == required))?;
         Some(Readable {
             name: name.clone(), reader: slug.to_owned(), expected: row.get(5), bytes: row.get(6),
-            target: cfg!(feature="copy-test").then(|| token(caller)),
+            target: hub.copies_on().then(|| token(caller)),
             tainted: !protected || row.get(7),
         })
     };
@@ -178,7 +178,7 @@ pub async fn copy(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "from: an attachment id");
     };
     let mut c = hub.db.get().await?;
-    let file = readable(&c, &callers, from).await?;
+    let file = readable(hub, &c, &callers, from).await?;
     let dir = hub.cfg.blob_dir();
     let Some(source) = blobs::blob_path(&dir, from) else { return refuse(StatusCode::GONE, "blob expired") };
     let aid = uuid::Uuid::new_v4().simple().to_string();
@@ -201,7 +201,7 @@ pub async fn copy(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     } else { None };
     let tx = c.transaction().await?;
     check_owner(&tx, &file.reader, file.target.as_deref()).await?;
-    let source = readable(&tx, &callers, from).await?;
+    let source = readable(hub, &tx, &callers, from).await?;
     if source.reader != file.reader || source.target != file.target {
         return refuse(StatusCode::FORBIDDEN, "source authorization changed");
     }

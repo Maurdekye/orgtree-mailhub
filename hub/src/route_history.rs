@@ -135,7 +135,7 @@ pub(crate) mod public {
 
     // A v2-only database has no route identity. Do not mint one, load the
     // signing seed, or repair incomplete history on the receiver path.
-    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+    #[cfg(feature = "receiver-read")]
     pub(crate) async fn receiver(db: &db::Db, id: &str) -> Result<Vec<Entry>> {
         let mut c = db.get().await?;
         let tx = c
@@ -178,7 +178,7 @@ pub(crate) mod public {
 
     // Only the local fact grants access. Remote facts remain reports for
     // the client to verify against its own independently pinned history.
-    #[cfg(all(feature = "receiver-read", not(feature = "copy-test")))]
+    #[cfg(feature = "receiver-read")]
     pub(crate) fn verified(keys: &[Entry], id: &str, fact: &Value) -> bool {
         if fact["id"] != id || !orgtree_mailhub_routing::wire::valid_route_id(id) {
             return false;
@@ -269,14 +269,14 @@ pub(crate) mod public {
     }
 }
 
-#[cfg(feature = "copy-test")]
+#[cfg(mh_copies)]
 pub(crate) struct SignerState {
     pub key: SigningKey,
     pub version: String,
     pub history: Vec<serde_json::Value>,
 }
 
-#[cfg(feature = "copy-test")]
+#[cfg(mh_copies)]
 pub(crate) async fn signer(db: &db::Db, id: &str) -> Result<SignerState> {
     let mut c = db.get().await?;
     let tx = c.transaction().await?;
@@ -346,12 +346,12 @@ pub(crate) async fn signer(db: &db::Db, id: &str) -> Result<SignerState> {
     })
 }
 
-#[cfg(feature = "copy-test")]
+#[cfg(mh_copies)]
 fn seed_parameter(seed: &[u8; 32]) -> impl tokio_postgres::types::ToSql + Sync + '_ {
     db::SecretParam(&seed[..])
 }
 
-#[cfg(feature = "copy-test")]
+#[cfg(mh_copies)]
 #[test]
 fn signing_seed_parameter_redacts_driver_debug_and_preserves_bytea() {
     use tokio_postgres::types::{IsNull, ToSql, Type};
