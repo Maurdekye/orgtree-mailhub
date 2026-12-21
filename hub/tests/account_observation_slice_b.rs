@@ -1147,32 +1147,52 @@ mod pg_http_controls {
                 .await
                 .unwrap();
 
-            let assert_ok = |hub: &Arc<Hub>, tok: &str, hdr: &str| {
-                let hub = hub.clone();
-                let tok = tok.to_string();
-                let hdr = hdr.to_string();
-                async move {
-                    let (_, body) = observe_body("revalidate", slug);
-                    let (st, hdrs, _) = send_observe(
-                        &hub,
-                        false,
-                        None,
-                        Method::POST,
-                        OBSERVE_PATH,
-                        Some(&tok),
-                        Some(&hdr),
-                        None,
-                        body,
-                    )
-                    .await;
-                    assert_eq!(st, StatusCode::OK);
-                    assert_no_store_no_cors(&hdrs);
+            fn safe_response_code(bytes: &[u8]) -> Option<String> {
+                let val: Value = serde_json::from_slice(bytes).ok()?;
+                let code = val.get("code")?.as_str()?;
+                if !code.is_empty()
+                    && code.len() <= 64
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    Some(code.to_string())
+                } else {
+                    Some("<non-canonical>".to_string())
                 }
-            };
-            let assert_503_unavail = |hub: &Arc<Hub>, tok: &str, hdr: &str, label: &'static str| {
+            }
+
+            async fn read_identities_inheritance(client: &Client) -> (bool, bool, i64) {
+                let row = timeout(
+                    SHORT,
+                    client.query_one(
+                        "SELECT
+                            c.relhassubclass,
+                            pg_catalog.pg_get_userbyid(c.relowner)::text = current_user::text,
+                            (SELECT count(*) FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid)
+                         FROM pg_catalog.pg_class c
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname = 'mailhub'
+                           AND c.relname = 'identities'
+                           AND c.relkind = 'r'",
+                        &[],
+                    ),
+                )
+                .await
+                .expect("identities catalog readback deadline")
+                .expect("identities catalog readback query");
+                (
+                    row.get::<_, bool>(0),
+                    row.get::<_, bool>(1),
+                    row.get::<_, i64>(2),
+                )
+            }
+
+            let assert_ok = |hub: &Arc<Hub>, tok: &str, hdr: &str, stage: &str| {
                 let hub = hub.clone();
                 let tok = tok.to_string();
                 let hdr = hdr.to_string();
+                let stage = stage.to_string();
                 async move {
                     let (_, body) = observe_body("revalidate", slug);
                     let (st, hdrs, bytes) = send_observe(
@@ -1187,17 +1207,60 @@ mod pg_http_controls {
                         body,
                     )
                     .await;
-                    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{label}");
+                    let status = st.as_u16();
+                    let code = safe_response_code(&bytes);
+                    let code_disp = code.as_deref().unwrap_or("<none>");
+                    super::support::trace(|| {
+                        format!("observe stage={stage} expect=200 status={status} code={code_disp}")
+                    });
+                    assert_eq!(
+                        st,
+                        StatusCode::OK,
+                        "stage={stage} status={status} code={code_disp}"
+                    );
+                    assert_no_store_no_cors(&hdrs);
+                }
+            };
+            let assert_503_unavail = |hub: &Arc<Hub>, tok: &str, hdr: &str, stage: &str| {
+                let hub = hub.clone();
+                let tok = tok.to_string();
+                let hdr = hdr.to_string();
+                let stage = stage.to_string();
+                async move {
+                    let (_, body) = observe_body("revalidate", slug);
+                    let (st, hdrs, bytes) = send_observe(
+                        &hub,
+                        false,
+                        None,
+                        Method::POST,
+                        OBSERVE_PATH,
+                        Some(&tok),
+                        Some(&hdr),
+                        None,
+                        body,
+                    )
+                    .await;
+                    let status = st.as_u16();
+                    let code = safe_response_code(&bytes);
+                    let code_disp = code.as_deref().unwrap_or("<none>");
+                    super::support::trace(|| {
+                        format!("observe stage={stage} expect=503 status={status} code={code_disp}")
+                    });
+                    assert_eq!(
+                        st,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "stage={stage} status={status} code={code_disp}"
+                    );
                     assert_no_store_no_cors(&hdrs);
                     assert_eq!(
-                        serde_json::from_slice::<Value>(&bytes).unwrap()["code"],
-                        "hub_state_unavailable",
-                        "{label}"
+                        code.as_deref(),
+                        Some("hub_state_unavailable"),
+                        "stage={stage} status={status} code={code_disp}"
                     );
                 }
             };
 
-            assert_ok(&hub, &raw_tok, &auth_hdr).await;
+            assert_ok(&hub, &raw_tok, &auth_hdr, "initial_shared_secret").await;
 
             // 1. Padded (44-char with `=`) and corrupt stored `devices.public_key` MUST fail
             //    closed with 503 hub_state_unavailable (NEVER false 401 clear, [P2-B3]).
@@ -1215,11 +1278,11 @@ mod pg_http_controls {
                 clock::now().timestamp_millis(),
                 &dev_key,
             );
-            assert_ok(&hub, &raw_tok, &dev_hdr).await;
+            assert_ok(&hub, &raw_tok, &dev_hdr, "dev1_baseline").await;
 
-            for (bad_pub, label) in [
-                (padded_pub.as_str(), "padded 44-char devices.public_key"),
-                ("not-valid-base64!!!", "corrupt devices.public_key"),
+            for (bad_pub, stage) in [
+                (padded_pub.as_str(), "padded_44_char_devices_public_key"),
+                ("not-valid-base64!!!", "corrupt_devices_public_key"),
             ] {
                 sql.client
                     .execute(
@@ -1228,7 +1291,7 @@ mod pg_http_controls {
                     )
                     .await
                     .unwrap();
-                assert_503_unavail(&hub, &raw_tok, &dev_hdr, label).await;
+                assert_503_unavail(&hub, &raw_tok, &dev_hdr, stage).await;
             }
             sql.client
                 .execute(
@@ -1244,7 +1307,7 @@ mod pg_http_controls {
                 )
                 .await
                 .unwrap();
-            assert_ok(&hub, &raw_tok, &auth_hdr).await;
+            assert_ok(&hub, &raw_tok, &auth_hdr, "after_devices_public_key_restore").await;
 
             // 2. Corrupt stored `identities.fingerprint` (non-64-hex) -> 503 hub_state_unavailable
             //    (NEVER false 401 clear, [P2-B3]).
@@ -1256,7 +1319,7 @@ mod pg_http_controls {
                 )
                 .await
                 .unwrap();
-            assert_503_unavail(&hub, &raw_tok, &auth_hdr, "corrupt stored fingerprint").await;
+            assert_503_unavail(&hub, &raw_tok, &auth_hdr, "corrupt_stored_fingerprint").await;
             sql.client
                 .execute(
                     "ALTER TABLE mailhub.identities DISABLE TRIGGER identities_immutable_incarnation",
@@ -1278,7 +1341,7 @@ mod pg_http_controls {
                 )
                 .await
                 .unwrap();
-            assert_ok(&hub, &raw_tok, &auth_hdr).await;
+            assert_ok(&hub, &raw_tok, &auth_hdr, "after_fingerprint_restore").await;
 
             // 3. Corrupt stored `access_tokens.id` (non-tok_<16hex>) -> 503 hub_state_unavailable.
             let (raw_bad_id, hash_bad_id) = make_raw_token(66);
@@ -1291,7 +1354,7 @@ mod pg_http_controls {
                 None,
             )
             .await;
-            assert_503_unavail(&hub, &raw_bad_id, &auth_hdr, "corrupt access_tokens.id").await;
+            assert_503_unavail(&hub, &raw_bad_id, &auth_hdr, "corrupt_access_tokens_id").await;
 
             // 4. Corrupt/mismatched/missing `hub_meta.hub_id` -> 503 hub_state_unavailable.
             let other_uuid = Uuid::new_v4().to_string();
@@ -1302,12 +1365,12 @@ mod pg_http_controls {
                 )
                 .await
                 .unwrap();
-            assert_503_unavail(&hub, &raw_tok, &auth_hdr, "mismatched hub_meta.hub_id").await;
+            assert_503_unavail(&hub, &raw_tok, &auth_hdr, "mismatched_hub_meta_hub_id").await;
             sql.client
                 .execute("DELETE FROM mailhub.hub_meta WHERE k = 'hub_id'", &[])
                 .await
                 .unwrap();
-            assert_503_unavail(&hub, &raw_tok, &auth_hdr, "missing hub_meta.hub_id").await;
+            assert_503_unavail(&hub, &raw_tok, &auth_hdr, "missing_hub_meta_hub_id").await;
             sql.client
                 .execute(
                     "INSERT INTO mailhub.hub_meta (k, v) VALUES ('hub_id', pg_catalog.to_jsonb($1::text))",
@@ -1315,7 +1378,7 @@ mod pg_http_controls {
                 )
                 .await
                 .unwrap();
-            assert_ok(&hub, &raw_tok, &auth_hdr).await;
+            assert_ok(&hub, &raw_tok, &auth_hdr, "after_hub_meta_hub_id_restore").await;
 
             // 5. RLS enabled on ANY of the 4 guarded tables -> 503 hub_state_unavailable.
             for tbl in ["hub_meta", "access_tokens", "identities", "devices"] {
@@ -1323,29 +1386,92 @@ mod pg_http_controls {
                     .batch_execute(&format!("ALTER TABLE mailhub.{tbl} ENABLE ROW LEVEL SECURITY"))
                     .await
                     .unwrap();
-                assert_503_unavail(&hub, &raw_tok, &auth_hdr, "RLS enabled on guarded table").await;
+                let stage_on = format!("rls_enabled_{tbl}");
+                assert_503_unavail(&hub, &raw_tok, &auth_hdr, &stage_on).await;
                 sql.client
                     .batch_execute(&format!(
                         "ALTER TABLE mailhub.{tbl} DISABLE ROW LEVEL SECURITY"
                     ))
                     .await
                     .unwrap();
-                assert_ok(&hub, &raw_tok, &auth_hdr).await;
+                let stage_off = format!("after_rls_disabled_{tbl}");
+                assert_ok(&hub, &raw_tok, &auth_hdr, &stage_off).await;
             }
 
             // 6. Table inheritance (`relhassubclass`) on `identities` -> 503 hub_state_unavailable.
-            sql.client
-                .batch_execute(
+            //    PostgreSQL 18 may retain `pg_class.relhassubclass = true` after dropping a former
+            //    child until a standalone `ANALYZE` runs as the table owner outside a transaction
+            //    (`acquire_inherited_sample_rows` clears `relhassubclass` when no child remains).
+            timeout(
+                SHORT,
+                sql.client.batch_execute(
                     "CREATE TABLE mailhub.identities_child () INHERITS (mailhub.identities)",
+                ),
+            )
+            .await
+            .expect("create identities_child deadline")
+            .expect("create identities_child");
+            let (has_sub_with_child, owner_ok_with_child, child_count_with_child) =
+                read_identities_inheritance(&sql.client).await;
+            super::support::trace(|| {
+                format!(
+                    "observe stage=identities_child_created relhassubclass={has_sub_with_child} children={child_count_with_child} owner_ok={owner_ok_with_child}"
                 )
-                .await
-                .unwrap();
-            assert_503_unavail(&hub, &raw_tok, &auth_hdr, "identities inheritance child").await;
-            sql.client
-                .batch_execute("DROP TABLE mailhub.identities_child")
-                .await
-                .unwrap();
-            assert_ok(&hub, &raw_tok, &auth_hdr).await;
+            });
+            assert!(
+                has_sub_with_child && owner_ok_with_child && child_count_with_child == 1,
+                "stage=identities_child_created relhassubclass={has_sub_with_child} children={child_count_with_child} owner_ok={owner_ok_with_child}"
+            );
+            assert_503_unavail(&hub, &raw_tok, &auth_hdr, "identities_inheritance_child").await;
+
+            // Commit the child drop first, then run standalone `ANALYZE mailhub.identities`
+            // outside any transaction as table owner (`hubtest`) and read back `relhassubclass=false`
+            // before asserting 200 recovery.
+            timeout(
+                SHORT,
+                sql.client
+                    .batch_execute("DROP TABLE mailhub.identities_child"),
+            )
+            .await
+            .expect("drop identities_child deadline")
+            .expect("drop identities_child");
+            let (has_sub_after_drop, owner_ok_after_drop, child_count_after_drop) =
+                read_identities_inheritance(&sql.client).await;
+            super::support::trace(|| {
+                format!(
+                    "observe stage=identities_child_dropped relhassubclass={has_sub_after_drop} children={child_count_after_drop} owner_ok={owner_ok_after_drop}"
+                )
+            });
+            assert!(
+                owner_ok_after_drop && child_count_after_drop == 0,
+                "stage=identities_child_dropped relhassubclass={has_sub_after_drop} children={child_count_after_drop} owner_ok={owner_ok_after_drop}"
+            );
+
+            timeout(
+                SHORT,
+                sql.client.batch_execute("ANALYZE mailhub.identities"),
+            )
+            .await
+            .expect("analyze identities deadline")
+            .expect("analyze identities");
+            let (has_sub_after_analyze, owner_ok_after_analyze, child_count_after_analyze) =
+                read_identities_inheritance(&sql.client).await;
+            super::support::trace(|| {
+                format!(
+                    "observe stage=identities_after_analyze relhassubclass={has_sub_after_analyze} children={child_count_after_analyze} owner_ok={owner_ok_after_analyze}"
+                )
+            });
+            assert!(
+                !has_sub_after_analyze && owner_ok_after_analyze && child_count_after_analyze == 0,
+                "stage=identities_after_analyze relhassubclass={has_sub_after_analyze} children={child_count_after_analyze} owner_ok={owner_ok_after_analyze}"
+            );
+            assert_ok(
+                &hub,
+                &raw_tok,
+                &auth_hdr,
+                "after_identities_inheritance_cleared",
+            )
+            .await;
 
             sql.close().await;
             drop(hub);
