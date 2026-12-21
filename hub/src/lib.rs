@@ -18,6 +18,20 @@
 //!   UI at `/` is unauthenticated by ruling: hub access is read access to
 //!   all mail on the closed network it is built for.
 
+// The isolated member unit fixture reuses tests/support's integration imports.
+#[cfg(all(
+    test,
+    feature = "receiver-read",
+    not(any(
+        feature = "route-test",
+        feature = "copy-test",
+        feature = "push-test",
+        feature = "test-clock",
+        feature = "translate-test"
+    ))
+))]
+extern crate self as mailhub;
+
 pub mod api;
 pub mod auth;
 pub mod blobs;

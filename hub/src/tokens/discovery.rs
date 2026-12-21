@@ -207,5 +207,7 @@ fn eligible(
         && history(row, probe.loaded, answer).is_some()
 }
 
+mod member;
+
 #[cfg(test)]
 mod tests;
