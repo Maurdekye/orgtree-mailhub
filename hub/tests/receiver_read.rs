@@ -41,6 +41,7 @@ async fn legacy_works_and_no_route_writes_or_advertisements() {
         "route_facts_v1",
         "push_ids_v1",
         "unread_membership_v1",
+        "retained_copy_reads_v1",
     ] {
         assert!(!health["features"]
             .as_array()
@@ -263,12 +264,48 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
             .code(),
         409
     );
+    // A first-contact reader cannot tell a stripped row from ordinary v2.
+    // No head was consumed on error. The same request can recover after repair.
+    let replay = |who: &Id| {
+        Call::new("POST", "/api/sync")
+            .auth(pair(&who.0, &who.1))
+            .json(json!({"device_id":"retry","wait":0}))
+    };
+    for change in ["signature", "duplicate", "digest", "missing", "shape"] {
+        let mut damaged = env.clone();
+        match change {
+            "signature" => damaged["route_facts"]["facts"][0]["name"] = json!("other"),
+            "duplicate" => {
+                damaged["route_facts"]["facts"] = json!([facts["facts"][0], facts["facts"][0]])
+            }
+            "digest" => damaged["content_digest"] = json!(sha256(b"wrong")),
+            "missing" => {
+                damaged.as_object_mut().unwrap().remove("conversation");
+            }
+            _ => damaged["conversation"] = json!("thread:other"),
+        }
+        c.execute(
+            "UPDATE messages SET copy_envelope=$1 WHERE id='stored'",
+            &[&damaged],
+        )
+        .await
+        .unwrap();
+        for who in [&a, &b] {
+            let res = replay(who).send(&h).await;
+            assert_eq!(res.code(), 503, "{change}");
+            assert!(res.json().get("cursor").is_none() && !res.text().contains("stored"));
+        }
+    }
     c.execute(
         "UPDATE messages SET copy_envelope=$1 WHERE id='stored'",
         &[&env],
     )
     .await
     .unwrap();
+    assert_eq!(
+        replay(&b).send(&h).await.json()["changes"][0]["message"]["route_facts"],
+        facts
+    );
     post(&h, &b, "/api/unregister", json!({})).await;
     let other = (b.0.clone(), token_hex16());
     post(
@@ -289,6 +326,12 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
             .code(),
         409
     );
+    c.execute(
+        "UPDATE messages SET state='queued', fetched_at=NULL WHERE id='stored'",
+        &[],
+    )
+    .await
+    .unwrap();
     let fresh = post(
         &h,
         &other,
@@ -296,6 +339,23 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
         json!({"device_id":"reader","wait":0,"route_updates":delta["route_updates"]}),
     )
     .await;
+    assert!(!fresh.to_string().contains("stored"));
+    post(
+        &h,
+        &other,
+        "/api/sync",
+        json!({"device_id":"reader","cursor":fresh["cursor"],"wait":0}),
+    )
+    .await;
+    assert_eq!(
+        c.query_one("SELECT state FROM messages WHERE id='stored'", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        "queued"
+    );
+    let withdrawn = post(&h, &other, "/api/poll?wait=0", json!({})).await;
+    assert_eq!(withdrawn["messages"], json!([]));
     assert_eq!(fresh["route_updates"]["reset"], true);
     assert_eq!(fresh["route_updates"]["changes"], json!([]));
     assert!(fresh["changes"]
@@ -389,4 +449,110 @@ async fn retained_ids_obey_send_guards_but_legacy_retries_survive() {
             .get::<_, i64>(0),
         2
     );
+}
+
+#[cfg(feature = "receiver-read")]
+#[tokio::test]
+async fn withheld_poll_and_previews_do_not_publish_or_stamp_damaged_rows() {
+    let (_pg, url, h) = feed_hub("readhold", &[]).await;
+    let a = register(&h, "writer").await;
+    let b = register(&h, "reader").await;
+    let c = sql_client(&url).await;
+    let t = post(&h, &a, "/api/threads", json!({"with":b.0,"thread":"topic"})).await;
+    post(&h,&a,"/api/threads/send",json!({"to":b.0,"thread_id":"topic","thread_ref":t["thread"]["id"],"id":"hidden-named","body":"withheld"})).await;
+    for id in ["normal", "hidden-main"] {
+        post(&h, &a, "/api/send", json!({"to":b.0,"id":id,"body":id})).await;
+    }
+    let auth = || pair(&b.0, &b.1);
+    c.execute(
+        "UPDATE messages SET copy_envelope='null'::jsonb WHERE id='hidden-named'",
+        &[],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "UPDATE messages SET copy_envelope='[]'::jsonb WHERE id='hidden-main'",
+        &[],
+    )
+    .await
+    .unwrap();
+    for path in ["/api/conversations?main=1", "/api/threads?state=all"] {
+        let page = Call::new("GET", path).auth(auth()).send(&h).await;
+        assert_eq!(page.code(), 200);
+        assert!(!page.text().contains("hidden-") && !page.text().contains("withheld"));
+    }
+    let hist = Call::new("GET", &format!("/api/history?with={}", a.0))
+        .auth(auth())
+        .send(&h)
+        .await;
+    assert_eq!(hist.code(), 503);
+    assert!(hist.json().get("before").is_none());
+    let poll = post(&h, &b, "/api/poll?wait=0", json!({})).await;
+    assert_eq!(poll["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(poll["messages"][0]["id"], "normal");
+    assert!(poll["messages"][0].get("conversation").is_none());
+    assert_eq!(c.query_one("SELECT count(*) FROM messages WHERE state='queued' AND fetched_at IS NULL AND (polled_at IS NOT NULL)=(id='normal')",&[]).await.unwrap().get::<_,i64>(0),3);
+}
+
+#[cfg(feature = "receiver-read")]
+#[tokio::test]
+async fn remaining_reservations_are_not_legacy_mail_or_unread_ids() {
+    let (_pg, url, h) = feed_hub("readtrace", &[]).await;
+    let a = register(&h, "writer").await;
+    let b = register(&h, "reader").await;
+    let c = sql_client(&url).await;
+    let saved = post(
+        &h,
+        &b,
+        "/api/sync",
+        json!({"device_id":"reader","wait":0,"start":"now"}),
+    )
+    .await;
+    post(
+        &h,
+        &a,
+        "/api/send",
+        json!({"to":b.0,"id":"reserved","body":"held"}),
+    )
+    .await;
+    let head = post(
+        &h,
+        &b,
+        "/api/sync",
+        json!({"device_id":"reader","wait":0,"cursor":saved["cursor"]}),
+    )
+    .await;
+    for set in [
+        "copy_plan='[1,1]',copy_targets=NULL",
+        "copy_plan=NULL,copy_targets='{}'",
+    ] {
+        c.execute(
+            &format!("UPDATE messages SET {set} WHERE id='reserved'"),
+            &[],
+        )
+        .await
+        .unwrap();
+        let auth = || pair(&b.0, &b.1);
+        let page = Call::new("POST", "/api/sync")
+            .auth(auth())
+            .json(json!({"device_id":"reader","wait":0,"cursor":saved["cursor"]}))
+            .send(&h)
+            .await;
+        assert_eq!(page.code(), 503);
+        assert!(page.json().get("cursor").is_none());
+        assert_eq!(Call::new("POST",UNREAD).auth(auth()).json(json!({"hub_id":h.hub_id,"slug":b.0,"to_owner":owner(&b),"with":a.0,"from_owner":owner(&a),
+            "thread":null,"thread_ref":null,"sync_cursor":head["cursor"],"limit":2,"after":null})).send(&h).await.code(),409);
+        assert_eq!(
+            Call::new("GET", "/api/messages/reserved/body")
+                .auth(auth())
+                .send(&h)
+                .await
+                .code(),
+            403
+        );
+        assert_eq!(
+            post(&h, &b, "/api/poll?wait=0", json!({})).await["messages"],
+            json!([])
+        );
+    }
 }
