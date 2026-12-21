@@ -323,6 +323,56 @@ key other apps saved for this hub. After you upgrade and turn it on again, the
 hub makes a new one, and those apps use this hub for single-hub delivery only
 until its connection is removed and added again.
 
+### Docker: back up before 2.12.0, and go back
+
+Run these in the folder with your `compose.yaml` and `.env`, in one `bash`
+session per block. If you start the hub with `-f` options, use the same ones
+in every `docker compose` command. The hub is offline while they run. Each
+block stops at the first error.
+
+Back up, before the first 2.12.0 start. It needs free disk space for a
+compressed copy of both volumes and leaves the hub stopped, ready to upgrade:
+
+<!-- tested block: backup -->
+```bash
+( set -eu -o pipefail
+vol() { docker inspect -f '{{range .Mounts}}{{if eq .Destination "'"$2"'"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -aq "$1")"; }
+DB=$(vol postgres /var/lib/postgresql); DATA=$(vol mailhub /data); test -n "$DB"; test -n "$DATA"
+B=hub-backup-before-2.12.0; mkdir "$B"
+docker compose stop mailhub
+docker compose stop postgres
+printf 'DB=%s
+DATA=%s
+' "$DB" "$DATA" > "$B/volumes"
+docker run --rm -v "$DB":/v:ro postgres:18 tar -cz -C /v . > "$B/db.tar.gz"
+docker run --rm -v "$DATA":/v:ro postgres:18 tar -cz -C /v . > "$B/data.tar.gz"
+gzip -t "$B/db.tar.gz" "$B/data.tar.gz"
+tar -tzf "$B/db.tar.gz" | grep '/PG_VERSION$' > /dev/null
+(cd "$B" && sha256sum db.tar.gz data.tar.gz > SHA256SUMS)
+cp .env "$B/env"
+echo "Backup complete: $B" )
+```
+
+Keep that folder private: it holds all mail and the database password.
+
+Go back. Mail that arrived after the backup is lost. First set `HUB_VERSION`
+in `.env` back to `2.11.0` (or check out the older source if you build the
+image yourself), then:
+
+<!-- tested block: restore -->
+```bash
+( set -eu -o pipefail
+B=hub-backup-before-2.12.0; (cd "$B" && sha256sum -c SHA256SUMS); . "./$B/volumes"
+docker compose stop mailhub
+docker compose stop postgres
+docker volume inspect "$DB" "$DATA" > /dev/null
+docker run --rm -i -v "$DB":/v postgres:18 sh -c 'find /v -mindepth 1 -delete && tar -xz -C /v' < "$B/db.tar.gz"
+docker run --rm -i -v "$DATA":/v postgres:18 sh -c 'find /v -mindepth 1 -delete && tar -xz -C /v' < "$B/data.tar.gz"
+docker compose up -d
+echo "Restored. Check: docker compose logs mailhub" )
+```
+
+If the restore stops halfway, run it again: the backup is only read.
 
 v2: the state is TWO volumes — the PostgreSQL volume (`orgtree-hub-db`: the
 records) and `HUB_DATA` (`orgtree-hub-data`: the attachment blobs, plus a v1
