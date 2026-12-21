@@ -271,7 +271,14 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
             .auth(pair(&who.0, &who.1))
             .json(json!({"device_id":"retry","wait":0}))
     };
-    for change in ["signature", "duplicate", "digest", "missing", "shape"] {
+    for change in [
+        "signature",
+        "duplicate",
+        "digest",
+        "missing",
+        "shape",
+        "files",
+    ] {
         let mut damaged = env.clone();
         match change {
             "signature" => damaged["route_facts"]["facts"][0]["name"] = json!("other"),
@@ -282,6 +289,7 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
             "missing" => {
                 damaged.as_object_mut().unwrap().remove("conversation");
             }
+            "files" => damaged["attachments"] = json!([{"id":"other","bytes":1}]),
             _ => damaged["conversation"] = json!("thread:other"),
         }
         c.execute(
@@ -356,6 +364,10 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
     );
     let withdrawn = post(&h, &other, "/api/poll?wait=0", json!({})).await;
     assert_eq!(withdrawn["messages"], json!([]));
+    assert_eq!(
+        post(&h, &other, "/api/ack", json!({"ids":["stored"]})).await["acked"],
+        0
+    );
     assert_eq!(fresh["route_updates"]["reset"], true);
     assert_eq!(fresh["route_updates"]["changes"], json!([]));
     assert!(fresh["changes"]
@@ -492,6 +504,15 @@ async fn withheld_poll_and_previews_do_not_publish_or_stamp_damaged_rows() {
     assert_eq!(poll["messages"][0]["id"], "normal");
     assert!(poll["messages"][0].get("conversation").is_none());
     assert_eq!(c.query_one("SELECT count(*) FROM messages WHERE state='queued' AND fetched_at IS NULL AND (polled_at IS NOT NULL)=(id='normal')",&[]).await.unwrap().get::<_,i64>(0),3);
+    let ack = post(
+        &h,
+        &b,
+        "/api/ack",
+        json!({"ids":["normal","hidden-named","hidden-main"]}),
+    )
+    .await;
+    assert_eq!(ack["acked"], 1);
+    assert_eq!(c.query_one("SELECT count(*) FROM messages WHERE state='queued' AND fetched_at IS NULL AND polled_at IS NULL AND id<>'normal'",&[]).await.unwrap().get::<_,i64>(0),2);
 }
 
 #[cfg(feature = "receiver-read")]
@@ -553,6 +574,21 @@ async fn remaining_reservations_are_not_legacy_mail_or_unread_ids() {
         assert_eq!(
             post(&h, &b, "/api/poll?wait=0", json!({})).await["messages"],
             json!([])
+        );
+        // A cursor saved before the evidence was damaged cannot authorize custody.
+        post(
+            &h,
+            &b,
+            "/api/sync",
+            json!({"device_id":"reader","wait":0,"cursor":head["cursor"]}),
+        )
+        .await;
+        assert_eq!(
+            c.query_one("SELECT state FROM messages WHERE id='reserved'", &[])
+                .await
+                .unwrap()
+                .get::<_, String>(0),
+            "queued"
         );
     }
 }
