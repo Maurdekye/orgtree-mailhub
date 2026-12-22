@@ -9,3 +9,5 @@ A private test build. Don't put it on a hub whose mail you need. It builds on [2
 **Known limits.** Update every shared hub: one still on alpha.1 can reopen a closed thread when a message arrives late.
 
 The database stays at schema 36, so an alpha.1 hub needs no database change. Coming from 2.11, back up first: the change is one-way, as described for alpha.1.
+
+**Build record.** The Windows program is built from the commit that holds this note. The Docker image (amd64) is built from `d8c244a`, the same hub code: what came after only changes the shared module's choice of hubs, which the hub doesn't use, and documents.
