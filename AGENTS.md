@@ -152,6 +152,15 @@
   [decided: @coordinator-opus 2026-12-22; verified: hub/src/api/copies.rs
   `written_before`, hub/tests/copy_acceptance.rs, client/tests/thread_places.rs]
 
+- 2026-12-22: A lost hub is not an empty hub (docs/multi-hub-v1.md section 3
+  rule 0). `Book::lost` keeps who was there for 24 h; `forget` is only for a
+  removed hub. The hub's route table is in memory (`hub/src/receiver_routes/
+  storage.rs`), so its first answers after a restart say "nobody": a missing
+  device counts for 5 more minutes (`RETURN_MS`). A device only a hub that is
+  down reached makes a leg with `owed: true`. Never store this picture.
+  [decided: @coordinator-opus 2026-12-22 mf71c73b42e98, mfcdee94036de;
+  verified: client/routing/src/sender.rs, client/routing/tests/sender.rs]
+
 - 2026-12-22: Files in copies, client side (docs/multi-hub-v1.md section 4).
   Sign and upload a file under `routing::wire::file_name(name)`: `py_basename`
   follows the HUB's platform, so `a\b.txt` or `c:x.txt` would be stored under
