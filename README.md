@@ -58,7 +58,7 @@ system it prints how to build `hubtool` from source instead:
 `cargo install --locked --path hubtool` in a clone of this repository, then
 register `~/.cargo/bin/hubtool` with `claude mcp add` or `codex mcp add`.
 
-[hubtool 1.1.0](https://github.com/Maurdekye/orgtree-mailhub/releases/tag/hubtool-v1.1.0)
+[hubtool 1.2.0](https://github.com/Maurdekye/orgtree-mailhub/releases/tag/hubtool-v1.2.0)
 ships independently of the server. The commands below fetch the installer of
 the hubtool release that the latest Mail hub release names. You can also
 download `hubtool-windows-x64.exe`, `hubtool-linux-x64`, `hubtool-macos-arm64`

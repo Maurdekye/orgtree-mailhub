@@ -26,7 +26,7 @@ function Install-OrgtreeHubtoolRelease {
 
     # The hubtool release this Mail hub release installs: the version in
     # hubtool/Cargo.toml (tools/hubtool-assets.py --check keeps them equal).
-    $HubtoolTag = 'hubtool-v1.1.0'
+    $HubtoolTag = 'hubtool-v1.2.0'
     $Base = if ($env:HUBTOOL_BASE_URL) { $env:HUBTOOL_BASE_URL.TrimEnd('/') }
             else { "https://github.com/Maurdekye/orgtree-mailhub/releases/download/$HubtoolTag" }
     $ProgressPreference = 'SilentlyContinue'
