@@ -1,6 +1,6 @@
 //! Resolve each hub-local handle once, before locking the recipient.
 //! The signed list preserves order and repetitions, unlike the lock set.
-use super::{copies::invalid, files::token, transfers::sha256_file, ApiResult, Hub};
+use super::{copies::invalid, files::token, ApiResult, Hub};
 use crate::{auth::Caller, db};
 use orgtree_mailhub_routing::wire::FileDigest;
 use serde_json::{json, Value};
@@ -67,7 +67,8 @@ impl<'a> Payload<'a> {
             if !meta.is_file() || Some(meta.len()) != u64::try_from(bytes).ok() {
                 return Err(invalid());
             }
-            let digest = sha256_file(&path).await.map_err(|_| invalid())?;
+            // read again only if the file could have changed since its last check
+            let digest = h.checked.sha256(id, &path).await?.ok_or_else(invalid)?;
             if row.get::<_, Option<String>>(2).is_some_and(|v| v != digest) {
                 return Err(invalid());
             }

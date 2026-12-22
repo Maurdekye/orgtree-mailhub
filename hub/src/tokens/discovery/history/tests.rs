@@ -996,7 +996,7 @@ fn fixture_hub(url: &str, route_keys: Vec<Entry>) -> Hub {
         _watch_stop: crate::api::CancelOnDrop(CancellationToken::new()),
         feed_fanout: Arc::new(Notify::new()),
         feed_viewers: Default::default(),
-        routes: Default::default(),
+        routes: Default::default(), checked: Default::default(),
     }
 }
 

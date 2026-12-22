@@ -314,6 +314,10 @@ DELETE /api/uploads/{id}    → {"cancelled": true}
   `max_attachment_bytes`); a send still checks the whole message (G8). More
   bytes than the size: 400 with the offset reached. A day without a byte and
   the upload is swept. Uploads in progress survive a hub restart.
+- When the hub's disk (or its database's) is full, any request that needs room
+  answers 507 `{"detail": "the hub's disk is full", "code": "storage_full"}`
+  (500 before 2.12.0). Nothing of it is kept, except the bytes a resumable
+  upload already confirmed: it can go on from its offset once there is room.
 - Refusals (422): `bytes must be the upload's size: a whole number`, `name
   must be a string`, `sha256 must be 64 hexadecimal characters`, `offset is
   required: where these bytes start, a whole number`.

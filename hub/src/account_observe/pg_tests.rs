@@ -648,7 +648,7 @@ impl Fixture {
             #[cfg(feature = "receiver-read")]
             route_keys: Vec::new(),
             presence: Default::default(),
-            routes: Default::default(),
+            routes: Default::default(), checked: Default::default(),
             typing: Default::default(),
             shutdown: CancellationToken::new(),
             writing: papaya::HashSet::new(),

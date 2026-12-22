@@ -324,7 +324,7 @@ async fn finish(hub: &Hub, id: &str, token: &str) -> ApiResult<Value> {
     Ok(result)
 }
 
-pub(super) async fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
+pub(crate) async fn sha256_file(path: &std::path::Path) -> std::io::Result<String> {
     use sha2::Digest;
     use tokio::io::AsyncReadExt;
     let mut f = tokio::fs::File::open(path).await?;

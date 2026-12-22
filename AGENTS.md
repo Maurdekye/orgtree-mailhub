@@ -1,5 +1,12 @@
 # Mail hub development invariants
 
+- 2026-12-22: A copy's files are hashed from disk before each send. Only
+  `blobs::Checked` may skip that: same size, `modified` and file-system
+  `changed` time as at the last read in this process, at most an hour ago, and
+  not within 2 s of the last write. Never trust `verified_sha256` alone: it says
+  what was uploaded, not what is on disk now. [verified: hub/src/blobs.rs,
+  hub/tests/copy_acceptance/payload.rs `bytes_changed_after_their_check`]
+
 - 2026-12-22: Cargo feature `multihub` (release builds allowed) plus
   `HUB_MULTIHUB=1` serve multi-hub delivery and advertise its six
   capabilities. hub/build.rs turns the feature or a test fixture into

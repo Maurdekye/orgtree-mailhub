@@ -68,6 +68,7 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
         feed_fanout: Arc::new(tokio::sync::Notify::new()),
         feed_viewers: Default::default(),
         routes: Default::default(),
+        checked: Default::default(),
     });
     // v2.10.0 (`secure_hubs`): load access tokens and start LISTEN before returning
     hub.tokens.load_initial(&hub.cfg, &hub.db).await.context("could not load access tokens")?;

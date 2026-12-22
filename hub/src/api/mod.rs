@@ -95,6 +95,8 @@ pub struct Hub {
     pub(crate) route_keys: Vec<crate::route_history::public::Entry>,
     pub presence: Presence,
     pub(crate) routes: crate::receiver_routes::Table,
+    /// files read and hashed lately (`crate::blobs::Checked`)
+    pub(crate) checked: crate::blobs::Checked,
     /// the typing heartbeats of the last seconds (feature `typing`; memory
     /// only)
     pub typing: crate::typing::Typing,
@@ -191,6 +193,18 @@ pub fn plain(status: StatusCode, text: &'static str) -> Resp {
     r
 }
 
+/// The disk of the data folder or of PostgreSQL has no room left.
+fn storage_full(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    e.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), StorageFull | QuotaExceeded))
+            || cause
+                .downcast_ref::<tokio_postgres::Error>()
+                .and_then(|e| e.code())
+                .is_some_and(|c| *c == tokio_postgres::error::SqlState::DISK_FULL)
+    })
+}
+
 impl ApiError {
     /// The detail a 4xx refusal carries, for the request log line: the same
     /// text the sender is told. A 5xx has none (its error goes to tracing).
@@ -217,6 +231,11 @@ impl ApiError {
                     r.headers_mut().insert(header::RETRY_AFTER, v);
                 }
                 r
+            }
+            // its own answer, so a client can tell "full" from "try again soon"
+            ApiError::Internal(e) if storage_full(&e) => {
+                tracing::error!(error = %format!("{e:#}"), "the disk is full");
+                json(StatusCode::INSUFFICIENT_STORAGE, &serde_json::json!({ "detail": "the hub's disk is full", "code": "storage_full" }))
             }
             ApiError::Internal(e) => {
                 tracing::error!(error = %format!("{e:#}"), "request failed");
@@ -805,6 +824,18 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_full_disk_is_507_and_any_other_failure_stays_500() {
+        use super::ApiError;
+        let answer = |e: ApiError| e.into_response().status().as_u16();
+        // what the OS itself reports: ENOSPC, ERROR_DISK_FULL
+        let os = std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 });
+        assert_eq!(answer(os.into()), 507);
+        let wrapped = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull)).context("writing a body");
+        assert_eq!(answer(wrapped.into()), 507);
+        assert_eq!(answer(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()), 500);
+    }
+
     use super::*;
 
     #[test]
