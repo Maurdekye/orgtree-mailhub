@@ -1,8 +1,8 @@
 //! Which hubs still need a thread.
-use mailhub_client::routing::threads::{need, Copy, Need, Place};
+use mailhub_client::routing::threads::{need, Kept, Need, Place};
 
 fn at<'a>(hub: &'a str, owner: Option<&'a str>, copy: Option<(bool, i64)>) -> Place<'a> {
-    Place { hub, able: Some(true), owner, copy: copy.map(|(open, t)| Copy { open, state_at_ms: Some(t) }) }
+    Place { hub, able: Some(true), owner, copy: copy.map(|(open, t)| Kept { open, state_at_ms: Some(t) }) }
 }
 
 #[test]
@@ -27,7 +27,7 @@ fn a_closed_thread_waits_and_the_newest_state_counts() {
         assert_eq!(need("c", &places), want, "{a:?} {b:?}");
     }
     // a holder without a time decides only when none has one
-    let untimed = |open| Place { copy: Some(Copy { open, state_at_ms: None }), ..at("u", Some("X"), None) };
+    let untimed = |open| Place { copy: Some(Kept { open, state_at_ms: None }), ..at("u", Some("X"), None) };
     assert_eq!(need("c", &[untimed(true), at("a", Some("X"), Some((false, 1))), at("c", Some("X"), None)]), Need::Wait);
     assert_eq!(need("c", &[untimed(true), at("c", Some("X"), None)]), Need::Make);
 }
