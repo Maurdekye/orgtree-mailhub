@@ -230,6 +230,120 @@ async fn state_after(tag: &str, age_ms: Option<Value>, sent_at: &str) -> Value {
     list["threads"][0]["state"].clone()
 }
 const MINUTE: i64 = 60_000;
+/// One event of a thread, and how many minutes ago it happened.
+#[derive(Clone, Copy, Debug)]
+enum Did {
+    Close(i64),
+    Open(i64),
+    Write(i64),
+}
+fn orders(events: &[Did]) -> Vec<Vec<Did>> {
+    if events.len() < 2 {
+        return vec![events.to_vec()];
+    }
+    (0..events.len())
+        .flat_map(|i| {
+            let mut rest = events.to_vec();
+            let first = rest.remove(i);
+            orders(&rest).into_iter().map(move |mut o| {
+                o.insert(0, first);
+                o
+            })
+        })
+        .collect()
+}
+/// Hubs hear of the same events late and in any order. Each must end where the last event left it.
+#[tokio::test]
+async fn a_thread_ends_the_same_whatever_order_its_events_arrive_in() {
+    use Did::*;
+    let (_pg, _url, h) = feed_hub("copyorder", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let (from, to) = (owner(&h, &a).await, owner(&h, &b).await);
+    let mut n = 0;
+    for (events, end) in [
+        (vec![Close(25), Write(24)], "open"),
+        (vec![Close(25), Write(30)], "closed"),
+        (vec![Close(30), Write(25), Close(20)], "closed"),
+        (vec![Close(30), Write(28), Open(25)], "open"),
+        (vec![Close(30), Open(25), Close(20), Write(22)], "closed"),
+    ] {
+        for order in orders(&events) {
+            n += 1;
+            let topic = format!("t{n}");
+            // the limit of new threads a minute is not what this checks
+            let c = h.db.get().await.unwrap();
+            db::execute(&c, "UPDATE threads SET created_at = created_at - interval '2 minutes'", &[]).await.unwrap();
+            drop(c);
+            // the second thread stands for a hub that never gets the messages
+            let mut ends = Vec::new();
+            for (topic, all) in [(topic.clone(), true), (format!("{topic}x"), false)] {
+                let t = post(&h, &a, "/api/threads", json!({"with":b.0,"thread":topic,"age_ms":60 * MINUTE})).await;
+                for (i, did) in order.iter().enumerate() {
+                    let (path, who, body) = match *did {
+                        Write(_) if !all => continue,
+                        Write(ago) => {
+                            let mut v = inline(&format!("m{n}-{i}"), &from, &to, &b, Some(&topic));
+                            v["thread_ref"] = t["thread"]["id"].clone();
+                            v["copy"]["age_ms"] = json!(ago * MINUTE);
+                            ("/api/threads/send", &a, v)
+                        }
+                        Close(ago) | Open(ago) => {
+                            let state = if matches!(did, Close(_)) { "closed" } else { "open" };
+                            // a stale if_rev beside the age is for older hubs
+                            ("/api/threads/state", &b, json!({"with":a.0,"thread":topic,"state":state,"age_ms":ago * MINUTE,"if_rev":0}))
+                        }
+                    };
+                    let r = Call::new("POST", path).auth(pair(&who.0, &who.1)).json(body).send(&h).await;
+                    assert!(r.code() == 200 || (r.code() == 409 && r.json()["thread"].is_object()), "{order:?}: {}", r.text());
+                    assert!(!r.text().contains("written_at"), "{}", r.text());
+                }
+                let list = Call::new("GET", &format!("/api/threads?q={topic}&with={}", a.0)).auth(pair(&b.0, &b.1)).send(&h).await.json();
+                let got = list["threads"].as_array().unwrap().iter().find(|t| t["thread"] == topic.as_str()).unwrap();
+                // iso times of one zone and width: they sort as text
+                ends.push((got["state_at"].as_str().unwrap().to_string(), got["state"].clone()));
+            }
+            assert_eq!(ends[0].1, end, "{order:?}");
+            // with both hubs in view an app takes the newest state; the same decision is as new on both
+            let newest = if ends[1].0[..16] > ends[0].0[..16] { &ends[1] } else { &ends[0] };
+            assert_eq!(newest.1, end, "{order:?}: {ends:?}");
+        }
+    }
+}
+#[tokio::test]
+async fn an_age_dates_the_state_and_without_one_nothing_changes() {
+    let (_pg, _url, h) = feed_hub("threadage", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let ago = |t: &Value| {
+        let at = chrono::DateTime::parse_from_rfc3339(t["thread"]["state_at"].as_str().unwrap()).unwrap();
+        (mailhub::clock::now() - at.with_timezone(&chrono::Utc)).num_seconds()
+    };
+    let near = |got: i64, minutes: i64| assert!((got - minutes * 60).abs() < 30, "{got}s for {minutes} min");
+    let call = |path: &'static str, body: Value| Call::new("POST", path).auth(pair(&a.0, &a.1)).json(body).send(&h);
+    // a copy of a thread keeps the time of the state it copies; a huge age is only old
+    near(ago(&post(&h, &a, "/api/threads", json!({"with":b.0,"thread":"aged","age_ms":50 * MINUTE})).await), 50);
+    assert_eq!(call("/api/threads", json!({"with":b.0,"thread":"huge","age_ms":i64::MAX})).await.code(), 200);
+    near(ago(&post(&h, &a, "/api/threads/state", json!({"with":b.0,"thread":"aged","state":"closed","age_ms":40 * MINUTE})).await), 40);
+    // decided earlier than what stands: refused with the thread, nothing changed
+    let r = call("/api/threads/state", json!({"with":b.0,"thread":"aged","state":"open","age_ms":45 * MINUTE})).await;
+    assert_eq!((r.code(), r.json()["thread"]["state"].clone()), (409, json!("closed")));
+    // a clock set back since then: now
+    near(ago(&post(&h, &a, "/api/threads/state", json!({"with":b.0,"thread":"aged","state":"open","age_ms":-MINUTE})).await), 0);
+    for bad in [json!("5"), json!(1.5), json!(null)] {
+        for (path, state) in [("/api/threads", Value::Null), ("/api/threads/state", json!("closed"))] {
+            let mut body = json!({"with":b.0,"thread":"aged","age_ms":bad});
+            if state.is_string() {
+                body["state"] = state;
+            }
+            assert_eq!(call(path, body).await.code(), 422, "{path} {bad}");
+        }
+    }
+    // no age: v2 as before, if_rev included
+    near(ago(&post(&h, &a, "/api/threads", json!({"with":b.0,"thread":"plain"})).await), 0);
+    assert_eq!(call("/api/threads/state", json!({"with":b.0,"thread":"plain","state":"closed","if_rev":99})).await.code(), 409);
+    near(ago(&post(&h, &a, "/api/threads/state", json!({"with":b.0,"thread":"plain","state":"closed"})).await), 0);
+}
 #[tokio::test]
 async fn a_copy_written_before_the_close_leaves_the_thread_closed() {
     // written an hour ago, whatever date the sender's clock puts on it
