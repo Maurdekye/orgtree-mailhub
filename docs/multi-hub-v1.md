@@ -254,24 +254,46 @@ hubs. When every hub has dropped it, a later thread of that name is another one.
   and retry while a hub is unreachable. A 409 that carries the existing thread
   settles it, whichever side made it. A hub's definite refusal, such as a full
   pair or a block, ends that obligation.
-* The state with the newest `state_at` counts. A new thread is open with a
-  fresh `state_at`. So never make a copy of a closed thread, and when the thread
+* The state with the newest `state_at` counts. A copy is made open. So
+  never make a copy of a closed thread, and when the thread
   was closed meanwhile, close the new copy too.
 * Apply a close or reopen to every holder. Keep it for a hub that is down and
   retry with that hub's `thread_ref`. Drop it when a newer change has been
   heard from any hub.
-* `POST /api/threads/state` takes an optional `age_ms` (an integer): how long ago
-  the person decided, by the caller's clock, computed again for each attempt. The
-  decision time is the hub's own now minus `age_ms`, a negative one counting as
-  0. A thread already in that state answers 200 unchanged. If `state_at` is later
-  than the decision, the answer is 409 with the thread. Otherwise the change is
-  applied and `state_at` is the decision time, so all holders end up with the
-  same order of closes and messages. With `age_ms`, `if_rev` is not compared;
-  send it anyway for hubs that don't know `age_ms`. `thread_ref` always is.
 * Never make a thread again on a hub that removed it, and never move one. To
   send, use only hubs that hold the thread. Making the thread elsewhere is
   this separate step and never part of planning a message.
 * Hubs without `message_copies_v1` get no copies of a thread.
+
+#### Order by when it was decided
+
+A hub hears of closes, reopens and messages late and in any order. So each says
+how old it is, and the hub orders them by that, not by arrival. `age_ms` is an
+optional integer on a copy (above), on `POST /api/threads/state` (how long ago the
+person decided) and on `POST /api/threads` (how old the newest known state of the
+thread is on the other hubs; leave it out when a person makes a new thread).
+Compute it again for each attempt. The time meant is the hub's own now minus
+`age_ms`. Negative counts as 0, more than ten years as ten years, and anything but
+an integer is refused with 422. A hub reads it only while it serves
+`message_copies_v1`. Without it everything is dated by its arrival, as in v2.
+
+1. A message that reopens a closed thread sets `state_at` to the time it was
+   written.
+2. A close or reopen applies when it is newer than `state_at`, and `state_at`
+   becomes the decision time. An older one is refused with 409 and the thread.
+3. A close is also refused with 409 when a message in the thread was written
+   after the decision, even if the thread was open when that message came.
+   `state_at` then moves forward to that message's time.
+4. For a thread already in the state asked for, the answer is 200, and a later
+   decision moves `state_at` forward to it.
+5. A copy of a thread is open with `state_at` at the given time, so a close
+   decided after it still applies.
+
+Moving `state_at` forward in 3 and 4 changes no `rev` and is no news. With
+`age_ms` given, `if_rev` is not compared. Send it anyway, for hubs that ignore
+`age_ms`; `thread_ref` is always compared. A 409 with a thread, on a hub that
+reads `age_ms`, means that something newer happened there: take the state from
+the answer and drop the obligation.
 
 `intended_legs` is the positive number of planned destinations,
 including prior attempts in the plan. Never shrink it to one on retry.
