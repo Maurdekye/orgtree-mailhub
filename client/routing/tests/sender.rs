@@ -208,11 +208,11 @@ fn a_hub_that_is_down_is_owed_a_copy_for_the_devices_only_it_reached() {
     hear(&mut quiet, "h1", 1, devices(&[1], false), DAY, 0);
     hear(&mut quiet, "h2", 1, devices(&[2], false), DAY, 0);
     assert_eq!(plan(&quiet, &ways, DAY, 10).0, "h1+(h2)");
-    // for 24 hours, as long as the other hub goes on answering
-    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 23 * HOUR);
-    assert_eq!(plan(&b, &ways, DAY, 23 * HOUR + 1).0, "h1+(h2)");
-    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 24 * HOUR);
-    assert_eq!(plan(&b, &ways, DAY, 24 * HOUR), ("h1".into(), true));
+    // for 30 days, as long as the other hub goes on answering
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 29 * 24 * HOUR);
+    assert_eq!(plan(&b, &ways, DAY, 29 * 24 * HOUR + 1).0, "h1+(h2)");
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 30 * 24 * HOUR);
+    assert_eq!(plan(&b, &ways, DAY, 30 * 24 * HOUR), ("h1".into(), true));
     // the device shows up on the hub that is there: nothing is owed
     let mut b = one_down(0);
     hear(&mut b, "h1", 1, devices(&[1, 2], false), DAY, 100);
@@ -483,24 +483,24 @@ fn a_closed_device_counts_while_its_hub_is_down() {
 }
 
 #[test]
-fn a_closed_old_app_on_both_hubs_is_not_shown_the_message_twice() {
+fn a_closed_old_app_never_costs_another_device_its_message() {
     let to = owner('b');
     let ways = [way("h1", Some(&to)), way("h2", Some(&to))];
     let go = |one, other| plan(&two(one, other), &ways, DAY, 10);
-    assert_eq!(go(known(&[1], &[], true), known(&[], &[2], true)), ("h1".into(), false));
-    assert_eq!(go(known(&[1], &[], true), known(&[], &[2], false)), ("h1+h2".into(), true));
-    assert_eq!(go(known(&[1], &[], false), known(&[], &[2], true)), ("h1+h2".into(), true));
-    // open on one hub, closed on the other, it may be the same one
-    let mut one = known(&[1], &[], false);
-    one["peers"][0]["legacy_present"] = json!(true);
-    one["peers"][0]["all_duplicate_safe"] = json!(false);
-    assert_eq!(go(one, known(&[], &[2], true)), ("h1".into(), false));
-    // the sender's own old app
-    let mine = |mut v: Value| {
-        v["peers"][1]["closed_legacy"] = json!(true);
+    // it may show the message twice, but the closed phone gets it
+    assert_eq!(go(known(&[1], &[], true), known(&[], &[2], true)), ("h1+h2".into(), true));
+    // the old app is only on h2, and has no name there
+    assert_eq!(go(known(&[1], &[], false), known(&[], &[], true)), ("h1+h2".into(), true));
+    // it is on both, and nobody else needs h2: one hub, so it shows the message once
+    assert_eq!(go(known(&[1], &[], true), known(&[], &[], true)).0, "h1");
+    let old_open = |mut v: Value| {
+        v["peers"][0]["legacy_present"] = json!(true);
+        v["peers"][0]["all_duplicate_safe"] = json!(false);
         v
     };
-    assert_eq!(go(mine(known(&[1], &[], false)), mine(known(&[], &[2], false))), ("h1".into(), false));
+    assert_eq!(go(old_open(known(&[1], &[], false)), known(&[], &[], true)).0, "h1");
+    // open on both, as before
+    assert_eq!(go(old_open(known(&[1], &[], false)), old_open(known(&[], &[2], false))), ("h1".into(), false));
     // POSITIVE CONTROL: what open devices need is chosen as before
     assert_eq!(go(known(&[1], &[], true), known(&[2], &[], true)), ("h1+h2".into(), true));
     // a list that isn't one is a bad answer
