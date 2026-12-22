@@ -1746,6 +1746,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         } else {
             copy.as_ref().map(|request| {
                 let mut envelope = request.receipt(hub, received)?;
+                // for this hub alone (`threads::state`): no answer or projection carries it
+                if let Some(at) = request.written_at(received) {
+                    envelope["written_at"] = json!(at.to_rfc3339());
+                }
                 request.payload.project(&mut envelope);
                 Ok::<_,ApiError>(envelope)
             }).transpose()?
@@ -1825,8 +1829,14 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
             let late = copy.as_ref().is_some_and(|c| c.written_before(t.state_at, received));
             #[cfg(not(mh_copies))]
             let late = false;
+            // reopened when it was written, not when it got here: a close
+            // decided in between and heard of later still counts
+            #[cfg(mh_copies)]
+            let since = copy.as_ref().and_then(|c| c.written_at(received)).unwrap_or(received);
+            #[cfg(not(mh_copies))]
+            let since = received;
             if !t.open && !late {
-                db::execute(&tx, "UPDATE threads SET state = 'open', rev = rev + 1, state_by = $2, state_at = $3 WHERE n = $1", &[&t.n, &frm, &received]).await?;
+                db::execute(&tx, "UPDATE threads SET state = 'open', rev = rev + 1, state_by = $2, state_at = $3 WHERE n = $1", &[&t.n, &frm, &since]).await?;
                 thread_log_entries.push((t.lo.clone(), t.n));
                 thread_log_entries.push((t.hi.clone(), t.n));
                 reopened = true;
@@ -1881,6 +1891,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     let mut result = json!({ "id": mid, "received_at": clock::iso(received), "duplicate": !fresh });
     if let Some(Value::Object(mut fields)) = envelope {
         fields.remove("attachments");
+        fields.remove("written_at");
         result.as_object_mut().unwrap().extend(fields);
     }
     ok(result)

@@ -74,6 +74,10 @@ impl<'a> Request<'a> {
     pub(super) fn plan(&self) -> Value {
         json!([self.generation, self.legs])
     }
+    /// When the sender wrote this, by this hub's clock at `now`, if it said how long ago.
+    pub(super) fn written_at(&self, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.age.map(|age| super::threads::ago(now, age))
+    }
     /// The sender wrote this before `at`, by both clocks' own differences: how long ago by
     /// the sender's, and since `at` by this hub's. Without an age it counts as written now.
     pub(super) fn written_before(&self, at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> bool {

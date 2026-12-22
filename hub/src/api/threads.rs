@@ -69,7 +69,27 @@ async fn refused_as_a_send(tx: &impl GenericClient, me: &str, with: &str) -> Api
     Ok(())
 }
 
-/// `POST /api/threads {"with", "thread", "op"?, "slug"?}`.
+/// `age_ms` before `now`; a negative age is now, one of more than ten years
+/// is ten years.
+pub(super) fn ago(now: chrono::DateTime<chrono::Utc>, age_ms: i64) -> chrono::DateTime<chrono::Utc> {
+    now - chrono::Duration::milliseconds(age_ms.clamp(0, 3650 * 86_400_000))
+}
+
+/// `age_ms` (docs/multi-hub-v1.md, "One thread on several hubs"): how long
+/// ago the caller's change was decided. Read only while multi-hub delivery is
+/// on; any other hub ignores the field, as before.
+fn age_of(hub: &Hub, body: &serde_json::Map<String, Value>) -> ApiResult<Option<i64>> {
+    match body.get("age_ms").filter(|_| hub.copies_on()) {
+        None => Ok(None),
+        Some(v) => match v.as_i64() {
+            Some(age) => Ok(Some(age)),
+            None => refuse(StatusCode::UNPROCESSABLE_ENTITY, "age_ms must be a whole number of milliseconds"),
+        },
+    }
+}
+
+/// `POST /api/threads {"with", "thread", "op"?, "age_ms"?, "slug"?}`. With
+/// `age_ms` it copies a thread another hub has: that thread's state is this old.
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let body = req.json_object_strict_max(4096).await?;
@@ -86,6 +106,7 @@ pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Some(Value::String(o)) if (1..=OP_MAX).contains(&o.len()) && o.bytes().all(|b| (0x21..=0x7e).contains(&b)) => Some(o.clone()),
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("op must be 1 to {OP_MAX} printable ASCII characters without spaces")),
     };
+    let age = age_of(hub, &body)?;
     let (lo, hi) = threads::pair(&me, &with);
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
@@ -140,11 +161,11 @@ pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             "WITH made AS (
                 INSERT INTO threads (lo, hi, lo_fp, hi_fp, thread, created_by, created_at, state_by, state_at, op)
                 SELECT $1::text, $2::text, (SELECT fingerprint FROM identities WHERE slug = $1), (SELECT fingerprint FROM identities WHERE slug = $2),
-                       $3::text, $4::text, $5::timestamptz, $4, $5, $6::text
+                       $3::text, $4::text, $5::timestamptz, $4, $7::timestamptz, $6::text
                 RETURNING *)
              SELECT {COLS} FROM made t"
         ),
-        &[&lo, &hi, &name, &me, &now, &op],
+        &[&lo, &hi, &name, &me, &now, &op, &ago(now, age.unwrap_or(0))],
     )
     .await?;
     let made = Row::read(&row, 0);
@@ -157,7 +178,9 @@ pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     ok(json!({ "thread": made.json(&me), "created": true }))
 }
 
-/// `POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?, "thread_ref"?, "slug"?}`.
+/// `POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?, "thread_ref"?, "age_ms"?, "slug"?}`.
+/// With `age_ms` the time of the decision settles what is newer, not `if_rev`:
+/// the thread keeps that time, and a later state or message refuses it.
 /// `thread_ref` is the id of the thread the caller decided about: a thread
 /// made later under the same name is another one and is not changed (it
 /// answers as an unknown thread; review 2026-12-04).
@@ -187,11 +210,12 @@ pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
     };
+    let age = age_of(hub, &body)?;
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
     lock_pair(&tx, &me, &with).await?;
     refused_as_a_send(&tx, &me, &with).await?;
-    let Some(t) = threads::find(&tx, &me, &with, &name, true).await? else {
+    let Some(mut t) = threads::find(&tx, &me, &with, &name, true).await? else {
         return threads::unknown(&name, &with);
     };
     // the caller decided about another thread of this name: this one is
@@ -201,14 +225,47 @@ pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     }
     let viewer = [me.clone()];
     let hide = with != me && hub.lockdown.closed_to(&with, &viewer);
+    let now = clock::now();
+    let at = ago(now, age.unwrap_or(0));
     // already in the state asked for: nothing changes, whatever revision
-    // the caller last saw
+    // the caller last saw. A later decision for it is remembered, so an
+    // event from before that decision can't undo it.
     if t.open == open {
+        if age.is_some() && at > t.state_at {
+            db::execute(&tx, "UPDATE threads SET state_at = $2 WHERE n = $1", &[&t.n, &at]).await?;
+        }
         tx.commit().await?;
         mark_seen(hub, &c, std::slice::from_ref(&me)).await?;
         return ok(json!({ "thread": t.json_for(&me, hide) }));
     }
-    if if_rev.is_some_and(|r| r != t.rev) {
+    if age.is_some() {
+        let mut newer = t.state_at > at;
+        if !newer && !open {
+            // a message into an open thread leaves its state alone, but a close
+            // decided before that message was written must not hide it. The
+            // thread was open then: say so, or a hub that took the close and
+            // never got the message would look newer.
+            let wrote: Option<chrono::DateTime<chrono::Utc>> = db::query_one(
+                &tx,
+                "SELECT max(COALESCE((copy_envelope ->> 'written_at')::timestamptz, received_at)) FROM messages WHERE thread_n = $1",
+                &[&t.n],
+            )
+            .await?
+            .get(0);
+            if let Some(wrote) = wrote.filter(|w| *w > at) {
+                db::execute(&tx, "UPDATE threads SET state_at = $2 WHERE n = $1", &[&t.n, &wrote]).await?;
+                t.state_at = wrote;
+                newer = true;
+            }
+        }
+        if newer {
+            tx.commit().await?;
+            return Err(ApiError::Body(
+                StatusCode::CONFLICT,
+                json!({ "detail": "the thread changed after this was decided", "thread": t.json_for(&me, hide) }),
+            ));
+        }
+    } else if if_rev.is_some_and(|r| r != t.rev) {
         return Err(ApiError::Body(
             StatusCode::CONFLICT,
             json!({ "detail": format!("the thread changed since revision {}", if_rev.unwrap_or_default()), "thread": t.json_for(&me, hide) }),
@@ -221,7 +278,7 @@ pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
                 UPDATE threads SET state = $2, rev = rev + 1, state_by = $3, state_at = $4 WHERE n = $1 RETURNING *)
              SELECT {COLS} FROM moved t"
         ),
-        &[&t.n, &(if open { "open" } else { "closed" }), &me, &clock::now()],
+        &[&t.n, &(if open { "open" } else { "closed" }), &me, &at],
     )
     .await?;
     let moved = Row::read(&row, 0);

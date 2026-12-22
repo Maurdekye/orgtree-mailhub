@@ -1197,7 +1197,9 @@ POST /api/threads/state {"with", "thread", "state": "open"|"closed", "if_rev"?: 
   thread the caller decided about: when the thread of that name now is
   another one (removed and made again), nothing changes and the answer is
   the unknown-thread refusal, 422. A client that keeps a close or reopen
-  for later sends both.
+  for later sends both. On a hub with multi-hub delivery, `age_ms` says how
+  long ago the change was decided and replaces the `if_rev` check
+  (multi-hub-v1.md, "One thread on several hubs").
 - Refusals. 422: a malformed `thread` (`thread must be 1 to 64 characters:
   lowercase letters and digits in groups joined by single hyphens`), a
   missing or malformed `with`, `no org registered as '<with>'`, an `op` or
