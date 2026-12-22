@@ -320,3 +320,29 @@ fn an_owed_copy_gets_its_browser_alerts_when_the_hub_is_back() {
     assert_eq!(push.to, [token(2)], "only the browser no other hub of the message knows");
     assert!(b.late_push("h2", &["h3"], &from, &to, DAY, 40).is_none(), "that hub's browsers are unknown");
 }
+
+#[test]
+fn a_remembered_device_never_makes_the_hub_it_is_on_now_unnecessary() {
+    let to = owner('b');
+    // the phone was on both; h2 went away and came back, and the phone never returned to it
+    let mut b = Book::default();
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 0);
+    hear(&mut b, "h2", 1, devices(&[1, 2], false), DAY, 0);
+    b.lost("h2", 10);
+    hear(&mut b, "h2", 1, page(json!([])), DAY, 20);
+    let ways = [way("h2", Some(&to)), way("h1", Some(&to))];
+    for priority in [None, Some("h2")] {
+        let Choice::Several { legs, .. } = b.choose(&ways, 10, priority, &owner('a'), DAY, 30) else { panic!("{priority:?}") };
+        let mut hubs: Vec<_> = legs.iter().map(|l| (l.hub.as_str(), l.owed)).collect();
+        hubs.sort();
+        assert_eq!(hubs, [("h1", false), ("h2", false)], "{priority:?}");
+    }
+    // remembered on two hubs that are down: nobody can say on which it will be
+    let mut b = Book::default();
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 0);
+    for h in ["h2", "h3"] {
+        hear(&mut b, h, 1, devices(&[2], false), DAY, 0);
+        b.lost(h, 10);
+    }
+    assert_eq!(plan(&b, &[way("h1", Some(&to)), down("h2", &to), down("h3", &to)], DAY, 20).0, "h1+(h2)+(h3)");
+}
