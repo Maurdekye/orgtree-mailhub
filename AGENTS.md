@@ -129,6 +129,15 @@
   [verified: client/tests/copies.rs, hubtool/tests/multihub.rs,
   hubtool/src/{copies,delivery}.rs]
 
+- 2026-12-22: One thread on several hubs (docs/multi-hub-v1.md). Each hub keeps
+  its own row and id; the apps join them by verified owner pair and name, and
+  `routing::threads::need` says which hub still needs a copy. `copy.age_ms`
+  keeps a copy written before a close from reopening the thread: the hub
+  compares two durations (the sender's age, its own time since `state_at`),
+  never the two clocks, and without an age a message reopens as in v2.
+  [decided: @coordinator-opus 2026-12-22; verified: hub/src/api/copies.rs
+  `written_before`, hub/tests/copy_acceptance.rs, client/tests/thread_places.rs]
+
 - 2026-12-20: Optional direct routing v1, docs/multi-hub-v1.md.
   client/routing is a pure planner, re-exported by the client. Give it one authorized,
   epoch-consistent view and revalidate before dispatch. A pending search
