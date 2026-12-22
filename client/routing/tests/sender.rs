@@ -419,3 +419,94 @@ fn nobody_takes_over_where_the_message_could_show_twice() {
     let c = owner('c');
     assert!(added(&b, &[ways[0], way("h2", Some(&c))], &["h1"]).is_empty(), "somebody else there");
 }
+
+/// The recipient `b` with devices that are open here and devices that aren't.
+fn known(open: &[u8], closed: &[u8], old_closed: bool) -> Value {
+    let mut v = devices(open, false);
+    v["peers"][0]["closed"] = json!(closed.iter().map(|d| token(*d)).collect::<Vec<_>>());
+    if old_closed {
+        v["peers"][0]["closed_legacy"] = json!(true);
+    }
+    v
+}
+/// h1 and h2, both connected, with these answers.
+fn two(one: Value, other: Value) -> Book {
+    let mut b = Book::default();
+    hear(&mut b, "h1", 1, one, DAY, 0);
+    hear(&mut b, "h2", 1, other, DAY, 0);
+    b
+}
+
+#[test]
+fn a_closed_device_gets_its_copy_on_every_hub_that_names_it() {
+    let to = owner('b');
+    let ways = [way("h1", Some(&to)), way("h2", Some(&to))];
+    let go = |one, other| plan(&two(one, other), &ways, DAY, 10);
+    // the PC is open on h1, the phone is only on h2 and closed
+    let b = two(known(&[1], &[], false), known(&[], &[2], false));
+    assert_eq!(plan(&b, &ways, DAY, 10), ("h1+h2".into(), true));
+    let Choice::Several { legs, .. } = b.choose(&ways, 10, None, &owner('a'), DAY, 10) else { panic!() };
+    assert_eq!((legs[0].reaches, legs[1].reaches, legs[1].owed), (1, 0, false), "the hubs of open devices come first");
+    assert_eq!((legs[0].push.to.len(), legs[1].push.to.len()), (1, 0));
+    // also when the usual order has the closed one's hub first, or somebody set it as the first
+    let turned = [way("h2", Some(&to)), way("h1", Some(&to))];
+    assert_eq!(plan(&b, &turned, DAY, 10).0, "h1+h2");
+    // closed on both: the hub it still uses isn't known, so both get it
+    assert_eq!(go(known(&[1], &[2], false), known(&[], &[2], false)).0, "h1+h2");
+    // nobody is open anywhere
+    assert_eq!(go(known(&[], &[], false), known(&[], &[2], false)).0, "h1+h2");
+    assert_eq!(go(known(&[], &[2], false), known(&[], &[], false)).0, "h1", "that hub alone, not whichever is usual");
+    // it left h2 for good and is open on h1: h2 doesn't make h1 unnecessary, and needs no copy
+    assert_eq!(go(known(&[1], &[], false), known(&[], &[1], false)).0, "h1");
+    let phone = two(known(&[2], &[], false), known(&[1], &[2], false));
+    for priority in [None, Some("h2")] {
+        let Choice::Several { legs, .. } = phone.choose(&ways, 10, priority, &owner('a'), DAY, 10) else { panic!("{priority:?}") };
+        assert_eq!(legs.len(), 2, "{priority:?}");
+    }
+    // POSITIVE CONTROL: signed out, it is on no list, and one hub is enough
+    assert_eq!(go(known(&[1], &[], false), known(&[], &[], false)).0, "h1");
+}
+
+#[test]
+fn a_closed_device_counts_while_its_hub_is_down() {
+    let to = owner('b');
+    let ways = [way("h1", Some(&to)), down("h2", &to)];
+    let mut b = two(known(&[1], &[], false), known(&[], &[2], false));
+    assert_eq!(plan(&b, &ways, DAY, 10).0, "h1+(h2)", "the app may not have said that it is down");
+    b.lost("h2", 10);
+    assert_eq!(plan(&b, &ways, DAY, 20), ("h1+(h2)".into(), true));
+    // named by another day: not comparable, so owed; back with as many as before, only today's names count
+    hear(&mut b, "h1", 1, known(&[8], &[], false), DAY + 1, HOUR);
+    assert_eq!(plan(&b, &ways, DAY + 1, HOUR + 1).0, "h1+(h2)");
+    hear(&mut b, "h2", 2, known(&[], &[8], false), DAY + 1, HOUR);
+    assert_eq!(plan(&b, &[way("h1", Some(&to)), way("h2", Some(&to))], DAY + 1, HOUR + 1).0, "h1");
+}
+
+#[test]
+fn a_closed_old_app_on_both_hubs_is_not_shown_the_message_twice() {
+    let to = owner('b');
+    let ways = [way("h1", Some(&to)), way("h2", Some(&to))];
+    let go = |one, other| plan(&two(one, other), &ways, DAY, 10);
+    assert_eq!(go(known(&[1], &[], true), known(&[], &[2], true)), ("h1".into(), false));
+    assert_eq!(go(known(&[1], &[], true), known(&[], &[2], false)), ("h1+h2".into(), true));
+    assert_eq!(go(known(&[1], &[], false), known(&[], &[2], true)), ("h1+h2".into(), true));
+    // open on one hub, closed on the other, it may be the same one
+    let mut one = known(&[1], &[], false);
+    one["peers"][0]["legacy_present"] = json!(true);
+    one["peers"][0]["all_duplicate_safe"] = json!(false);
+    assert_eq!(go(one, known(&[], &[2], true)), ("h1".into(), false));
+    // the sender's own old app
+    let mine = |mut v: Value| {
+        v["peers"][1]["closed_legacy"] = json!(true);
+        v
+    };
+    assert_eq!(go(mine(known(&[1], &[], false)), mine(known(&[], &[2], false))), ("h1".into(), false));
+    // POSITIVE CONTROL: what open devices need is chosen as before
+    assert_eq!(go(known(&[1], &[], true), known(&[2], &[], true)), ("h1+h2".into(), true));
+    // a list that isn't one is a bad answer
+    let mut b = Book::default();
+    let mut bad = known(&[1], &[], false);
+    bad["peers"][0]["closed"] = json!(["x"]);
+    hear(&mut b, "h1", 1, bad, DAY, 0);
+    assert_eq!(plan(&b, &ways, DAY, 10).0, "usual");
+}
