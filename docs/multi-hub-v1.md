@@ -111,15 +111,19 @@ prior revision, whole replacement peers and `removed` owner tokens. A timeout
 may include `renew:[{"owner":"R","ttl_ms":50000}]` for an unchanged row,
 refreshing its contents only for a TTL valid for **all** its entries. No
 implicit renewal on silence. Membership, authorization, expiry and policy
-changes wake a parked request. Renewals alone need no immediate wake. Send
+changes wake a parked request. Renewals alone need no immediate wake, but a
+parked request is answered before the rows its caller was last told of end, if
+the hub then has rows that last longer, even with an unchanged `rev`. Send
 at most 100 aliases per peer per hub. Budget 64 KiB combined serialized
 extension per response across all callers, round-robin continuations.
 A non-null `next` continues the same revision. Do not install partial pages.
 Keep an unexpired previous view while paging unless invalidated. Gaps,
 overflow, missing sections or wrong scope require reset and unknown coverage.
-Expire locally by monotonic deadline, subtracting conservative transport age
-from each TTL (at most 90 s and never beyond underlying evidence). Refresh
-the remaining set at the earliest deadline. Invalidate on disconnect, token
+Expire locally by monotonic deadline. Every `ttl_ms` counts from when the
+caller **sent** the request that got it, however long the request was parked (at
+most 90 s, and never beyond the underlying evidence). Refresh
+the remaining set at the earliest deadline. `rev` is opaque: send it back as it
+came, and don't compare it to learn whether anything changed. Invalidate on disconnect, token
 loss, stale generation, ownership or policy change and sign-out.
 
 Conceal Invisible and offline activity identically. Filter per viewer before

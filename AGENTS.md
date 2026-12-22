@@ -7,6 +7,13 @@
   what was uploaded, not what is on disk now. [verified: hub/src/blobs.rs,
   hub/tests/copy_acceptance/payload.rs `bytes_changed_after_their_check`]
 
+- 2026-12-22: Route observations never lapse for a caller that keeps a request
+  parked. `ttl_ms` counts from the request's arrival, the opaque `rev` carries
+  the deadline the caller was told, and `Exchange::news` answers up to 5 s
+  before it once fresher rows exist, never with rows no better than the last.
+  Selectors are good for their window and the next. [verified:
+  hub/src/receiver_routes/, hub/tests/{device_routes,stream}.rs]
+
 - 2026-12-22: Cargo feature `multihub` (release builds allowed) plus
   `HUB_MULTIHUB=1` serve multi-hub delivery and advertise its six
   capabilities. hub/build.rs turns the feature or a test fixture into

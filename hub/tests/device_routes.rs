@@ -408,3 +408,161 @@ async fn churn_including_suspends_fails_closed_only_when_visible() {
     block(&h, &a, &b.0).await;
     assert!(peer(&h, &a, &b).await.is_null());
 }
+
+/// An app's own view of one hub: rows count from when it sent the request.
+#[derive(Default)]
+struct Watcher {
+    rows: orgtree_mailhub_routing::observations::Observations<orgtree_mailhub_routing::observations::Receiver>,
+    hints: orgtree_mailhub_routing::observations::Observations<orgtree_mailhub_routing::observations::Browser>,
+    owner: String,
+}
+impl Watcher {
+    fn ask(&self, rev: bool) -> Value {
+        let q = |r: Option<&str>| {
+            let mut v = want();
+            if let (true, Some(r)) = (rev, r) {
+                v["rev"] = json!(r);
+            }
+            v
+        };
+        json!({"routes":q(self.rows.revision()),"push_dedup":q(self.hints.revision())})
+    }
+    fn hear(&mut self, v: &Value, sent: u64, now: u64) {
+        let day = want()["epoch"].as_u64().unwrap();
+        assert!(self.rows.apply(&v["routes"], day, sent, now).is_ok(), "{v}");
+        assert!(self.hints.apply(&v["push_dedup"], day, sent, now).is_ok(), "{v}");
+    }
+    /// Whether its view of the peer has ended.
+    fn lapsed(&self, now: u64) -> bool {
+        let day = want()["epoch"].as_u64().unwrap();
+        self.rows.get(&self.owner, day, now).is_none() || self.hints.get(&self.owner, day, now).is_none()
+    }
+}
+async fn account(h: &Arc<Hub>, id: &Id) -> String {
+    let c = h.db.get().await.unwrap();
+    let r = db::query_one(&c, "SELECT fingerprint FROM identities WHERE slug=$1", &[&id.0]).await.unwrap();
+    mailhub::api::pictures::owner_token(&id.0, r.get(0))
+}
+
+/// A sender that keeps one request waiting never loses sight of an idle peer.
+/// Longer than the 90 s every row lives, by poll and by sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_sender_always_has_a_current_view() {
+    use std::time::{Duration, Instant};
+    let (_pg, _url, h) = feed_hub("routegap", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let owner = account(&h, &b).await;
+    sync(&h, &b, "phone", ad(1, false)).await;
+    let start = Instant::now();
+    let ms = move || start.elapsed().as_millis() as u64;
+    // the peer: one device, its own requests waiting too
+    let peer = tokio::spawn({
+        let (h, b) = (h.clone(), b.clone());
+        async move {
+            loop {
+                let body = json!({"device_id":"phone","wait":20,"receiver_dedup_v1":true,"routes":ad(1, false)});
+                Call::new("POST", "/api/sync").auth(pair(&b.0, &b.1)).json(body).send(&h).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+    let mut watchers = vec![];
+    for poll in [true, false] {
+        let (h, a, owner) = (h.clone(), a.clone(), owner.clone());
+        watchers.push(tokio::spawn(async move {
+            let view = Arc::new(std::sync::Mutex::new(Watcher { owner, ..Watcher::default() }));
+            let (mut answers, mut cursor) = (0, Value::Null);
+            let mut gaps = vec![];
+            while ms() < 100_000 {
+                let sent = ms();
+                let mut body = view.lock().unwrap().ask(true);
+                let path = if poll {
+                    for k in ["routes", "push_dedup"] {
+                        body[k] = json!({(&a.0):body[k]});
+                    }
+                    "/api/poll?wait=25"
+                } else {
+                    body["device_id"] = json!("viewer");
+                    body["wait"] = json!(25);
+                    if cursor.is_string() {
+                        body["cursor"] = cursor.clone();
+                    }
+                    "/api/sync"
+                };
+                let mut call = std::pin::pin!(Call::new("POST", path).auth(pair(&a.0, &a.1)).json(body).send(&h));
+                let r = loop {
+                    tokio::select! {
+                        r = &mut call => break r,
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                            if answers > 0 && view.lock().unwrap().lapsed(ms()) {
+                                gaps.push(ms());
+                            }
+                        }
+                    }
+                };
+                assert_eq!(r.code(), 200, "{}", r.text());
+                let mut v = r.json();
+                cursor = v["cursor"].clone();
+                if poll {
+                    for k in ["routes", "push_dedup"] {
+                        v[k] = v[k][&a.0].clone();
+                    }
+                }
+                view.lock().unwrap().hear(&v, sent, ms());
+                answers += 1;
+            }
+            (poll, answers, gaps)
+        }));
+    }
+    for w in watchers {
+        let (poll, answers, gaps) = w.await.unwrap();
+        assert!(gaps.is_empty(), "poll {poll}: no view at {gaps:?} ms");
+        assert!((4..=10).contains(&answers), "poll {poll}: {answers} answers in 100 s");
+    }
+    peer.abort();
+}
+
+/// What the caller was told is about to end and the hub knows better: it says
+/// so at once, and only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_request_is_answered_before_its_rows_end() {
+    use std::time::{Duration, Instant};
+    let (_pg, _url, h) = feed_hub("routedue", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let owner = account(&h, &b).await;
+    let device = |wait: u8, cursor: Value| {
+        let body = json!({"device_id":"phone","wait":wait,"cursor":cursor,"receiver_dedup_v1":true,"routes":ad(1, false)});
+        Call::new("POST", "/api/sync").auth(pair(&b.0, &b.1)).json(body).send(&h)
+    };
+    let at = device(0, Value::Null).await.json()["cursor"].clone();
+    // the device's connection breaks: ten more seconds count
+    assert!(tokio::time::timeout(Duration::from_millis(300), device(20, at.clone())).await.is_err());
+    let start = Instant::now();
+    let ms = || start.elapsed().as_millis() as u64;
+    let mut w = Watcher { owner, ..Watcher::default() };
+    let look = |w: &Watcher, wait: u8| {
+        let mut body = w.ask(true);
+        body["device_id"] = json!("viewer");
+        body["wait"] = json!(wait);
+        Call::new("POST", "/api/sync").auth(pair(&a.0, &a.1)).json(body).send(&h)
+    };
+    let first = look(&w, 0).await.json();
+    w.hear(&first, 0, ms());
+    let ttl = find_peer(&first, "routes", &b)["ttl_ms"].as_u64().unwrap();
+    assert!((8_000..=10_000).contains(&ttl), "{first}");
+    // it comes back while the sender waits; its row keeps its revision
+    let mut body = w.ask(true);
+    body["device_id"] = json!("viewer");
+    body["wait"] = json!(25);
+    body["cursor"] = first["cursor"].clone();
+    let sent = ms();
+    let (waited, _) = tokio::join!(Call::new("POST", "/api/sync").auth(pair(&a.0, &a.1)).json(body).send(&h), async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        device(0, at).await;
+    });
+    assert!(!w.lapsed(ms()), "answered after {} ms, its rows had {ttl}", ms());
+    w.hear(&waited.json(), sent, ms());
+    assert!(!w.lapsed(ms() + 60_000));
+}
