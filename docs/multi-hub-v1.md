@@ -97,7 +97,8 @@ Example response fragments (symbolic owners, aliases, revisions and selectors).
 {
   "routes":{"epoch":42,"rev":"r7","reset":true,"next":null,"peers":[
     {"address":"alex.123456","owner":"R","devices":[{"alias":"a","ttl_ms":54000}],
-     "legacy_present":true,"all_duplicate_safe":false,"ttl_ms":54000}
+     "legacy_present":true,"all_duplicate_safe":false,"ttl_ms":54000,
+     "closed":["b"],"closed_legacy":true}
   ]},
   "push_dedup":{"epoch":42,"rev":"p9","reset":true,"next":null,"peers":[
     {"address":"alex.123456","owner":"R","entries":[{"group":"g","selector":"s"}],"ttl_ms":54000}
@@ -131,8 +132,34 @@ returning any alias or compatibility flag. Keep `legacy_present` for visible
 live non-advertising sessions only. `all_duplicate_safe` requires explicit
 positive evidence per session in its current generation. No peer device names,
 raw IDs, registration times, nonce, push keys, network addresses or sleep
-status. Store observations in memory only, never log them or put them in
-prompts or the public roster.
+status. Store observations in memory only (the hub's list of an account's
+devices, below, is the exception), never log them or put them in prompts or the
+public roster.
+
+**Closed devices** (2.12.0-alpha.4). A row also names the account's devices that
+received mail on this hub in the last 30 days and aren't shown as open:
+
+* `closed`: their aliases, the same ones `devices` would use, at most the 100
+  used last, sorted. An alias is in `devices` or in `closed`, never in both.
+* `closed_legacy`: `true` when one of them never advertised, so it has no alias:
+  an old app, or a device the hub knows only from before it had this list.
+
+Leave each out when empty. An absent field means only that the hub has nothing
+to say: an older hub never sends them. They mean "belongs to this account, not
+shown as open" and no more. An Invisible account has empty `devices` and all its
+devices in `closed`, exactly as when they are closed. No order, time or `ttl_ms`
+says more, and they never shorten the row's own `ttl_ms`. **They are not
+presence.** Don't show them, count them as online or wait for them. What they do
+tell a viewer: how many devices an account used here in 30 days, and, by a new
+one appearing, that one was added, also while the account is Invisible.
+
+The hub stores what this needs in its database, one entry per device: the
+advertised nonce, its access token's ID and the time, exact to the hour. The
+entry goes at once when the device is signed out (`DELETE /api/devices/{id}`),
+its access token is revoked or the address is removed or changes owner, and
+after 30 days without a receive. Callers that poll without a device ID share the
+address's one queue and count as one device. A hub that starts takes devices it
+knows from before into the list as `closed_legacy`, until they advertise.
 
 For the following hashes, frame each argument with a four-byte unsigned
 big-endian byte length, including the domain. Encode strings as UTF-8, the
@@ -181,7 +208,7 @@ origin wins a tie, then recent ingress, then rank, stable hub key and immutable
 endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
 
 0. Losing the connection to a hub, or an answer that can't be used, says nothing
-   about who is there. Keep what the hub last said, in memory, for 24 hours. It
+   about who is there. Keep what the hub last said, in memory, for 30 days. It
    counts while the hub is down, until its first complete answer afterwards and
    for 5 minutes after that one: a hub that restarted knows nobody until each
    device asks it again. A connected hub is otherwise believed at once. Plan with
@@ -193,7 +220,9 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
    device is owed a copy too. The rules against showing a message twice hold for
    remembered devices as well. With no usable hub, wait and plan again. An owed
    copy's `push_selectors` are worked out just before its first attempt; an old
-   browser list never turns the choice back to one hub.
+   browser list never turns the choice back to one hub. An app that restarts
+   while a hub is down doesn't know who is there until the hub is back (a known
+   limit).
 1. Expired, missing or different-day observations contribute no aliases and
    set `unknown`. Let D be the union of fresh observations before eligibility
    and R the union after. Report sorted `uncovered` = D minus selected coverage.
@@ -210,6 +239,17 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
    hub covering all of R, then a priority reaching any of R, then the first
    ranked route reaching any. Disclose the limitation. Never add this fallback
    to a send already in flight (a stand-in, section 4, is another matter).
+   Then add the hubs of closed devices. Each usable hub that names one in
+   `closed` gets a copy too, unless a hub already chosen has that alias in
+   `devices`. **Every** such hub: nobody can say through which the device will be
+   back, or whether it left one for good, so a closed device never makes another
+   hub unnecessary. A hub with `closed_legacy` gets one when no hub chosen so far
+   has an old app, open or closed. When nobody is open anywhere, that is the
+   `store` hub plus these. They come after the others, count no device as
+   reached and don't hold up "sent": files and long texts go to the first hubs,
+   then to these. A hub that is down is owed the copy, as in rule 0. An old app
+   that uses two of these hubs may show the message twice when it's opened. That
+   is accepted only to reach a closed device that would otherwise miss it.
 5. Use a frozen generation in a worker. Slice at most 50,000 search nodes
    per step. After 1,000,000 without proof retain the queued intention,
    expose `solver_capped` and continue at lower priority. No greedy dispatch.
