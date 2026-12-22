@@ -174,8 +174,8 @@ impl Seen {
     }
 }
 
-/// What one account sees of its contacts' devices, per hub. In memory only: never store,
-/// log or share it between accounts.
+/// What one account sees of its contacts' devices, per hub. In memory only, except for
+/// [`Book::people`]: never store, log or share it between accounts.
 #[derive(Default)]
 pub struct Book {
     seen: BTreeMap<String, Seen>,
@@ -294,6 +294,33 @@ impl Book {
         }
         seen.life += 1;
         seen.paused_until = 0;
+    }
+
+    /// Everyone who counts as being on `hub`: their owner, and whether an old app is among
+    /// their devices that are open. This account is in the list as well; keep it too. Only this
+    /// may be stored, after each answer and in place of the hub's last list, never a device's
+    /// name. Call [`Self::restore`] first after a restart, or the stored list is lost.
+    pub fn people(&self, hub: &str, day: u64, now_ms: u64) -> Vec<(String, bool)> {
+        let Some(seen) = self.seen.get(hub) else { return Vec::new() };
+        let mut owners: BTreeSet<&String> = seen.before.devices.keys().collect();
+        owners.extend(seen.routes.rows().into_iter().flat_map(|(_, rows)| rows.keys()));
+        let on = |o: &String| {
+            let t = seen.there(o, true, day, now_ms)?;
+            let any = t.unmatched || t.unsafe_live || t.closed_legacy || !(t.live.is_empty() && t.old.is_empty() && t.closed.is_empty());
+            any.then(|| (o.clone(), t.unsafe_live))
+        };
+        owners.into_iter().filter_map(on).collect()
+    }
+
+    /// One entry of [`Self::people`] from before a restart, before the first [`Self::ask`]. Their
+    /// devices have no names any more, so this hub gets a copy of every message to them, until
+    /// it has answered and its devices had time to come back. Leave out what is older than 30
+    /// days, and an entry of another hub that now has this address.
+    pub fn restore(&mut self, hub: &str, owner: &str, old_app: bool, now_ms: u64) {
+        let days = self.seen.entry(hub.into()).or_default().before.devices.entry(owner.into()).or_default();
+        // no day has this number
+        days.retain(|d| d.epoch != 0);
+        days.push(Named { epoch: 0, devices: BTreeMap::new(), unsafe_live: old_app, closed: BTreeSet::new(), closed_legacy: true, heard_ms: now_ms });
     }
 
     /// The hub was removed or lost the feature: nothing is owed to it any more.

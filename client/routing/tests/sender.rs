@@ -535,3 +535,79 @@ fn a_closed_old_app_never_costs_another_device_its_message() {
     hear(&mut b, "h1", 1, bad, DAY, 0);
     assert_eq!(plan(&b, &ways, DAY, 10).0, "usual");
 }
+
+/// [`devices`], where the sender `a` has a device as well.
+fn all(there: &[u8], old_client: bool) -> Value {
+    let mut v = devices(there, old_client);
+    v["peers"][1]["devices"] = json!([{"alias": token(7), "ttl_ms": 90_000}]);
+    v
+}
+/// The app restarted: `was` with only what it stored, given back at 0.
+fn restarted(was: &Book, now: u64) -> Book {
+    let mut b = Book::default();
+    for h in ["h1", "h2"] {
+        for (o, old_app) in was.people(h, DAY, now) {
+            b.restore(h, &o, old_app, 0);
+        }
+    }
+    b
+}
+
+#[test]
+fn a_hub_that_is_off_when_the_app_restarts_is_still_owed_a_copy() {
+    let to = owner('b');
+    let off = [way("h1", Some(&to)), down("h2", &to)];
+    let on = [way("h1", Some(&to)), way("h2", Some(&to))];
+    let was = two(all(&[1], false), all(&[2], false));
+    assert_eq!(was.people("h2", DAY, 10), [(owner('a'), false), (to.clone(), false)], "this account too");
+    // right after the start: h1 is connected and hasn't answered
+    let mut b = restarted(&was, 10);
+    assert_eq!(plan(&b, &off, DAY, 5).0, "h1+(h2)");
+    let _ = b.ask("h1", 5, Device { nonce: &[7; 16], generation: ONE }, true, DAY, 5);
+    assert_eq!(plan(&b, &off, DAY, 5).0, "h1+(h2)");
+    // it answers; on another day as well
+    hear(&mut b, "h1", 5, all(&[1], false), DAY, 10);
+    assert_eq!(plan(&b, &off, DAY, 20), ("h1+(h2)".into(), true));
+    hear(&mut b, "h1", 5, all(&[1], false), DAY + 1, 20 * HOUR);
+    assert_eq!(plan(&b, &off, DAY + 1, 20 * HOUR), ("h1+(h2)".into(), true));
+    assert_eq!(b.people("h2", DAY + 1, 20 * HOUR).len(), 2, "and again after another restart");
+    // POSITIVE CONTROL: without what was stored, h1 alone
+    let mut c = Book::default();
+    hear(&mut c, "h1", 5, all(&[1], false), DAY, 10);
+    assert_eq!(plan(&c, &off, DAY, 20).0, "h1");
+    // h2 is back and doesn't know them yet; five minutes later it is believed
+    let nobody = || page(json!([]));
+    hear(&mut b, "h2", 1, nobody(), DAY + 1, 20 * HOUR);
+    assert_eq!(plan(&b, &on, DAY + 1, 20 * HOUR + 1).0, "h1+h2");
+    let later = 20 * HOUR + 5 * MINUTE;
+    hear(&mut b, "h1", 5, all(&[1], false), DAY + 1, later);
+    hear(&mut b, "h2", 1, nobody(), DAY + 1, later);
+    assert_eq!(plan(&b, &on, DAY + 1, later).0, "h1");
+    assert!(b.people("h2", DAY + 1, later).is_empty());
+    b.lost("h2", later);
+    assert_eq!(plan(&b, &off, DAY + 1, later + 1).0, "h1");
+    // it never comes back
+    let mut b = restarted(&was, 10);
+    let month = 30 * 24 * HOUR;
+    hear(&mut b, "h1", 5, all(&[1], false), DAY, month);
+    assert_eq!((plan(&b, &off, DAY, month - 1).0, plan(&b, &off, DAY, month).0), ("h1+(h2)".into(), "h1".into()));
+    b.forget("h2");
+    assert!(b.people("h2", DAY, 20).is_empty());
+}
+
+#[test]
+fn a_restart_never_shows_an_old_app_the_message_twice() {
+    let to = owner('b');
+    let off = [way("h1", Some(&to)), down("h2", &to)];
+    for (one, other, want) in [(true, true, "h1"), (true, false, "h1+(h2)"), (false, true, "h1+(h2)")] {
+        let was = two(all(&[1], one), all(&[2], other));
+        assert!(was.people("h2", DAY, 10).contains(&(to.clone(), other)));
+        let mut b = restarted(&was, 10);
+        assert_eq!(plan(&b, &off, DAY, 5).0, want, "old app on h1 {one}, on h2 {other}");
+        hear(&mut b, "h1", 5, all(&[1], one), DAY, 10);
+        assert_eq!(plan(&b, &off, DAY, 20).0, want, "answered; old app on h1 {one}, on h2 {other}");
+    }
+    // a closed one isn't an old app that is open: another device's copy comes first
+    let was = two(known(&[1], &[], true), known(&[], &[2], true));
+    assert_eq!(was.people("h2", DAY, 10), [(to.clone(), false)]);
+}

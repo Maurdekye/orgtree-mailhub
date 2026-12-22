@@ -225,9 +225,11 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
    or missing browser list never turns the choice back to one hub. A hub that
    hasn't said which browsers it knows gets its copy with empty lists, and its
    place in the plan is after the hubs that have, so that no browser is alerted
-   twice when it says so before its first attempt. An app that restarts
-   while a hub is down doesn't know who is there until the hub is back (a known
-   limit).
+   twice when it says so before its first attempt. An app
+   stores, per hub and with its verified id, only which owners (its own too)
+   count as being there and whether an old app is among them, never an alias.
+   After a restart each of them is owed a copy on that hub like a device that
+   can't be compared, until the hub has answered for 5 minutes, or for 30 days.
 1. Expired, missing or different-day observations contribute no aliases and
    set `unknown`. Let D be the union of fresh observations before eligibility
    and R the union after. Report sorted `uncovered` = D minus selected coverage.
