@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 const DAY_MS: i64 = 86_400_000;
+/// What a hub without a limit in its health answer takes (as before `max_message_bytes`).
+const OLD_LIMIT: u64 = 25 * 1024 * 1024;
 /// A hub whose answer couldn't be used (clocks around midnight) is asked again after this.
 const PAUSE_MS: u64 = 60_000;
 
@@ -140,12 +142,15 @@ impl Book {
         self.push.remove(hub);
     }
 
-    /// Choose the hubs of one message from `ways`, in the app's usual order. Several are
+    /// Choose the hubs of one message from `ways`, in the app's usual order. `size` is the
+    /// text and the files together, in bytes; a hub that takes less is left out, and the
+    /// devices only it reaches make the choice incomplete. Several are
     /// chosen only when all name the same recipient, everyone there shows a message once,
     /// and each browser gets its alert from exactly one of them.
     pub fn choose(
         &self,
         ways: &[Way<'_>],
+        size: u64,
         priority: Option<&str>,
         from_owner: &str,
         day: u64,
@@ -181,7 +186,7 @@ impl Book {
                 hub: w.hub.into(),
                 endpoint: w.endpoint.into(),
                 rank: Rank { quoted: w.quoted, recent: w.recent, automatic: i as u32 },
-                eligible: true,
+                eligible: size <= w.limit.unwrap_or(OLD_LIMIT),
                 safety,
                 snapshot,
             });
@@ -191,8 +196,9 @@ impl Book {
             // Far more hubs than anyone has.
             return Choice::Usual;
         };
+        let complete = plan.uncovered.is_empty();
         match (plan.mode, plan.selected.as_slice()) {
-            (Mode::Cover, [only]) => Choice::One { hub: only.hub.clone(), endpoint: only.endpoint.clone(), complete: true },
+            (Mode::Cover, [only]) => Choice::One { hub: only.hub.clone(), endpoint: only.endpoint.clone(), complete },
             (Mode::Limited, [only]) => Choice::One { hub: only.hub.clone(), endpoint: only.endpoint.clone(), complete: false },
             (Mode::Cover, several) => {
                 // Unless every browser is known, one could be left without its alert.
@@ -202,18 +208,24 @@ impl Book {
                 else {
                     return Choice::Usual;
                 };
-                Choice::Several(
-                    several
+                Choice::Several {
+                    complete,
+                    legs: several
                         .iter()
                         .map(|t| Leg {
                             hub: t.hub.clone(),
                             endpoint: t.endpoint.clone(),
                             from_owner: from_owner.into(),
                             to_owner: to.into(),
+                            reaches: routes
+                                .iter()
+                                .find(|r| r.hub == t.hub)
+                                .and_then(|r| r.snapshot.as_ref())
+                                .map_or(0, |s| s.devices.len()),
                             push: push.remove(&t.hub).unwrap_or_default(),
                         })
                         .collect(),
-                )
+                }
             }
             _ => Choice::Usual,
         }
@@ -234,16 +246,21 @@ pub struct Way<'a> {
     /// (`message_copies_v1` and `push_ids_v1`) and its key is trusted. `None`: this hub can
     /// only carry the message alone.
     pub to_owner: Option<&'a str>,
+    /// `max_message_bytes` of the hub's health answer. 0 for a hub that has just said its
+    /// disk is full.
+    pub limit: Option<u64>,
 }
 
 pub enum Choice {
     /// Nothing is known that changes how this message goes today.
     Usual,
     /// Send through this hub alone, as an ordinary message. `complete: false`: some device
-    /// is out of its reach, and the message can't safely go to several.
+    /// is out of its reach, because the message can't safely go to several or is too big for
+    /// the hub that device is on.
     One { hub: String, endpoint: String, complete: bool },
     /// Send a copy through each, in rank order. Store all of them before sending any.
-    Several(Vec<Leg>),
+    /// `complete` as above.
+    Several { legs: Vec<Leg>, complete: bool },
 }
 
 /// One hub's part of a message that goes to several.
@@ -253,6 +270,9 @@ pub struct Leg {
     pub endpoint: String,
     pub from_owner: String,
     pub to_owner: String,
+    /// How many of the recipient's devices this hub reaches. Upload large files to the hub
+    /// that reaches the most first.
+    pub reaches: usize,
     /// The browsers this hub alerts. Store with the leg; a retry never changes it.
     pub push: Selectors,
 }

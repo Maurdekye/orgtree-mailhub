@@ -12,11 +12,11 @@ pub struct Place<'a> {
     /// `None`: the hub doesn't list the contact.
     pub owner: Option<&'a str>,
     /// The hub's copy of the thread, if it holds one.
-    pub copy: Option<Copy>,
+    pub copy: Option<Kept>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Copy {
+pub struct Kept {
     pub open: bool,
     /// The hub's `state_at`, moved to one common clock. `None` counts as older than any.
     pub state_at_ms: Option<i64>,
