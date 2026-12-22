@@ -25,7 +25,7 @@ Returns hub metadata, limits, clock timestamp (`now` in Unix ms), and advertised
   "max_message_bytes": 1073741824,
   "max_threads_per_pair": 500,
   "max_feed_history": 256,
-  "version": "2.12.0-alpha.1",
+  "version": "2.12.0-alpha.2",
   "now": 1765000000000,
   "features": [
     "person", "profile", "profile_pictures", "reply_to", "sync", "devices",
