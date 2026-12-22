@@ -1592,7 +1592,12 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
     for r in &rows {
         if let Some(saved) = r.get::<_, Option<&str>>("upload_owner") {
             if saved != proof || recipient.is_none() || r.get::<_,&str>("owner_slug") != frm {
-                return refuse(StatusCode::UNPROCESSABLE_ENTITY, "unknown upload");
+                // a listed file is refused in v1's words; the long text's part has none
+                let id: &str = r.get("id");
+                return refuse(StatusCode::UNPROCESSABLE_ENTITY, match att_ids.iter().any(|a| a == id) {
+                    true => format!("unknown attachment {}", py_repr_str(id)),
+                    false => "unknown upload".into(),
+                });
             }
         }
     }
