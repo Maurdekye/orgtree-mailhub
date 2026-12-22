@@ -186,6 +186,77 @@ async fn named_copy_survives_reopen_with_its_original_fact_and_local_reference()
     assert_eq!(r.code(), 409);
     assert_eq!(r.json()["code"], "thread_changed");
 }
+/// How the thread stands after a copy that says it was written `age_ms` ago (None: says
+/// nothing) reaches this hub, when the thread was closed here ten minutes ago.
+async fn state_after(tag: &str, age_ms: Option<Value>, sent_at: &str) -> Value {
+    let (_pg, _url, h) = feed_hub(tag, &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let t = post(&h, &a, "/api/threads", json!({"with":b.0,"thread":"topic"})).await;
+    post(&h, &b, "/api/threads/state", json!({"with":a.0,"thread":"topic","state":"closed"})).await;
+    let c = h.db.get().await.unwrap();
+    db::execute(&c, "UPDATE threads SET state_at = state_at - interval '10 minutes'", &[]).await.unwrap();
+    let (from, to) = (owner(&h, &a).await, owner(&h, &b).await);
+    let mut v = inline("late", &from, &to, &b, Some("topic"));
+    v["thread_ref"] = t["thread"]["id"].clone();
+    v["sent_at"] = json!(sent_at);
+    v["copy"]["content_digest"] = json!(Content {
+        from_owner: &from,
+        to_owner: &to,
+        conversation: "thread:topic",
+        id: "late",
+        kind: None,
+        sent_at,
+        thread_id: None,
+        reply_to: None,
+        meta: &Value::Null,
+        body_sha256: &sha256(b"clip"),
+        files: &[],
+    }
+    .digest()
+    .unwrap());
+    if let Some(age) = age_ms {
+        v["copy"]["age_ms"] = age;
+    }
+    assert_eq!(post(&h, &a, "/api/threads/send", v.clone()).await["duplicate"], false);
+    // the message is there either way, and a retry with another age is the same message
+    if v["copy"]["age_ms"].is_i64() {
+        v["copy"]["age_ms"] = json!(0);
+        assert_eq!(post(&h, &a, "/api/threads/send", v).await["duplicate"], true);
+    }
+    let poll = post(&h, &b, "/api/poll?wait=0", json!({})).await;
+    assert_eq!(poll["messages"][0]["id"], "late");
+    let list = Call::new("GET", &format!("/api/threads?with={}", a.0)).auth(pair(&b.0, &b.1)).send(&h).await.json();
+    list["threads"][0]["state"].clone()
+}
+const MINUTE: i64 = 60_000;
+#[tokio::test]
+async fn a_copy_written_before_the_close_leaves_the_thread_closed() {
+    // written an hour ago, whatever date the sender's clock puts on it
+    for (tag, sent_at) in [("copylate", SENT), ("copylatefast", "2199-01-01T00:00:00.000Z")] {
+        assert_eq!(state_after(tag, Some(json!(60 * MINUTE)), sent_at).await, "closed", "{sent_at}");
+    }
+}
+#[tokio::test]
+async fn a_copy_written_after_the_close_or_without_an_age_reopens_the_thread() {
+    // a clock far behind doesn't hide a new message; an old app says no age; a clock set
+    // back since the message was written gives a negative one
+    for (tag, age) in [("copynew", Some(json!(5 * MINUTE))), ("copyold", None), ("copyback", Some(json!(-MINUTE)))] {
+        assert_eq!(state_after(tag, age, "1999-01-01T00:00:00.000Z").await, "open", "{tag}");
+    }
+}
+#[tokio::test]
+async fn an_age_that_is_no_whole_number_is_refused() {
+    let (_pg, _url, h) = feed_hub("copyage", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let mut v = inline("age", &owner(&h, &a).await, &owner(&h, &b).await, &b, None);
+    for bad in [json!("5"), json!(null)] {
+        v["copy"]["age_ms"] = bad;
+        let r = send_copy(&h, &a, v.clone()).await;
+        assert_eq!((r.code(), r.json()["code"].clone()), (422, json!("invalid_copy")));
+    }
+}
 #[tokio::test]
 async fn invalid_copy_fails_before_storage_and_legacy_stays_compatible() {
     let (_pg, _url, h) = feed_hub("copyinvalid", &[]).await;
