@@ -136,10 +136,22 @@ impl Book {
         more && !failed
     }
 
-    /// The connection ended, the hub was removed or lost the feature.
+    /// The connection to this hub ended.
+    pub fn lost(&mut self, hub: &str, _now_ms: u64) {
+        self.forget(hub);
+    }
+
+    /// The hub was removed or lost the feature.
     pub fn forget(&mut self, hub: &str) {
         self.seen.remove(hub);
         self.push.remove(hub);
+    }
+
+    /// The browsers an owed copy alerts, worked out when its hub is back and just before that
+    /// hub is **first** asked to take it (never on a retry). `others`: the message's other
+    /// hubs. `None`: not known; keep what the leg has.
+    pub fn late_push(&self, _hub: &str, _others: &[&str], _from_owner: &str, _to_owner: &str, _day: u64, _now_ms: u64) -> Option<Selectors> {
+        None
     }
 
     /// Choose the hubs of one message from `ways`, in the app's usual order. `size` is the
@@ -161,7 +173,7 @@ impl Book {
         let mut routes = Vec::new();
         for (i, w) in ways.iter().enumerate() {
             // Two addresses of one hub are one way.
-            if !taken.insert(w.hub) {
+            if !w.usable || !taken.insert(w.hub) {
                 continue;
             }
             let mut safety = Safety::default();
@@ -223,6 +235,7 @@ impl Book {
                                 .and_then(|r| r.snapshot.as_ref())
                                 .map_or(0, |s| s.devices.len()),
                             push: push.remove(&t.hub).unwrap_or_default(),
+                            owed: false,
                         })
                         .collect(),
                 }
@@ -238,6 +251,9 @@ pub struct Way<'a> {
     /// The hub's verified id; the address on a hub without one.
     pub hub: &'a str,
     pub endpoint: &'a str,
+    /// Connected now. Pass a hub that is down too, when the message could go there: devices
+    /// only it reaches are owed a copy.
+    pub usable: bool,
     /// The message this one quotes came through this hub.
     pub quoted: bool,
     /// The contact's latest message in this conversation came through this hub.
@@ -275,6 +291,8 @@ pub struct Leg {
     pub reaches: usize,
     /// The browsers this hub alerts. Store with the leg; a retry never changes it.
     pub push: Selectors,
+    /// The hub is down: send this copy when it is back. The message is sent without it.
+    pub owed: bool,
 }
 
 impl Leg {

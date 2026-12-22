@@ -36,7 +36,7 @@ fn see(b: &mut Book, hub: &str, routes: &Value, push: Option<&Value>) {
     assert!(!b.heard(&asked, Some(routes), push, 1_010));
 }
 fn way<'a>(hub: &'a str, to: Option<&'a str>) -> Way<'a> {
-    Way { hub, endpoint: hub, quoted: false, recent: false, to_owner: to, limit: Some(1000) }
+    Way { hub, endpoint: hub, usable: true, quoted: false, recent: false, to_owner: to, limit: Some(1000) }
 }
 fn choose(b: &Book, ways: &[Way<'_>], priority: Option<&str>) -> String {
     choose_sized(b, ways, 10, priority)
@@ -46,7 +46,7 @@ fn choose_sized(b: &Book, ways: &[Way<'_>], size: u64, priority: Option<&str>) -
         Choice::Usual => "usual".into(),
         Choice::One { hub, complete, .. } => format!("{hub} {complete}"),
         Choice::Several { legs, complete } => {
-            let hubs = legs.iter().map(|l| l.hub.as_str()).collect::<Vec<_>>().join("+");
+            let hubs = legs.iter().map(|l| if l.owed { format!("({})", l.hub) } else { l.hub.clone() }).collect::<Vec<_>>().join("+");
             if complete { hubs } else { format!("{hubs} false") }
         }
     }
@@ -159,4 +159,164 @@ fn the_list_of_holders_is_final_once_nothing_is_open() {
 fn the_day_follows_the_hubs_not_one_wrong_clock() {
     assert_eq!(day(86_400_000 * 42 - 1, vec![]), 41);
     assert_eq!(day(86_400_000 * 42 - 1, vec![9_999_999_999, 5, 0]), 42);
+}
+
+// ---------------------------------------------------------------- a hub that is down, or just back
+
+const MINUTE: u64 = 60_000;
+const HOUR: u64 = 60 * MINUTE;
+
+fn down<'a>(hub: &'a str, to: &'a str) -> Way<'a> {
+    Way { usable: false, ..way(hub, Some(to)) }
+}
+/// Session `session` of `hub` answers at `now`.
+fn hear(b: &mut Book, hub: &str, session: u64, routes: Value, day: u64, now: u64) {
+    let (_, asked) = b.ask(hub, session, Device { nonce: &[7; 16], generation: ONE }, true, day, now);
+    let mut push = browsers(hub.as_bytes()[1]);
+    let mut routes = routes;
+    routes["epoch"] = json!(day);
+    push["epoch"] = json!(day);
+    b.heard(&asked, Some(&routes), Some(&push), now);
+}
+fn plan(b: &Book, ways: &[Way<'_>], day: u64, now: u64) -> (String, bool) {
+    match b.choose(ways, 10, None, &owner('a'), day, now) {
+        Choice::Usual => ("usual".into(), true),
+        Choice::One { hub, complete, .. } => (hub, complete),
+        Choice::Several { legs, complete } => (legs.iter().map(|l| if l.owed { format!("({})", l.hub) } else { l.hub.clone() }).collect::<Vec<_>>().join("+"), complete),
+    }
+}
+/// The contact has device 1 on h1 and device 2 on h2; h2 goes down at `at`.
+fn one_down(at: u64) -> Book {
+    let mut b = Book::default();
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, at);
+    hear(&mut b, "h2", 1, devices(&[2], false), DAY, at);
+    b.lost("h2", 0);
+    b
+}
+
+#[test]
+fn a_hub_that_is_down_is_owed_a_copy_for_the_devices_only_it_reached() {
+    let to = owner('b');
+    let ways = [way("h1", Some(&to)), down("h2", &to)];
+    let mut b = one_down(0);
+    assert_eq!(plan(&b, &ways, DAY, 10), ("h1+(h2)".into(), true));
+    let Choice::Several { legs, .. } = b.choose(&ways, 10, None, &owner('a'), DAY, 10) else { panic!() };
+    assert_eq!((legs[0].push.to.len(), legs[1].push.to.len()), (1, 0), "the browser both know is alerted by the hub that is there");
+    assert_eq!(legs[1].reaches, 1);
+    // the connection may be known to be down before the app says so, or the app may never say so
+    let mut quiet = Book::default();
+    hear(&mut quiet, "h1", 1, devices(&[1], false), DAY, 0);
+    hear(&mut quiet, "h2", 1, devices(&[2], false), DAY, 0);
+    assert_eq!(plan(&quiet, &ways, DAY, 10).0, "h1+(h2)");
+    // for 24 hours, as long as the other hub goes on answering
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 23 * HOUR);
+    assert_eq!(plan(&b, &ways, DAY, 23 * HOUR + 1).0, "h1+(h2)");
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 24 * HOUR);
+    assert_eq!(plan(&b, &ways, DAY, 24 * HOUR), ("h1".into(), true));
+    // the device shows up on the hub that is there: nothing is owed
+    let mut b = one_down(0);
+    hear(&mut b, "h1", 1, devices(&[1, 2], false), DAY, 100);
+    assert_eq!(plan(&b, &ways, DAY, 110), ("h1".into(), true));
+    // the contact is on no hub that is there: the message goes to one that is, and is owed to the other
+    let mut b = one_down(0);
+    hear(&mut b, "h1", 1, page(json!([])), DAY, 100);
+    assert_eq!(plan(&b, &ways, DAY, 110).0, "h1+(h2)");
+    // no hub is there: the message waits, and is planned again then
+    assert_eq!(plan(&b, &[down("h1", &to), down("h2", &to)], DAY, 110).0, "usual");
+    // a removed hub is owed nothing
+    b.forget("h2");
+    assert_eq!(plan(&b, &ways, DAY, 110).0, "usual");
+}
+
+#[test]
+fn a_hub_that_is_back_is_counted_until_its_devices_had_time_to_return() {
+    let to = owner('b');
+    let ways = [way("h1", Some(&to)), way("h2", Some(&to))];
+    for session in [1, 2] {
+        let mut b = one_down(0);
+        assert_eq!(plan(&b, &ways, DAY, 10), ("h1+h2".into(), true), "connected, not answered yet: an ordinary leg");
+        // a hub that restarted knows nobody at first
+        hear(&mut b, "h2", session, page(json!([])), DAY, 20);
+        assert_eq!(plan(&b, &ways, DAY, 30), ("h1+h2".into(), true));
+        // it goes down again before the device was back
+        b.lost("h2", 0);
+        assert_eq!(plan(&b, &[way("h1", Some(&to)), down("h2", &to)], DAY, 40).0, "h1+(h2)");
+        hear(&mut b, "h2", session + 2, page(json!([])), DAY, 50);
+        hear(&mut b, "h1", 1, devices(&[1], false), DAY, 5 * MINUTE + 50);
+        assert_eq!(plan(&b, &ways, DAY, 5 * MINUTE + 49).0, "h1+h2");
+        // then it is believed
+        assert_eq!(plan(&b, &ways, DAY, 5 * MINUTE + 50), ("h1".into(), true));
+    }
+    // POSITIVE CONTROL: a hub that was never lost is believed at once
+    let mut b = one_down(0);
+    let mut c = Book::default();
+    for x in [&mut b, &mut c] {
+        hear(x, "h1", 1, devices(&[1], false), DAY, 0);
+    }
+    hear(&mut c, "h2", 1, devices(&[2], false), DAY, 0);
+    hear(&mut c, "h2", 1, devices(&[], false), DAY, 10);
+    assert_eq!(plan(&c, &ways, DAY, 20), ("h1".into(), true));
+}
+
+#[test]
+fn an_answer_that_could_not_be_used_forgets_nobody() {
+    let to = owner('b');
+    let ways = [way("h1", Some(&to)), way("h2", Some(&to))];
+    let mut b = Book::default();
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 0);
+    hear(&mut b, "h2", 1, devices(&[2], false), DAY, 0);
+    let (_, asked) = b.ask("h2", 1, Device { nonce: &[7; 16], generation: ONE }, true, DAY, 10);
+    b.heard(&asked, Some(&json!({"error": "epoch_skew", "now": 1})), None, 20);
+    assert_eq!(plan(&b, &ways, DAY, 30).0, "h1+h2");
+    // rows that ran out without a new answer: the hub said nothing, not that nobody is there
+    let mut b = Book::default();
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 0);
+    hear(&mut b, "h2", 1, devices(&[2], false), DAY, 0);
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 2 * MINUTE);
+    assert_eq!(plan(&b, &ways, DAY, 2 * MINUTE + 1).0, "h1+h2");
+}
+
+#[test]
+fn devices_named_by_another_day_cannot_be_matched_and_are_owed() {
+    let to = owner('b');
+    let mut b = one_down(0);
+    // the same device may be on h1 by now, under today's name
+    hear(&mut b, "h1", 1, devices(&[8, 9], false), DAY + 1, HOUR);
+    assert_eq!(plan(&b, &[way("h1", Some(&to)), down("h2", &to)], DAY + 1, HOUR + 1), ("h1+(h2)".into(), true));
+    // back, and it already names as many as before: settled
+    hear(&mut b, "h2", 2, devices(&[8], false), DAY + 1, HOUR);
+    assert_eq!(plan(&b, &[way("h1", Some(&to)), way("h2", Some(&to))], DAY + 1, HOUR + 1), ("h1".into(), true));
+}
+
+#[test]
+fn nothing_is_owed_where_an_old_app_could_show_the_message_twice() {
+    let to = owner('b');
+    let ways = [way("h1", Some(&to)), down("h2", &to)];
+    for (one, two, want) in [(true, true, ("h1", false)), (true, false, ("h1+(h2)", true)), (false, true, ("h1+(h2)", true))] {
+        let mut b = Book::default();
+        hear(&mut b, "h1", 1, devices(&[1], one), DAY, 0);
+        hear(&mut b, "h2", 1, devices(&[2], two), DAY, 0);
+        b.lost("h2", 0);
+        assert_eq!(plan(&b, &ways, DAY, 10), (want.0.into(), want.1), "old app on h1 {one}, on h2 {two}");
+    }
+    let b = one_down(0);
+    // the contact is somebody else there, the hub takes too little, or the usable one takes no copies
+    let other = owner('c');
+    assert_eq!(plan(&b, &[way("h1", Some(&to)), down("h2", &other)], DAY, 10).0, "h1");
+    assert_eq!(plan(&b, &[way("h1", Some(&to)), Way { limit: Some(5), ..down("h2", &to) }], DAY, 10), ("h1".into(), false));
+    assert_eq!(plan(&b, &[way("old", None), down("h2", &to)], DAY, 10).0, "usual");
+}
+
+#[test]
+fn an_owed_copy_gets_its_browser_alerts_when_the_hub_is_back() {
+    let to = owner('b');
+    let (from, others) = (owner('a'), ["h1"]);
+    let mut b = one_down(0);
+    let entries = |list: Value| page(json!([{"owner": to, "ttl_ms": 90_000, "entries": list}, {"owner": from, "ttl_ms": 90_000, "entries": []}]));
+    assert!(b.late_push("h2", &others, &from, &to, DAY, 10).is_none(), "not back yet");
+    let (_, asked) = b.ask("h2", 2, Device { nonce: &[7; 16], generation: ONE }, true, DAY, 20);
+    b.heard(&asked, None, Some(&entries(json!([{"group": token(200), "selector": token(1)}, {"group": token(201), "selector": token(2)}]))), 30);
+    let push = b.late_push("h2", &others, &from, &to, DAY, 40).unwrap();
+    assert_eq!(push.to, [token(2)], "only the browser no other hub of the message knows");
+    assert!(b.late_push("h2", &["h3"], &from, &to, DAY, 40).is_none(), "that hub's browsers are unknown");
 }
