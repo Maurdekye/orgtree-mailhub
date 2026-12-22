@@ -22,6 +22,9 @@ include!("storage.rs");
 // traffic. Keep at most 128 keys per owner plus one overflow marker.
 // Successful legacy receives need only the ordinary 90 s window.
 const MAX_KEYS: usize = 128;
+/// How long before a caller's rows end a waiting request may already be
+/// answered: time for the answer to travel and for the next request.
+const EARLY: u64 = 5_000;
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Slot {
     Nonce([u8; 32]),
@@ -179,6 +182,10 @@ pub(crate) struct Exchange<'a> {
     watch: watch::Receiver<()>,
     complete: bool,
     wake_ms: Option<u64>,
+    /// When the request got here, on the table's clock.
+    asked: u64,
+    /// When rows end that came in several pages, whose revision doesn't say.
+    paged: BTreeMap<(String, &'static str), u64>,
 }
 
 impl<'a> Exchange<'a> {
@@ -190,6 +197,8 @@ impl<'a> Exchange<'a> {
             watch: hub.routes.changed.subscribe(),
             complete: false,
             wake_ms: None,
+            asked: hub.routes.now(),
+            paged: BTreeMap::new(),
         }
     }
     /// Only after the caller and device are authenticated. No fields are
@@ -369,6 +378,7 @@ impl<'a> Exchange<'a> {
         let Ok(view) = self.view().await else {
             return true;
         };
+        let now = self.hub.routes.now();
         let mut wake = LIVE;
         for s in &self.sessions {
             for (section, req) in &s.requests {
@@ -381,10 +391,25 @@ impl<'a> Exchange<'a> {
                 let Ok(snapshot) = view.snapshot(self.hub, s, req, section) else {
                     return true;
                 };
+                let (rev, due) = Snapshot::told(rev);
                 if snapshot.rev != rev {
                     return true;
                 }
                 wake = wake.min(snapshot.ttl);
+                // The same content, but the caller's own rows are about to
+                // end: answer as soon as the hub has something that lasts
+                // longer. If it has nothing better yet, saying the same again
+                // helps nobody and would make the caller ask in a tight loop.
+                let left = due
+                    .unwrap_or_else(|| *self.paged.entry((s.slug.clone(), *section)).or_insert(now + snapshot.ttl))
+                    .saturating_sub(now);
+                if left > EARLY {
+                    wake = wake.min(left - EARLY);
+                } else if snapshot.ttl > left + 1_000 {
+                    return true;
+                } else {
+                    wake = wake.min(1_000);
+                }
             }
         }
         self.wake_ms = Some(wake.max(1));
@@ -474,7 +499,7 @@ impl<'a> Exchange<'a> {
                 json!({"error":"invalid_route"})
             } else {
                 match view.snapshot(self.hub, s, req, section) {
-                    Ok(snapshot) => snapshot.page(req, budget),
+                    Ok(snapshot) => snapshot.since(self.asked, table.now()).page(req, budget),
                     Err(error) => error,
                 }
             };

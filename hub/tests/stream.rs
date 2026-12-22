@@ -905,6 +905,35 @@ async fn private_route_pages_on_both_frame_types() {
     assert!(poll["body"]["routes"][&a.0]["peers"].is_array());
 }
 
+/// The same deadline as a waiting HTTP request (tests/device_routes.rs).
+#[cfg(feature = "route-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_frame_is_answered_before_its_rows_end() {
+    let r = rig(&[]).await;
+    let a = register(&r.hub, "ann", "person").await;
+    let b = register(&r.hub, "bob", "person").await;
+    let epoch = mailhub::clock::now().timestamp_millis()/86400000;
+    let device = |wait: u8, cursor: Value| Call::new("POST", "/api/sync").auth(pair(&b.0, &b.1)).json(json!({"device_id":"phone","wait":wait,"cursor":cursor,
+        "receiver_dedup_v1":true,"routes":{"advertise":"AAECAwQFBgcICQoLDA0ODw","generation":"1"}})).send(&r.hub);
+    let at = device(0, Value::Null).await.json()["cursor"].clone();
+    assert!(tokio::time::timeout(Duration::from_millis(300), device(20, at.clone())).await.is_err());
+    let mut ws = open(r.full, Some(&pair(&a.0,&a.1))).await;
+    hello(&mut ws,None).await;
+    say(&mut ws,json!({"id":1,"type":"sync","body":{"device_id":"desk","routes":{"want":true,"epoch":epoch},"wait":0}})).await;
+    let first = json_frame(&mut ws).await;
+    let ttl = |v: &Value| v["body"]["routes"]["peers"].as_array().unwrap().iter().find(|p| p["address"] == b.0.as_str()).unwrap()["ttl_ms"].as_u64().unwrap();
+    let had = ttl(&first);
+    assert!(had <= 10_000, "{first}");
+    let sent = std::time::Instant::now();
+    say(&mut ws,json!({"id":2,"type":"sync","body":{"device_id":"desk","cursor":first["body"]["cursor"],"wait":25,
+        "routes":{"want":true,"epoch":epoch,"rev":first["body"]["routes"]["rev"]}}})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    device(0, at).await;
+    let next = json_frame(&mut ws).await;
+    assert!(sent.elapsed() < Duration::from_millis(had), "after {:?}, its rows had {had} ms", sent.elapsed());
+    assert!(ttl(&next) > 60_000, "{next}");
+}
+
 #[tokio::test]
 async fn route_updates_optional_cursor_over_http_and_stream() {
     let r = rig(&[]).await;
