@@ -96,6 +96,7 @@ pub struct Hub {
     pub presence: Presence,
     pub(crate) routes: crate::receiver_routes::Table,
     /// files read and hashed lately (`crate::blobs::Checked`)
+    #[cfg_attr(not(mh_copies), allow(dead_code))]
     pub(crate) checked: crate::blobs::Checked,
     /// the typing heartbeats of the last seconds (feature `typing`; memory
     /// only)
