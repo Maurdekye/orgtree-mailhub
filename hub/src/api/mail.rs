@@ -1819,7 +1819,13 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         // `active_at` (when not Invisible) and logs thread news for the peer.
         let mut thread_log_entries: Vec<(String, i64)> = Vec::new();
         if let Some(t) = thread.as_ref() {
-            if !t.open {
+            // docs/multi-hub-v1.md: a copy that was still on its way when the
+            // thread was closed doesn't open it again.
+            #[cfg(mh_copies)]
+            let late = copy.as_ref().is_some_and(|c| c.written_before(t.state_at, received));
+            #[cfg(not(mh_copies))]
+            let late = false;
+            if !t.open && !late {
                 db::execute(&tx, "UPDATE threads SET state = 'open', rev = rev + 1, state_by = $2, state_at = $3 WHERE n = $1", &[&t.n, &frm, &received]).await?;
                 thread_log_entries.push((t.lo.clone(), t.n));
                 thread_log_entries.push((t.hi.clone(), t.n));

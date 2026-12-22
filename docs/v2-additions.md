@@ -1231,7 +1231,8 @@ POST /api/threads/send      (the body of POST /api/send; `thread_id` is required
 - A new message that is accepted reopens a closed thread in the same
   transaction (`state_by` its sender, `rev` up by one), and both sides get
   the thread news with the message. A repeat of a message the hub already
-  accepted answers `duplicate: true` and reopens nothing.
+  accepted answers `duplicate: true` and reopens nothing. Neither does a copy
+  of a message written before the close (multi-hub-v1.md, `age_ms`).
 - A message id is one message in one place: a repeat must name the same
   sender, recipient and conversation (the same thread, or none), or it is
   the 409 `this message id is already used by another message`.

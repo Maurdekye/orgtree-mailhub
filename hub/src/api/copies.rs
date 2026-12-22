@@ -68,10 +68,16 @@ pub(super) struct Request<'a> {
     generation: &'a str,
     legs: u64,
     pub(super) selectors: Option<&'a Value>,
+    age: Option<i64>,
 }
 impl<'a> Request<'a> {
     pub(super) fn plan(&self) -> Value {
         json!([self.generation, self.legs])
+    }
+    /// The sender wrote this before `at`, by both clocks' own differences: how long ago by
+    /// the sender's, and since `at` by this hub's. Without an age it counts as written now.
+    pub(super) fn written_before(&self, at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.age.is_some_and(|age| age > (now - at).num_milliseconds())
     }
     pub(super) async fn parse(
         hub: &Hub,
@@ -101,6 +107,11 @@ impl<'a> Request<'a> {
             .as_u64()
             .filter(|n| *n > 0)
             .ok_or_else(invalid)?;
+        // not part of the content or the plan: every attempt gives its own
+        let age = match copy.get("age_ms") {
+            None => None,
+            Some(v) => Some(v.as_i64().ok_or_else(invalid)?),
+        };
         let selectors = copy.get("push_selectors");
         match selectors {
             None if legs == 1 => {}
@@ -168,6 +179,7 @@ impl<'a> Request<'a> {
             generation,
             legs,
             selectors,
+            age,
         }))
     }
 

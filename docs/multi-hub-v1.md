@@ -237,15 +237,50 @@ file descriptor includes its `sha256`. Never expose selectors. Recipients
 can reconstruct the digest with those fields and the fact's owner tokens.
 The conversation string binds the name, **not** the incarnation. Before
 associating copies or replaying a reference, map (hub UUID, owner pair,
-thread_ref) through the locally verified holder catalog. Require the same
-logical incarnation. If unknown, defer reconciliation until verified. Never
-join or recreate conversations on a name match alone.
+thread_ref) through the local holder catalog. If the reference is not in it,
+defer reconciliation until the hub has named that thread.
+
+### One thread on several hubs
+
+A thread is made by its own `POST /api/threads` on each hub and has its own
+`id` there. Threads with the same owner pair and the same exact name on
+different hubs are **one** thread while the app holds at least one of them.
+Never join on the name alone: the peer's owner token must be the same on both
+hubs. When every hub has dropped it, a later thread of that name is another one.
+
+* The app that makes a thread makes it on its usual hub first, then on the
+  other hubs both sides share that have `message_copies_v1` and `threads`. Do
+  this in the background, with a stored obligation per hub and a stable `op`,
+  and retry while a hub is unreachable. A 409 that carries the existing thread
+  settles it, whichever side made it. A hub's definite refusal, such as a full
+  pair or a block, ends that obligation.
+* The state with the newest `state_at` counts. A new thread is open with a
+  fresh `state_at`. So never make a copy of a closed thread, and when the thread
+  was closed meanwhile, close the new copy too.
+* Apply a close or reopen to every holder. Keep it for a hub that is down and
+  retry with that hub's `thread_ref`. Drop it when a newer change has been
+  heard from any hub.
+* Never make a thread again on a hub that removed it, and never move one. To
+  send, use only hubs that hold the thread. Making the thread elsewhere is
+  this separate step and never part of planning a message.
+* Hubs without `message_copies_v1` get no copies of a thread.
 
 `intended_legs` is the positive number of planned destinations,
 including prior attempts in the plan. Never shrink it to one on retry.
 Stage the body and files independently on each hub. Use the same logical
 reply ID and immutable quote metadata. Local reply resolution is optional.
 Neither upload nor selection proves acceptance.
+
+Optional `age_ms` (an integer) says how long ago the message was written, by the
+sender's own clock at this attempt. It is not part of the content or the plan:
+compute it again for each attempt and leave it out of retry comparisons. When it
+is larger than the time since a closed thread's `state_at` by the hub's clock,
+the message is stored and the thread stays closed. Otherwise, and without
+`age_ms`, a new message reopens a closed thread as in v2. Only durations are
+compared, so a clock that is wrong but steady doesn't matter. A clock that was
+moved between writing and sending changes the age by that much; a negative
+age counts as a message written now. Never derive the age from `sent_at` on
+the hub.
 
 ### Immutable content
 

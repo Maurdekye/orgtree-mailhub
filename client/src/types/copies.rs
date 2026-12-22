@@ -40,6 +40,9 @@ pub struct CopyExtension {
     /// This hub's part of [`crate::routing::observations::assign_browser_push`]. Required
     /// with several legs (empty lists: no browser alert from this hub).
     pub push_selectors: Option<Selectors>,
+    /// How long ago the message was written, by this device's clock at this attempt. With it
+    /// a copy that arrives late doesn't reopen a thread closed in the meantime.
+    pub age: Option<std::time::Duration>,
 }
 
 impl std::fmt::Debug for CopyExtension {
@@ -67,11 +70,17 @@ impl CopyExtension {
             generation,
             intended_legs,
             push_selectors: None,
+            age: None,
         }
     }
 
     pub fn push_selectors(mut self, selectors: Selectors) -> Self {
         self.push_selectors = Some(selectors);
+        self
+    }
+
+    pub fn age(mut self, age: std::time::Duration) -> Self {
+        self.age = Some(age);
         self
     }
 
@@ -103,6 +112,9 @@ impl CopyExtension {
         });
         if let Some(s) = &self.push_selectors {
             out["push_selectors"] = json!({"to": s.to, "from": s.from});
+        }
+        if let Some(age) = self.age {
+            out["age_ms"] = json!((age.as_millis() as u64).min(1 << 53));
         }
         Ok(out)
     }
