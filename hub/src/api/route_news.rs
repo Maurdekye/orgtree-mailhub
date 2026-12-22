@@ -13,7 +13,9 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::sync::OnceLock;
 
-const RETAIN: i64 = 1024;
+/// Changes kept per account. A message whose plan stays open for a stand-in hub
+/// takes two, so a busy address away for some hours needs thousands.
+const RETAIN: i64 = 16384;
 const REPLY_BYTES: usize = 1024 * 1024;
 
 // Acquire heads in owner order, after ordinary mailbox changes. No other

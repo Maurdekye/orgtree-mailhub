@@ -527,6 +527,8 @@ advancing past the reset, then continue from that high water. GET returns
 under the usual owner and message access checks. Unavailable or hidden gives
 404. A missing local message may later obtain facts via its normal envelope.
 A metadata change alone never materializes a message or generates an alert.
+A hub keeps the last 16,384 changes per account (1,024 before
+2.12.0-alpha.3). A cursor from before them gets a reset.
 
 ## 6. Consumer and retry obligations
 
