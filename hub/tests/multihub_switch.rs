@@ -1,4 +1,4 @@
-//! The release `multihub` feature serves nothing until HUB_MULTIHUB=1.
+//! Multi-hub delivery is on unless HUB_MULTIHUB=0, and off serves none of it.
 #![cfg(feature = "multihub")]
 mod support;
 use mailhub::Hub;
@@ -36,7 +36,7 @@ async fn send(h: &Arc<Hub>, a: &Id, b: &Id, id: &str, copy: bool) -> Resp {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn off_serves_no_multihub_surface() {
-    let (_pg, _url, h) = feed_hub("mh_off", &[]).await;
+    let (_pg, _url, h) = feed_hub("mh_off", &[("HUB_MULTIHUB", "0")]).await;
     let (a, b) = (register(&h, "alice").await, register(&h, "bob").await);
     assert!(caps(&h).await.is_empty());
     let health = Call::new("GET", "/healthz").send(&h).await.json();
@@ -55,8 +55,8 @@ async fn off_serves_no_multihub_surface() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn on_advertises_and_serves() {
-    let (_pg, _url, h) = feed_hub("mh_on", &[("HUB_MULTIHUB", "1")]).await;
+async fn unset_advertises_and_serves() {
+    let (_pg, _url, h) = feed_hub("mh_on", &[]).await;
     let (a, b) = (register(&h, "alice").await, register(&h, "bob").await);
     assert_eq!(caps(&h).await, CAPS);
     let health = Call::new("GET", "/healthz").send(&h).await.json();
@@ -67,4 +67,23 @@ async fn on_advertises_and_serves() {
     let r = send(&h, &a, &b, "on-copy", true).await;
     assert_eq!((r.code(), r.json()["code"].clone()), (422, json!("invalid_copy")));
     assert_eq!(send(&h, &a, &b, "plain", false).await.code(), 200);
+}
+
+#[test]
+fn only_a_plain_no_turns_it_off() {
+    let on = |v: Option<&str>| {
+        let mut vars = std::collections::HashMap::from([("HUB_DATABASE_URL".to_string(), "postgres://x@127.0.0.1/x".to_string())]);
+        if let Some(v) = v {
+            vars.insert("HUB_MULTIHUB".into(), v.into());
+        }
+        mailhub::Config::from_vars(&vars).map(|c| c.multihub)
+    };
+    // compose passes an empty value when the operator sets nothing
+    for v in [None, Some(""), Some("1"), Some("true")] {
+        assert!(on(v).unwrap(), "{v:?}");
+    }
+    for v in ["0", "false", " FALSE "] {
+        assert!(!on(Some(v)).unwrap(), "{v:?}");
+    }
+    assert!(on(Some("maybe")).is_err());
 }
