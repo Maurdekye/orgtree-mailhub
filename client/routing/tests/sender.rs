@@ -491,14 +491,14 @@ fn a_closed_old_app_never_costs_another_device_its_message() {
     assert_eq!(go(known(&[1], &[], true), known(&[], &[2], true)), ("h1+h2".into(), true));
     // the old app is only on h2, and has no name there
     assert_eq!(go(known(&[1], &[], false), known(&[], &[], true)), ("h1+h2".into(), true));
-    // it is on both, and nobody else needs h2: one hub, so it shows the message once
-    assert_eq!(go(known(&[1], &[], true), known(&[], &[], true)).0, "h1");
+    // a hub can't name a device it hasn't seen since its update: the ones on h1 and h2 may be two
+    assert_eq!(go(known(&[1], &[], true), known(&[], &[], true)), ("h1+h2".into(), true));
     let old_open = |mut v: Value| {
         v["peers"][0]["legacy_present"] = json!(true);
         v["peers"][0]["all_duplicate_safe"] = json!(false);
         v
     };
-    assert_eq!(go(old_open(known(&[1], &[], false)), known(&[], &[], true)).0, "h1");
+    assert_eq!(go(old_open(known(&[1], &[], false)), known(&[], &[], true)), ("h1+h2".into(), true));
     // open on both, as before
     assert_eq!(go(old_open(known(&[1], &[], false)), old_open(known(&[], &[2], false))), ("h1".into(), false));
     // POSITIVE CONTROL: what open devices need is chosen as before
