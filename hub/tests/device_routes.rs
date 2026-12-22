@@ -227,7 +227,9 @@ async fn closed_browser_is_separate_and_blocked_profiles_are_hidden() {
         .await;
     assert_eq!(r.code(), 200, "{}", r.text());
     let invisible = observe(&h, &a).await;
-    assert_eq!(find_peer(&invisible, "routes", &b)["devices"], json!([]));
+    // like a phone closed at this moment: its push still counts for 24 hours
+    let hidden = find_peer(&invisible, "routes", &b);
+    assert_eq!((hidden["devices"].as_array().unwrap().len(), &hidden["legacy_present"]), (1, &json!(false)), "{hidden}");
     assert_eq!(entry(&invisible)["group"], old["group"]);
     block(&h, &b, &a.0).await;
     for (me, them) in [(&a, &b), (&b, &a)] {

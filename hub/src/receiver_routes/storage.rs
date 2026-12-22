@@ -5,7 +5,91 @@ use super::pages::Snapshot;
 use deadpool_postgres::GenericClient;
 use std::collections::BTreeSet;
 
+/// A device is named to senders until this long after its last receive.
+const KNOWN_DAYS: i32 = 30;
+/// How often one device's row is written again.
+const KEEP_EVERY: u64 = 3_600_000;
+
+/// At start: devices this hub knows from before the list, or from while
+/// multi-hub delivery was off. They have no alias until they advertise.
+pub(crate) async fn adopt(c: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
+    db::execute(
+        c,
+        "INSERT INTO route_devices (slug,device_id,added_at,seen_at)
+         SELECT d.slug,d.device_id,d.created_at,d.last_seen FROM devices d JOIN identities i USING(slug)
+          WHERE d.revoked_at IS NULL AND d.last_seen > now()-make_interval(days=>$1)
+         ON CONFLICT (slug,device_id) DO UPDATE SET seen_at=GREATEST(route_devices.seen_at,EXCLUDED.seen_at)",
+        &[&KNOWN_DAYS],
+    )
+    .await?;
+    // an address that polls without a device ID
+    db::execute(
+        c,
+        "INSERT INTO route_devices (slug,device_id,added_at,seen_at)
+         SELECT slug,'',last_seen,last_seen FROM identities i
+          WHERE last_seen > now()-make_interval(days=>$1)
+            AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.slug=i.slug)
+         ON CONFLICT (slug,device_id) DO UPDATE SET seen_at=GREATEST(route_devices.seen_at,EXCLUDED.seen_at)",
+        &[&KNOWN_DAYS],
+    )
+    .await?;
+    Ok(())
+}
+pub(crate) async fn forget_old(c: &impl GenericClient) -> Result<(), tokio_postgres::Error> {
+    db::execute(c, "DELETE FROM route_devices WHERE seen_at <= now()-make_interval(days=>$1)", &[&KNOWN_DAYS]).await?;
+    Ok(())
+}
+
 impl Session {
+    /// After a successful receive: this device exists here.
+    async fn keep(&self, h: &Hub) -> anyhow::Result<()> {
+        if self.key.1 == Slot::Overflow {
+            return Ok(());
+        }
+        let device = self.device.as_deref().unwrap_or_default();
+        let now = h.routes.now();
+        if h.routes.lock().get(&self.key).and_then(|e| e.kept.as_ref())
+            .is_some_and(|(at, d)| d == device && now.saturating_sub(*at) < KEEP_EVERY)
+        {
+            return Ok(());
+        }
+        let nonce = self.ad.as_ref().map(|a| &a.nonce.0[..]);
+        let mut c = h.db.get().await?;
+        let tx = c.transaction().await?;
+        // Sign-out and removal lock the address first too, so this can't bring
+        // back a device they are taking away.
+        let here = db::query_opt(
+            &tx,
+            "SELECT 1 FROM identities WHERE slug=$1 AND fingerprint=$2 FOR KEY SHARE",
+            &[&self.slug, &self.fp],
+        )
+        .await?;
+        if here.is_none() {
+            return Ok(());
+        }
+        let row = db::query_opt(
+            &tx,
+            // One that advertised keeps its name through a request without it.
+            "INSERT INTO route_devices AS r (slug,device_id,nonce,token,added_at,seen_at)
+             SELECT $1,$2,$3,$4,$5,$5 WHERE $2='' OR EXISTS
+               (SELECT 1 FROM devices WHERE slug=$1 AND device_id=$2 AND revoked_at IS NULL)
+             ON CONFLICT (slug,device_id) DO UPDATE SET nonce=COALESCE(EXCLUDED.nonce,r.nonce),
+               token=EXCLUDED.token, seen_at=EXCLUDED.seen_at
+             RETURNING xmax=0",
+            &[&self.slug, &device, &nonce, &self.token, &clock::now()],
+        )
+        .await?;
+        let Some(row) = row else { return Ok(()) };
+        let new: bool = row.get(0);
+        tx.commit().await?;
+        if let Some(e) = h.routes.lock().get_mut(&self.key) {
+            e.kept = Some((now, device.to_owned()));
+        }
+        if new {
+            h.routes.signal();
+        }
+        Ok(())
+    }
     async fn persist(&self, h: &Hub, device: &str, ad: &Advertisement) -> anyhow::Result<bool> {
         let mut c = h.db.get().await?;
         let tx = c.transaction().await?;
@@ -59,8 +143,21 @@ struct Peer {
     owner: String,
     active: BTreeSet<String>,
     receivers: Vec<(Nonce, u64)>,
+    /// Proof by push registration: the device and when it last synced.
+    pushed: Vec<(Nonce, String, i64)>,
+    /// Devices with a live session, '' for one without an ID.
+    open: BTreeSet<String>,
+    /// Every device of the last 30 days, the last used first.
+    known: Vec<Known>,
+    /// When it chose its present status, if that is Invisible.
+    since: Option<i64>,
     browsers: BTreeMap<String, Vec<u8>>,
     legacy: Vec<(bool, u64)>,
+}
+struct Known {
+    device: String,
+    nonce: Option<Nonce>,
+    added: i64,
 }
 struct View(BTreeMap<String, Peer>);
 impl Exchange<'_> {
@@ -77,23 +174,23 @@ impl View {
             c,
             "SELECT i.slug,i.fingerprint,d.device_id,p.route_owner,p.route_nonce,
                p.route_synced_at,p.admitted_by_token_id,p.route_token,
-               CASE WHEN p.kind='webpush' THEN p.p256dh END,p.registration
+               CASE WHEN p.kind='webpush' THEN p.p256dh END,p.registration,i.status_since
            FROM identities i LEFT JOIN devices d ON d.slug=i.slug AND d.revoked_at IS NULL
            LEFT JOIN device_push p ON p.slug=d.slug AND p.device_id=d.device_id",
             &[],
         )
         .await?;
-        let wall = clock::now().timestamp_millis() as u64;
         for row in rows {
             let slug: &str = row.get(0);
             let peer = self.0.entry(slug.to_owned()).or_insert_with(|| Peer {
                 owner: owner_token(slug, row.get(1)),
+                since: row.get::<_, Option<chrono::DateTime<chrono::Utc>>>(10).map(|t| t.timestamp_millis()),
                 ..Peer::default()
             });
             let Some(id) = row.get::<_, Option<String>>(2) else {
                 continue;
             };
-            peer.active.insert(id);
+            peer.active.insert(id.clone());
             if let Some(key) = row.get::<_, Option<Vec<u8>>>(8) {
                 if authorized(h, row.get(6)) {
                     peer.browsers.insert(row.get(9), key);
@@ -111,15 +208,26 @@ impl View {
             let Some(stamp) = row.get::<_, Option<chrono::DateTime<chrono::Utc>>>(5) else {
                 continue;
             };
-            let ttl = Push {
-                last_sync_ms: stamp.timestamp_millis().try_into().ok(),
-                valid_until_ms: None,
-                confirmed: true,
+            peer.pushed.push((Nonce(nonce.try_into()?), id, stamp.timestamp_millis()));
+        }
+        let rows = db::query(
+            c,
+            "SELECT slug,device_id,nonce,token,added_at FROM route_devices
+              WHERE seen_at > now()-make_interval(days=>$1) ORDER BY slug,seen_at DESC,device_id",
+            &[&KNOWN_DAYS],
+        )
+        .await?;
+        for row in rows {
+            let Some(peer) = self.0.get_mut(row.get::<_, &str>(0)) else { continue };
+            let device: String = row.get(1);
+            // no token: seen before this hub kept the list, or while it was open
+            let token: Option<&str> = row.get(3);
+            if (!device.is_empty() && !peer.active.contains(&device)) || token.is_some_and(|t| !authorized(h, Some(t))) {
+                continue;
             }
-            .ttl(wall);
-            if ttl > 0 {
-                peer.receivers.push((Nonce(nonce.try_into()?), ttl))
-            }
+            let nonce = row.get::<_, Option<&[u8]>>(2).map(|n| n.try_into().map(Nonce)).transpose()?;
+            let added = row.get::<_, chrono::DateTime<chrono::Utc>>(4).timestamp_millis();
+            peer.known.push(Known { device, nonce, added });
         }
         let now = h.routes.now();
         for ((owner, slot), entry) in h.routes.lock().iter() {
@@ -144,6 +252,7 @@ impl View {
             {
                 continue;
             }
+            peer.open.insert(live.device.clone().unwrap_or_default());
             match &live.nonce {
                 Some(n) => peer.receivers.push((Nonce(n.0), ttl)),
                 None => peer.legacy.push((live.safe, ttl)),
@@ -217,21 +326,41 @@ impl View {
             if peer.overflow && matches!(visibility, Visibility::Visible) {
                 return Err(json!({"error":"overflow"}));
             }
-            let entries: Vec<_> = peer
-                .receivers
-                .iter()
-                .map(|(n, t)| Evidence::Device(n, *t))
-                .chain(peer.legacy.iter().map(|(safe, t)| Evidence::Legacy {
-                    safe: *safe,
-                    ttl: *t,
-                }))
-                .collect();
-            if let Some(row) = scope
-                .row(slug, visibility, &entries)
-                .map_err(|_| json!({"error":"overflow"}))?
-            {
-                rows.push(row)
+            // Going Invisible must look like closing every app at that moment:
+            // no session, and a phone with push counts for as long as one that
+            // last synced then. One added since stays out, as if never seen.
+            let hidden = matches!(visibility, Visibility::Invisible);
+            let since = peer.since.unwrap_or(now as i64);
+            let old = |device: &str| peer.known.iter().any(|k| k.device == device && k.added <= since);
+            let pushed = peer.pushed.iter().filter(|(_, d, _)| !hidden || old(d)).map(|(n, d, at)| {
+                let at = if hidden { (*at).min(since) } else { *at };
+                let ttl = Push { last_sync_ms: at.try_into().ok(), valid_until_ms: None, confirmed: true }.ttl(now);
+                (n, d, ttl)
+            }).filter(|p| p.2 > 0).collect::<Vec<_>>();
+            let mut entries: Vec<_> = pushed.iter().map(|(n, _, t)| Evidence::Device(n, *t)).collect();
+            if !hidden {
+                entries.extend(peer.receivers.iter().map(|(n, t)| Evidence::Device(n, *t)));
+                entries.extend(peer.legacy.iter().map(|(safe, t)| Evidence::Legacy { safe: *safe, ttl: *t }));
             }
+            let shown = if hidden { Visibility::Visible } else { visibility };
+            let Some(mut row) = scope.row(slug, shown, &entries).map_err(|_| json!({"error":"overflow"}))? else {
+                continue;
+            };
+            let open: BTreeSet<&str> = row["devices"].as_array().unwrap().iter().filter_map(|d| d["alias"].as_str()).collect();
+            let mut closed: Vec<_> = peer.known.iter().filter_map(|k| k.nonce.as_ref()).map(|n| scope.alias(n))
+                .filter(|a| !open.contains(a.as_str())).collect();
+            closed.truncate(100);
+            closed.sort();
+            closed.dedup();
+            let nameless = |k: &Known| k.nonce.is_none()
+                && (hidden || !peer.open.contains(&k.device)) && !pushed.iter().any(|p| *p.1 == k.device);
+            if peer.known.iter().any(nameless) {
+                row["closed_legacy"] = json!(true);
+            }
+            if !closed.is_empty() {
+                row["closed"] = json!(closed);
+            }
+            rows.push(row);
         }
         Ok(Snapshot::for_section(
             h.routes.secret,

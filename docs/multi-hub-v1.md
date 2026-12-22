@@ -146,8 +146,10 @@ received mail on this hub in the last 30 days and aren't shown as open:
 
 Leave each out when empty. An absent field means only that the hub has nothing
 to say: an older hub never sends them. They mean "belongs to this account, not
-shown as open" and no more. An Invisible account has empty `devices` and all its
-devices in `closed`, exactly as when they are closed. No order, time or `ttl_ms`
+shown as open" and no more. An Invisible account looks, from the
+moment it chose that, like one whose apps were all closed then: `devices` keeps
+only a phone with push, for the 24 hours after that moment, and the others move
+to `closed` in the same answer. No order, time or `ttl_ms`
 says more, and they never shorten the row's own `ttl_ms`. **They are not
 presence.** Don't show them, count them as online or wait for them. What they do
 tell a viewer: how many devices an account used here in 30 days, and, by a new
@@ -243,13 +245,14 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
    `closed` gets a copy too, unless a hub already chosen has that alias in
    `devices`. **Every** such hub: nobody can say through which the device will be
    back, or whether it left one for good, so a closed device never makes another
-   hub unnecessary. A hub with `closed_legacy` gets one when no hub chosen so far
-   has an old app, open or closed. When nobody is open anywhere, that is the
+   hub unnecessary. Every usable hub with `closed_legacy` gets one too: nobody
+   can tell whether two devices without an alias are the same one. When nobody is open anywhere, that is the
    `store` hub plus these. They come after the others, count no device as
    reached and don't hold up "sent": files and long texts go to the first hubs,
    then to these. A hub that is down is owed the copy, as in rule 0. An old app
    that uses two of these hubs may show the message twice when it's opened. That
-   is accepted only to reach a closed device that would otherwise miss it.
+   is better than a message nobody gets. For an old app that is open, rule 3 and
+   its limit of one unsafe hub stay.
 5. Use a frozen generation in a worker. Slice at most 50,000 search nodes
    per step. After 1,000,000 without proof retain the queued intention,
    expose `solver_capped` and continue at lower priority. No greedy dispatch.

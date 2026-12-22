@@ -326,7 +326,7 @@ impl<'a> Scope<'a> {
 compile_error!("route-test is for isolated receiver fixtures only");
 mod exchange;
 mod pages;
-pub(crate) use exchange::{Exchange, Table};
+pub(crate) use exchange::{adopt, forget_old, Exchange, Table};
 
 #[cfg(test)]
 mod tests;

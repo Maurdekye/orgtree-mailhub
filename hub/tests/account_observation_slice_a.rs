@@ -585,13 +585,13 @@ async fn populated_upgrade_35_to_36_backfills_unique_immutable_incarnations() {
         let sql = Session::connect(&mut pg, &url, &db_name).await;
         verify_db_endpoint(&mut pg, &db, &db_name, &sql).await;
 
-        assert_eq!(db::latest_schema(), 36);
+        assert_eq!(db::latest_schema(), 37);
         assert_eq!(
             timeout(MIGRATE_TIMEOUT, db.migrate())
                 .await
                 .expect("initial migrate deadline")
                 .unwrap(),
-            36
+            37
         );
 
         downgrade_36_to_35(&sql.client).await;
@@ -622,9 +622,9 @@ async fn populated_upgrade_35_to_36_backfills_unique_immutable_incarnations() {
                 .await
                 .expect("upgrade migrate deadline")
                 .unwrap(),
-            36
+            37
         );
-        assert_eq!(schema_version(&sql.client).await, 36);
+        assert_eq!(schema_version(&sql.client).await, 37);
         assert_catalog_0036_guards(&sql.client).await;
 
         let mut seen = BTreeSet::new();
@@ -879,7 +879,7 @@ async fn idempotent_0036_reconstructs_missing_constraints_when_column_exists() {
                 .await
                 .expect("initial migrate deadline")
                 .unwrap(),
-            36
+            37
         );
         downgrade_36_to_35(&sql.client).await;
 
@@ -918,9 +918,9 @@ async fn idempotent_0036_reconstructs_missing_constraints_when_column_exists() {
                 .await
                 .expect("shape A migrate deadline")
                 .unwrap(),
-            36
+            37
         );
-        assert_eq!(schema_version(&sql.client).await, 36);
+        assert_eq!(schema_version(&sql.client).await, 37);
         assert_catalog_0036_guards(&sql.client).await;
 
         let got_one: String = timeout(
@@ -1097,9 +1097,9 @@ async fn idempotent_0036_reconstructs_missing_constraints_when_column_exists() {
                 .await
                 .expect("shape B migrate deadline")
                 .unwrap(),
-            36
+            37
         );
-        assert_eq!(schema_version(&sql.client).await, 36);
+        assert_eq!(schema_version(&sql.client).await, 37);
         assert_catalog_0036_guards(&sql.client).await;
 
         let post_uuid_one: String = timeout(
@@ -1174,7 +1174,7 @@ async fn preexisting_column_invalid_or_duplicate_rows_fail_closed_at_35() {
                 .await
                 .expect("initial migrate deadline")
                 .unwrap(),
-            36
+            37
         );
         downgrade_36_to_35(&sql.client).await;
 
@@ -1274,9 +1274,9 @@ async fn preexisting_column_invalid_or_duplicate_rows_fail_closed_at_35() {
                 .await
                 .expect("repaired migrate deadline")
                 .unwrap(),
-            36
+            37
         );
-        assert_eq!(schema_version(&sql.client).await, 36);
+        assert_eq!(schema_version(&sql.client).await, 37);
         assert_catalog_0036_guards(&sql.client).await;
 
         sql.close().await;
@@ -1317,7 +1317,7 @@ async fn import_sqlite_merge_preserves_existing_and_mints_new_incarnations() {
                 .await
                 .expect("merge migrate deadline")
                 .unwrap(),
-            36
+            37
         );
 
         let keep_fp = sha256_hex("keep-existing-secret");

@@ -314,9 +314,9 @@ an optional **hub-level admission layer** orthogonal to per-identity
 ## Backup and restore
 
 **Going from 2.12.0 back to 2.11.0 needs a backup from before the upgrade.**
-2.12.0 takes the database to schema 36 at its first start, even with
+2.12.0 takes the database to schema 37 at its first start, even with
 `HUB_MULTIHUB=0`. A 2.11.0 hub then refuses it ("the database schema
-is version 36, newer than this hub understands"). Take the two-volume backup
+is version 37, newer than this hub understands"). Take the two-volume backup
 below before the first 2.12.0 start; restoring it loses what arrived since.
 The key this hub signs with is newer than that backup, and other apps have
 saved it. The restore steps below copy it over. If it's lost, the hub makes a

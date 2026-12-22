@@ -83,6 +83,9 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
         hub.blocks.load(&c).await.context("could not read the blocks")?;
         // v2.6.0: who is in lockdown
         hub.lockdown.load(&c).await.context("could not read the lockdowns")?;
+        if hub.routes_on() {
+            crate::receiver_routes::adopt(&c).await.context("could not read the devices")?;
+        }
     }
     // v2.3.0 / v2.8.0: each address's chosen status and devices' last use, so
     // busy and chosen status hold across a restart

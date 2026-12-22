@@ -153,13 +153,24 @@
   `written_before`, hub/tests/copy_acceptance.rs, client/tests/thread_places.rs]
 
 - 2026-12-22: A lost hub is not an empty hub (docs/multi-hub-v1.md section 3
-  rule 0). `Book::lost` keeps who was there for 24 h; `forget` is only for a
+  rule 0). `Book::lost` keeps who was there for 30 days; `forget` is only for a
   removed hub. The hub's route table is in memory (`hub/src/receiver_routes/
   storage.rs`), so its first answers after a restart say "nobody": a missing
   device counts for 5 more minutes (`RETURN_MS`). A device only a hub that is
   down reached makes a leg with `owed: true`. Never store this picture.
   [decided: @coordinator-opus 2026-12-22 mf71c73b42e98, mfcdee94036de;
   verified: client/routing/src/sender.rs, client/routing/tests/sender.rs]
+
+- 2026-12-22: Closed devices (docs/multi-hub-v1.md section 2). Senders pick
+  the fewest hubs for the devices that are open, so a hub also names the closed
+  ones (`closed`, `closed_legacy`) and each such hub gets a copy. Schema 37
+  `route_devices` keeps them: written at most hourly by `Session::keep`, which
+  locks the address first (sign-out does too), filled at start by `adopt`,
+  removed by triggers on `devices` and the foreign key. Never send its times.
+  Going Invisible must read like closing every app at that moment, also while
+  the lists change: a phone's push proof is held at `status_since`. [decided:
+  @coordinator-opus 2026-12-22 mb631940334e0, m0ee1fb2b6c71, ma1f70dea0d7c;
+  verified: hub/tests/closed_devices.rs, hub/tests/device_routes.rs]
 
 - 2026-12-22: Files in copies, client side (docs/multi-hub-v1.md section 4).
   Sign and upload a file under `routing::wire::file_name(name)`: `py_basename`

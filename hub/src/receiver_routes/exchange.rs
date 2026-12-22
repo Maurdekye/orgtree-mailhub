@@ -41,6 +41,8 @@ struct Entry {
     lease: Lease,
     last: u64,
     live: Option<Live>,
+    /// When its row in route_devices was last written, and for which device.
+    kept: Option<(u64, String)>,
 }
 impl Entry {
     fn ttl(&self, now: u64) -> u64 {
@@ -55,6 +57,7 @@ impl Entry {
     }
     fn clear(&mut self) {
         self.live = None;
+        self.kept = None;
         self.lease.latest = None;
         self.lease.until = 0;
         self.parked = Park::default();
@@ -165,6 +168,7 @@ fn valid_request(v: &Value) -> bool {
 struct Session {
     park: Option<Park>,
     slug: String,
+    fp: String,
     owner: String,
     device: Option<String>,
     token: Option<String>,
@@ -292,6 +296,7 @@ impl<'a> Exchange<'a> {
             lease: Lease::default(),
             last: now,
             live: None,
+            kept: None,
         });
         entry.last = now;
         let mut park = None;
@@ -332,6 +337,7 @@ impl<'a> Exchange<'a> {
         self.sessions.push(Session {
             park,
             slug: slug.into(),
+            fp: fp.into(),
             owner,
             device: device.map(str::to_owned),
             token,
@@ -424,6 +430,11 @@ impl<'a> Exchange<'a> {
         }
         let table = &self.hub.routes;
         for s in &mut self.sessions {
+            if !s.bad && authorized(self.hub, s.token.as_deref()) {
+                if let Err(e) = s.keep(self.hub).await {
+                    tracing::warn!(error = %format!("{e:#}"), "could not keep a device for senders");
+                }
+            }
             if let Some(park) = s.park.take() {
                 let mut entries = table.lock();
                 if let Some(e) = entries.get_mut(&s.key) {

@@ -20,7 +20,7 @@ fn account_observe_disabled_by_default_keeps_features_clean() {
     assert!(!mailhub::api::ops::FEATURES
         .iter()
         .any(|f| f.contains("account_observ") || f.contains("account-observ")));
-    assert_eq!(mailhub::db::latest_schema(), 36);
+    assert_eq!(mailhub::db::latest_schema(), 37);
 }
 
 #[cfg(feature = "account-observe")]

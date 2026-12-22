@@ -88,6 +88,7 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
     crate::api::transfers::sweep(hub).await?;
     let c = hub.db.get().await?;
     hub.routes.prune();
+    crate::receiver_routes::forget_old(&c).await?;
     db::execute(&c, "UPDATE device_push SET route_nonce=NULL, route_owner=NULL, route_generation=NULL,
         route_suspended=NULL, route_synced_at=NULL, route_token=NULL
         WHERE route_synced_at <= now()-interval '24 hours'", &[]).await?;
