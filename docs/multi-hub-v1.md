@@ -260,6 +260,14 @@ hubs. When every hub has dropped it, a later thread of that name is another one.
 * Apply a close or reopen to every holder. Keep it for a hub that is down and
   retry with that hub's `thread_ref`. Drop it when a newer change has been
   heard from any hub.
+* `POST /api/threads/state` takes an optional `age_ms` (an integer): how long ago
+  the person decided, by the caller's clock, computed again for each attempt. The
+  decision time is the hub's own now minus `age_ms`, a negative one counting as
+  0. A thread already in that state answers 200 unchanged. If `state_at` is later
+  than the decision, the answer is 409 with the thread. Otherwise the change is
+  applied and `state_at` is the decision time, so all holders end up with the
+  same order of closes and messages. With `age_ms`, `if_rev` is not compared;
+  send it anyway for hubs that don't know `age_ms`. `thread_ref` always is.
 * Never make a thread again on a hub that removed it, and never move one. To
   send, use only hubs that hold the thread. Making the thread elsewhere is
   this separate step and never part of planning a message.
