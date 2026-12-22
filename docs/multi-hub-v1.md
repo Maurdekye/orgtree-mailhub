@@ -123,8 +123,8 @@ Expire locally by monotonic deadline. Every `ttl_ms` counts from when the
 caller **sent** the request that got it, however long the request was parked (at
 most 90 s, and never beyond the underlying evidence). Refresh
 the remaining set at the earliest deadline. `rev` is opaque: send it back as it
-came, and don't compare it to learn whether anything changed. Invalidate on disconnect, token
-loss, stale generation, ownership or policy change and sign-out.
+came, and don't compare it to learn whether anything changed. Invalidate on disconnect (what
+was known is then remembered as in section 3), token loss, stale generation, ownership or policy change and sign-out.
 
 Conceal Invisible and offline activity identically. Filter per viewer before
 returning any alias or compatibility flag. Keep `legacy_present` for visible
@@ -180,6 +180,20 @@ rank uses configured order or online, last route and stable URL. A quoted
 origin wins a tie, then recent ingress, then rank, stable hub key and immutable
 endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
 
+0. Losing the connection to a hub, or an answer that can't be used, says nothing
+   about who is there. Keep what the hub last said, in memory, for 24 hours. It
+   counts while the hub is down, until its first complete answer afterwards and
+   for 5 minutes after that one: a hub that restarted knows nobody until each
+   device asks it again. A connected hub is otherwise believed at once. Plan with
+   the usable hubs, then add a hub that is down when it reached a device none of
+   the chosen ones does: its copy is owed, sent when it is back (section 4), and
+   doesn't hold up "sent". A device that is only remembered on a usable hub adds
+   that hub the same way. It never counts as reached: it may have moved, so it
+   must not make a hub that names it now unnecessary. Aliases of another day can't be compared, so such a
+   device is owed a copy too. The rules against showing a message twice hold for
+   remembered devices as well. With no usable hub, wait and plan again. An owed
+   copy's `push_selectors` are worked out just before its first attempt; an old
+   browser list never turns the choice back to one hub.
 1. Expired, missing or different-day observations contribute no aliases and
    set `unknown`. Let D be the union of fresh observations before eligibility
    and R the union after. Report sorted `uncovered` = D minus selected coverage.
