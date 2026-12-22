@@ -238,12 +238,53 @@ async fn metadata_cancel_filters_recipient_and_advances_its_cursor() {
     assert_ne!(rb["cursor"], sb["cursor"]);
     assert_eq!(rb["reset"], false);
     let c = h.db.get().await.unwrap();
-    c.execute("UPDATE route_update_heads SET seq=seq+1024", &[])
+    c.execute("UPDATE route_update_heads SET seq=seq+16384", &[])
         .await
         .unwrap();
     let expired = poll_updates(&h, &a, &sa["cursor"]).await;
     assert_eq!(expired["reset"], true);
     assert_eq!(expired["changes"], json!([]));
+}
+
+/// A device that was away reads on from its place through thousands of changes
+/// (two for each message whose plan stays open), not from a reset.
+#[tokio::test]
+async fn metadata_keeps_a_long_absence_readable() {
+    let (_pg, _url, h) = feed_hub("journal_long", &[]).await;
+    let a = register(&h, "alice").await;
+    let b = register(&h, "bob").await;
+    let away = poll_updates(&h, &b, &json!("")).await["cursor"].clone();
+    let me = owner(&h, &b).await;
+    let c = h.db.get().await.unwrap();
+    c.execute("INSERT INTO route_update_heads(owner,seq) VALUES($1,16000)", &[&me]).await.unwrap();
+    c.execute(
+        "INSERT INTO route_update_log(owner,seq,id,signature)
+         SELECT $1, n, 'swept' || n, 'x' FROM generate_series(1,16000) n",
+        &[&me],
+    )
+    .await
+    .unwrap();
+    post(&h, &a, "/api/send", multi(&h, &a, &b, "last").await).await;
+    let mut at = away.clone();
+    let mut pages = 0;
+    let found = loop {
+        let r = poll_updates(&h, &b, &at).await;
+        assert_eq!(r["reset"], false, "lost its place on page {pages}");
+        if r["more"] == false {
+            break r["changes"].clone();
+        }
+        at = r["cursor"].clone();
+        pages += 1;
+    };
+    assert_eq!(found[0]["id"], "last");
+    // a hub that kept fewer before its upgrade: the gap is a reset, never skipped
+    c.execute("DELETE FROM route_update_log WHERE owner=$1 AND seq<=5000", &[&me]).await.unwrap();
+    assert_eq!(poll_updates(&h, &b, &away).await["reset"], true);
+    // the journal stays bounded
+    c.execute("UPDATE route_update_heads SET seq=30000 WHERE owner=$1", &[&me]).await.unwrap();
+    post(&h, &a, "/api/send", multi(&h, &a, &b, "bound").await).await;
+    let oldest: i64 = c.query_one("SELECT min(seq) FROM route_update_log WHERE owner=$1", &[&me]).await.unwrap().get(0);
+    assert_eq!(oldest, 30001 - 16384 + 1);
 }
 
 #[tokio::test]
