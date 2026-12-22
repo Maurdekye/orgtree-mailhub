@@ -187,7 +187,9 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
    device asks it again. A connected hub is otherwise believed at once. Plan with
    the usable hubs, then add a hub that is down when it reached a device none of
    the chosen ones does: its copy is owed, sent when it is back (section 4), and
-   doesn't hold up "sent". Aliases of another day can't be compared, so such a
+   doesn't hold up "sent". A device that is only remembered on a usable hub adds
+   that hub the same way. It never counts as reached: it may have moved, so it
+   must not make a hub that names it now unnecessary. Aliases of another day can't be compared, so such a
    device is owed a copy too. The rules against showing a message twice hold for
    remembered devices as well. With no usable hub, wait and plan again. An owed
    copy's `push_selectors` are worked out just before its first attempt; an old

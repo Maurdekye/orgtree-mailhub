@@ -77,7 +77,11 @@ struct Named {
 
 /// What counts as being on a hub.
 struct There {
-    devices: BTreeSet<String>,
+    /// named by the hub's current answer
+    live: BTreeSet<String>,
+    /// only remembered. They may be somewhere else by now, so they add a copy here and never
+    /// make another hub unnecessary.
+    old: BTreeSet<String>,
     /// devices under another day's names, which nothing can be compared with
     unmatched: bool,
     unsafe_live: bool,
@@ -122,12 +126,17 @@ impl Seen {
 
     fn there(&self, owner: &str, usable: bool, day: u64, now_ms: u64) -> Option<There> {
         let mut known = false;
-        let (mut devices, mut unsafe_live, mut elsewhen) = (BTreeSet::new(), false, 0);
+        let (mut live, mut old, mut unsafe_live, mut elsewhen) = (BTreeSet::new(), BTreeSet::new(), false, 0);
+        if let Some(r) = self.routes.get(owner, day, now_ms).filter(|_| usable) {
+            known = true;
+            unsafe_live = r.unsafe_live;
+            live.extend(r.devices.iter().cloned());
+        }
         let mut add = |epoch: u64, named: Vec<&String>, old_app: bool| {
             known = true;
             unsafe_live |= old_app;
             if epoch == day {
-                devices.extend(named.into_iter().cloned());
+                old.extend(named.into_iter().filter(|d| !live.contains(*d)).cloned());
             } else {
                 elsewhen = elsewhen.max(named.len());
             }
@@ -145,8 +154,8 @@ impl Seen {
             }
         }
         // as many as before under today's names are the same ones
-        let unmatched = elsewhen > devices.len();
-        known.then_some(There { devices, unmatched, unsafe_live })
+        let unmatched = elsewhen > live.len() + old.len();
+        known.then_some(There { live, old, unmatched, unsafe_live })
     }
 }
 
@@ -360,7 +369,8 @@ impl Book {
                 if self.seen.contains_key(w.hub) {
                     let there = self.there(w, owner, day, now_ms);
                     safety = self.safety(w, there.as_ref(), from_owner, day, now_ms);
-                    snapshot = there.map(|t| Snapshot { devices: t.devices.into_iter().collect(), epoch: day, expires_ms: u64::MAX });
+                    let answered = self.seen.get(w.hub).is_some_and(|s| s.routes.get(owner, day, now_ms).is_some());
+                    snapshot = there.filter(|_| answered).map(|t| Snapshot { devices: t.live.into_iter().collect(), epoch: day, expires_ms: u64::MAX });
                 }
             }
             routes.push(Route {
@@ -389,8 +399,8 @@ impl Book {
             risk.push(r.safety);
         }
         let mut complete = plan.uncovered.is_empty() && plan.mode != Mode::Limited;
-        // Who else has a device only this hub reached, as far as anybody can tell now. First
-        // the hubs that are back (their devices may have yesterday's names), then those down.
+        // Who else is remembered to have a device that no chosen hub names now. First the hubs
+        // that are back, then those that are down.
         let old: Vec<(&Way<'_>, There)> = [true, false]
             .into_iter()
             .flat_map(|usable| ways.iter().filter(move |w| w.usable == usable))
@@ -398,7 +408,7 @@ impl Book {
             .filter_map(|w| Some((w, self.there(w, to, day, now_ms)?)))
             .collect();
         for (w, there) in &old {
-            if (!w.usable && !taken.insert(w.hub)) || !(there.unmatched || !w.usable && there.devices.iter().any(|d| !covered.contains(d.as_str()))) {
+            if (!w.usable && !taken.insert(w.hub)) || !(there.unmatched || there.old.iter().any(|d| !covered.contains(d.as_str()))) {
                 continue;
             }
             let s = self.safety(w, Some(there), from_owner, day, now_ms);
@@ -408,8 +418,7 @@ impl Book {
                 continue;
             }
             risk.push(s);
-            covered.extend(there.devices.iter().map(String::as_str));
-            legs.push((Target { hub: w.hub.into(), endpoint: w.endpoint.into() }, there.devices.len(), !w.usable));
+            legs.push((Target { hub: w.hub.into(), endpoint: w.endpoint.into() }, there.live.len() + there.old.len(), !w.usable));
         }
         if let ([(only, ..)], true) = (legs.as_slice(), plan.mode != Mode::Store) {
             return Choice::One { hub: only.hub.clone(), endpoint: only.endpoint.clone(), complete };
