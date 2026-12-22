@@ -302,9 +302,19 @@ hubs. When every hub has dropped it, a later thread of that name is another one.
 * Apply a close or reopen to every holder. Keep it for a hub that is down and
   retry with that hub's `thread_ref`. Drop it when a newer change has been
   heard from any hub.
-* Never make a thread again on a hub that removed it, and never move one. To
-  send, use only hubs that hold the thread. Making the thread elsewhere is
-  this separate step and never part of planning a message.
+* A thread that is on some of these hubs only is added to the others the next
+  time someone writes in it while it is open, by the same obligations. The
+  message never waits for that. Its earlier messages stay where they are. Who
+  made it, when, and its picture come from the original: a copy's own
+  `created_by` and `created_at` only say who copied it.
+* When a hub drops its copy, forget that copy. Add the thread there again
+  under the rule above, and never when the address now has another owner (its
+  owner token changed). A hub drops a thread only then, or in its own cleanup
+  of a closed thread without mail on that hub; it never drops an open one.
+* 429 with `retry_after` (an address makes at most 30 threads a minute on a
+  hub) means later, not refused. The 422 for a full pair is final for that hub.
+* Never move a thread. To send, use only hubs that hold it. Making the thread
+  elsewhere is this separate step and never part of planning a message.
 * Hubs without `message_copies_v1` get no copies of a thread.
 
 #### Order by when it was decided
