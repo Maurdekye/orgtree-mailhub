@@ -47,8 +47,21 @@ fn pattern(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 7 % 251) as u8).collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn transfers() {
+// Unoptimised, this one long function and the handlers it calls in-process
+// need more than a test thread's 2 MB; a real hub's request threads do not.
+#[test]
+fn transfers() {
+    let run = || {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        rt.block_on(transfers_body());
+    };
+    let t = std::thread::Builder::new().name("transfers".into()).stack_size(8 * 1024 * 1024).spawn(run).unwrap();
+    if let Err(e) = t.join() {
+        std::panic::resume_unwind(e);
+    }
+}
+
+async fn transfers_body() {
     let pg = TestPg::start();
     let url = pg.fresh_db("hubxfer").await;
     let data = std::env::temp_dir().join(format!("orgtree-hub-xfer-{}", token_hex16()));
