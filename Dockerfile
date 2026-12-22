@@ -13,7 +13,7 @@ COPY hub/ hub/
 COPY client/ client/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p orgtree-mailhub --features multihub \
+    cargo build --release --locked -p orgtree-mailhub \
  && cp target/release/orgtree-mailhub /usr/local/bin/orgtree-mailhub
 
 FROM debian:bookworm-slim

@@ -1,7 +1,7 @@
 //! Two internal cfgs keep the multi-hub gates short:
 //! - `mh_routes`: route presence code (route-test fixtures or the release `multihub` feature)
 //! - `mh_copies`: direct-copy code (copy-test fixtures or the release `multihub` feature)
-//! A compiled-in path still needs the runtime switch (`HUB_MULTIHUB`) to serve anything.
+//! A compiled-in path still asks the runtime switch: `HUB_MULTIHUB=0` turns it off.
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(mh_routes)");
     println!("cargo::rustc-check-cfg=cfg(mh_copies)");

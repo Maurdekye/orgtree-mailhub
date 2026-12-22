@@ -68,8 +68,8 @@ pub struct Config {
     /// 0 turns the stream off (v2.5.0)
     pub stream_max: usize,
     /// `HUB_MULTIHUB`: serve multi-hub delivery (docs/multi-hub-v1.md).
-    /// Off unless set to 1/true; only a build with the `multihub` feature
-    /// can turn it on.
+    /// On unless set to 0/false, in a build with the `multihub` feature (the
+    /// default); a build without it can't turn it on.
     pub multihub: bool,
     /// the stream's timers (`HUB_STREAM_TIMERS_MS` moves them in tests only)
     pub stream_timers: StreamTimers,
@@ -212,8 +212,9 @@ impl Config {
             Some(v) => anyhow::bail!("HUB_SECURE must be 0, 1, false, or true, got {v:?}"),
         };
         let multihub = match get("HUB_MULTIHUB").map(|v| py_strip(v).to_ascii_lowercase()) {
-            None => false,
-            Some(v) if v.is_empty() || matches!(v.as_str(), "0" | "false") => false,
+            None => cfg!(feature = "multihub"),
+            Some(v) if v.is_empty() => cfg!(feature = "multihub"),
+            Some(v) if matches!(v.as_str(), "0" | "false") => false,
             Some(v) if matches!(v.as_str(), "1" | "true") => {
                 if !cfg!(feature = "multihub") {
                     anyhow::bail!("HUB_MULTIHUB=1 needs a hub built with the multihub feature");
