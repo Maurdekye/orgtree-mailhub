@@ -346,3 +346,76 @@ fn a_remembered_device_never_makes_the_hub_it_is_on_now_unnecessary() {
     }
     assert_eq!(plan(&b, &[way("h1", Some(&to)), down("h2", &to), down("h3", &to)], DAY, 20).0, "h1+(h2)+(h3)");
 }
+
+fn open(b: &Book, ways: &[Way<'_>]) -> Option<Leg> {
+    match b.choose(ways, 10, None, &owner('a'), DAY, 1_020) {
+        Choice::One { open, .. } => open,
+        _ => panic!("not one hub"),
+    }
+}
+fn added(b: &Book, ways: &[Way<'_>], tried: &[&str]) -> Vec<(String, usize)> {
+    let legs = b.stand_in(ways, 10, tried, None, &owner('a'), &owner('b'), DAY, 1_030);
+    legs.into_iter().map(|l| (l.hub, l.push.to.len())).collect()
+}
+
+#[test]
+fn a_message_through_one_hub_stays_open_only_where_another_could_take_over() {
+    let r = owner('b');
+    let mut b = Book::default();
+    see(&mut b, "h1", &devices(&[1, 2], false), Some(&browsers(1)));
+    assert!(open(&b, &[way("h1", Some(&r))]).is_none(), "nobody to take over");
+    see(&mut b, "h2", &devices(&[9], false), Some(&browsers(2)));
+    let ways = [way("h1", Some(&r)), way("h2", Some(&r))];
+    assert_eq!(choose(&b, &ways, None), "h1+h2", "another device");
+    see(&mut b, "h2", &devices(&[2], false), Some(&browsers(2)));
+    let leg = open(&b, &ways).expect("h2 reaches one of them");
+    assert_eq!((leg.hub.as_str(), leg.push.to.len(), leg.owed), ("h1", 1, false));
+    let copy = leg.copy("main", "d", ONE, OPEN_LEGS);
+    assert_eq!((&copy["intended_legs"], copy["push_selectors"]["to"][0].as_str()), (&json!(2), Some(token(1).as_str())));
+
+    // no browser list, an old app on both hubs, too small a hub: as before
+    let mut quiet = Book::default();
+    see(&mut quiet, "h1", &devices(&[1], false), None);
+    see(&mut quiet, "h2", &devices(&[1], false), Some(&browsers(2)));
+    assert!(open(&quiet, &ways).is_none());
+    let mut old = Book::default();
+    see(&mut old, "h1", &devices(&[1], true), Some(&browsers(1)));
+    see(&mut old, "h2", &devices(&[1], true), Some(&browsers(2)));
+    assert!(open(&old, &ways).is_none());
+    assert!(open(&b, &[way("h1", Some(&r)), Way { limit: Some(5), ..way("h2", Some(&r)) }]).is_none());
+}
+
+#[test]
+fn the_smallest_set_of_other_hubs_takes_over_and_nobody_is_alerted_twice() {
+    let r = owner('b');
+    let mut b = Book::default();
+    see(&mut b, "h1", &devices(&[1, 2], false), Some(&browsers(1)));
+    see(&mut b, "h2", &devices(&[1], false), Some(&browsers(2)));
+    see(&mut b, "h3", &devices(&[1, 2], false), Some(&browsers(3)));
+    let ways = [way("h1", Some(&r)), way("h2", Some(&r)), way("h3", Some(&r))];
+    // the browser all three know stays with the hub that may have the message
+    assert_eq!(added(&b, &ways, &["h1"]), [("h3".to_owned(), 0)]);
+    // silent, then gone: what it last said still counts
+    b.lost("h1", 1_025);
+    let gone = [Way { usable: false, ..ways[0] }, ways[1], ways[2]];
+    assert_eq!(added(&b, &gone, &["h1"]), [("h3".to_owned(), 0)]);
+    assert_eq!(added(&b, &gone, &["h1", "h3"]), [("h2".to_owned(), 0)], "and again when that one is silent too");
+    assert!(added(&b, &gone, &["h1", "h2", "h3"]).is_empty());
+    // its own retry alerts that browser, with a selector of today
+    see(&mut b, "h1", &devices(&[1, 2], false), Some(&browsers(4)));
+    let push = b.late_push("h1", &[], &owner('a'), &r, DAY, 1_030).unwrap();
+    assert_eq!(push.to, [token(4)]);
+}
+
+#[test]
+fn nobody_takes_over_where_the_message_could_show_twice() {
+    let r = owner('b');
+    let mut b = Book::default();
+    see(&mut b, "h1", &devices(&[1], true), Some(&browsers(1)));
+    see(&mut b, "h2", &devices(&[1], true), Some(&browsers(2)));
+    let ways = [way("h1", Some(&r)), way("h2", Some(&r))];
+    assert!(added(&b, &ways, &["h1"]).is_empty());
+    assert!(added(&b, &ways[1..], &["h1"]).is_empty(), "nothing known of the silent hub");
+    let c = owner('c');
+    assert!(added(&b, &[ways[0], way("h2", Some(&c))], &["h1"]).is_empty(), "somebody else there");
+}
