@@ -332,15 +332,15 @@ impl Book {
         (*epoch == day).then_some(entries)
     }
 
-    /// Each browser to the first of these hubs that knows it. False: one of the first `must`
-    /// hubs doesn't say which browsers it knows.
-    fn alerts(&self, hubs: &[&Target], must: usize, from: &str, to: &str, day: u64, now_ms: u64) -> (Vec<Selectors>, bool) {
+    /// Each browser to the first of these hubs that knows it. False: one of them doesn't say
+    /// which browsers it knows.
+    fn alerts(&self, hubs: &[&Target], from: &str, to: &str, day: u64, now_ms: u64) -> (Vec<Selectors>, bool) {
         let mut claimed = [BTreeSet::new(), BTreeSet::new()];
         let mut complete = true;
-        let legs = hubs.iter().enumerate().map(|(i, t)| {
+        let legs = hubs.iter().map(|t| {
             let mut take = |role: usize, owner: &str| {
                 let known = self.browsers(&t.hub, owner, day, now_ms);
-                complete &= known.is_some() || i >= must;
+                complete &= known.is_some();
                 known.into_iter().flatten().filter(|e| claimed[role].insert(&e.group)).map(|e| e.selector.clone()).collect()
             };
             Selectors { to: take(0, to), from: take(1, from) }
@@ -352,8 +352,9 @@ impl Book {
     /// Choose the hubs of one message from `ways`, in the app's usual order. `size` is the
     /// text and the files together, in bytes; a hub that takes less is left out, and the
     /// devices only it reaches make the choice incomplete. Several are
-    /// chosen only when all name the same recipient, everyone there shows a message once,
-    /// and each browser gets its alert from exactly one of them.
+    /// chosen only when all name the same recipient and everyone there shows a message once.
+    /// Each browser gets its alert from one of them; a hub that hasn't said which browsers it
+    /// knows gives none, and comes after those that have.
     ///
     /// A device that only a hub that is down reached is owed a copy there ([`Leg::owed`]),
     /// as long as a usable hub can take the message now.
@@ -458,7 +459,7 @@ impl Book {
                             && risk.iter().all(|r| !twice(r, &self.safety(w, Some(&t), from_owner, day, now_ms)))
                     })
             };
-            let (push, known) = self.alerts(&[only], 1, from_owner, to, day, now_ms);
+            let (push, known) = self.alerts(&[only], from_owner, to, day, now_ms);
             let open = (known && plan.mode == Mode::Cover && ways.iter().any(other)).then(|| Leg {
                 hub: only.hub.clone(),
                 endpoint: only.endpoint.clone(),
@@ -473,15 +474,13 @@ impl Book {
         if legs.len() < 2 {
             return Choice::Usual;
         }
-        // Unless every browser is known, one could be left without its alert. That counts
-        // only among the hubs that would share the message anyway: a missed alert is better
-        // than a missed message.
-        let must = if plan.selected.len() > 1 { plan.selected.len() } else { 0 };
+        // A hub that hasn't said which browsers it knows alerts none of them: a missed alert is
+        // better than a missed message. It comes after those that have, so that a browser one
+        // of them alerts isn't given to it as well when it says so later (`late_push`).
+        let quiet = |t: &Target| [to, from_owner].iter().any(|o| self.browsers(&t.hub, o, day, now_ms).is_none());
+        legs.sort_by_key(|(t, _, owed)| (*owed, quiet(t)));
         let hubs: Vec<_> = legs.iter().map(|(t, ..)| t).collect();
-        let (push, known) = self.alerts(&hubs, must, from_owner, to, day, now_ms);
-        if !known {
-            return Choice::Usual;
-        }
+        let (push, _) = self.alerts(&hubs, from_owner, to, day, now_ms);
         let leg = |((t, reaches, owed), push): ((Target, usize, bool), Selectors)| Leg {
             hub: t.hub,
             endpoint: t.endpoint,
@@ -595,7 +594,7 @@ pub enum Choice {
     /// message shouldn't wait for this hub if it gives no clear answer ([`Book::stand_in`]).
     /// Settle it like any other once the hub has it.
     One { hub: String, endpoint: String, complete: bool, open: Option<Leg> },
-    /// Send a copy through each, in rank order. Store all of them before sending any.
+    /// Send a copy through each, in this order. Store all of them before sending any.
     /// `complete` as above.
     Several { legs: Vec<Leg>, complete: bool },
 }

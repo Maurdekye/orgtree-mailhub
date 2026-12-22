@@ -222,7 +222,10 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
    device is owed a copy too. The rules against showing a message twice hold for
    remembered devices as well. With no usable hub, wait and plan again. An owed
    copy's `push_selectors` are worked out just before its first attempt; an old
-   browser list never turns the choice back to one hub. An app that restarts
+   or missing browser list never turns the choice back to one hub. A hub that
+   hasn't said which browsers it knows gets its copy with empty lists, and its
+   place in the plan is after the hubs that have, so that no browser is alerted
+   twice when it says so before its first attempt. An app that restarts
    while a hub is down doesn't know who is there until the hub is back (a known
    limit).
 1. Expired, missing or different-day observations contribute no aliases and
