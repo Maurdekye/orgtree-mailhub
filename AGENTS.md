@@ -14,12 +14,12 @@
   Selectors are good for their window and the next. [verified:
   hub/src/receiver_routes/, hub/tests/{device_routes,stream}.rs]
 
-- 2026-12-22: Cargo feature `multihub` (release builds allowed) plus
-  `HUB_MULTIHUB=1` serve multi-hub delivery and advertise its six
-  capabilities. hub/build.rs turns the feature or a test fixture into
+- 2026-12-22: Cargo feature `multihub` (in the default features) serves
+  multi-hub delivery and advertises its six capabilities unless
+  `HUB_MULTIHUB=0` (USER 2026-12-22: on by default). hub/build.rs turns the feature or a test fixture into
   `cfg(mh_routes)` / `cfg(mh_copies)`; every request path also asks
   `Hub::routes_on()` / `copies_on()`. Off behaves as receiver-read and
-  never mints a signer. Default builds are unchanged. A new owner's
+  never mints a signer. A new owner's
   registration refiles the old owner's thread copies as main mail: verified
   evidence with a changed filing reads as plain mail and must not answer
   503 for the recipient's whole page. [verified: hub/tests/multihub_switch.rs,

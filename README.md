@@ -336,6 +336,10 @@ model](#trust-model--read-this-before-hosting).
 
 - **The hub sees every message in plaintext.** It is a self-hosted trust
   decision: run it yourself, on a box you control, on a **closed network**.
+- **A message can go through more than one hub.** Multi-hub delivery (v2.12.0)
+  is on by default. When two people share a private hub and a public one, their
+  messages can go through both, and the public hub's operator can see them.
+  `HUB_MULTIHUB=0` turns it off on a hub you run.
 - **Joining is open by design** (user ruling): by default (`HUB_SECURE=0`), any
   instance that can reach the hub registers and is listed immediately.
   Reachability is the authorization — so do not expose an unsecured hub outside
