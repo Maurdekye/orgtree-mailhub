@@ -171,6 +171,8 @@ impl View {
             .as_u64()
             .ok_or_else(|| json!({"error":"invalid_route"}))?;
         let mut rows = Vec::new();
+        // Selectors of this window stay good for all of the next (`targets`),
+        // so a row lives its full time whenever it is handed out.
         let slot = h.routes.now();
         for (slug, peer) in &self.0 {
             let scope = Scope::new(&peer.owner, &s.owner, epoch, now)
@@ -209,7 +211,7 @@ impl View {
                     .into_iter()
                     .map(|(group, selector)| json!({"group":group,"selector":selector}))
                     .collect();
-                rows.push(json!({"address":slug,"owner":peer.owner,"entries":entries,"ttl_ms":LIVE-slot%LIVE}));
+                rows.push(json!({"address":slug,"owner":peer.owner,"entries":entries,"ttl_ms":LIVE}));
                 continue;
             }
             if peer.overflow && matches!(visibility, Visibility::Visible) {
@@ -291,10 +293,11 @@ impl Table {
                     let Some(group) = scope.browser_group(key) else {
                         continue;
                     };
-                    let handle =
-                        scope.selector(&self.secret, &h.hub_id, &group, registration, window);
-                    if requested.contains(handle.as_str()) {
-                        matches.insert(registration);
+                    for at in [Some(window), window.checked_sub(LIVE)].into_iter().flatten() {
+                        let handle = scope.selector(&self.secret, &h.hub_id, &group, registration, at);
+                        if requested.contains(handle.as_str()) {
+                            matches.insert(registration);
+                        }
                     }
                 }
             }

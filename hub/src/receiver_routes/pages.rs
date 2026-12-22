@@ -6,6 +6,8 @@ use super::*;
 pub(super) struct Snapshot {
     pub rev: String,
     pub ttl: u64,
+    /// When a caller handed this page loses its first row, on the table's clock.
+    due: Option<u64>,
     epoch: u64,
     rows: Vec<Value>,
     key: [u8; 32],
@@ -51,9 +53,38 @@ impl Snapshot {
         Self {
             rev,
             ttl,
+            due: None,
             epoch,
             rows,
             key,
+        }
+    }
+    /// A caller counts each `ttl_ms` from when it sent its request, so that is
+    /// what they must count from: `asked` is when the request got here. Never
+    /// longer than the evidence itself lasts from now.
+    pub fn since(mut self, asked: u64, now: u64) -> Self {
+        let waited = now.saturating_sub(asked);
+        let longer = |v: &mut Value| {
+            if let Some(ttl) = v["ttl_ms"].as_u64() {
+                v["ttl_ms"] = json!(ttl.saturating_add(waited).min(LIVE));
+            }
+        };
+        for row in &mut self.rows {
+            longer(row);
+            for d in row.get_mut("devices").and_then(Value::as_array_mut).into_iter().flatten() {
+                longer(d);
+            }
+        }
+        self.ttl = self.ttl.saturating_add(waited).min(LIVE);
+        self.due = Some(asked + self.ttl);
+        self
+    }
+    /// The revision a caller sends back, and when what it was told then ends.
+    /// The deadline rides in the opaque string, so the hub keeps no list.
+    pub fn told(rev: &str) -> (&str, Option<u64>) {
+        match rev.split_once('.') {
+            Some((rev, due)) => (rev, u64::from_str_radix(due, 16).ok()),
+            None => (rev, None),
         }
     }
     fn cursor(&self, offset: usize) -> String {
@@ -84,9 +115,15 @@ impl Snapshot {
             }
             _ => return bad(),
         };
-        // Reset pages also work for renewals, with every TTL recomputed.
+        // Reset pages also work for renewals, with every TTL recomputed. The
+        // pages of one long answer share the plain revision: they are fetched
+        // at different times and must still match.
+        let whole = match self.due {
+            Some(due) if start == 0 => format!("{}.{due:x}", self.rev),
+            _ => self.rev.clone(),
+        };
         let mut page =
-            json!({"epoch":self.epoch,"rev":self.rev,"reset":true,"next":null,"peers":[]});
+            json!({"epoch":self.epoch,"rev":whole,"reset":true,"next":null,"peers":[]});
         let mut bytes = serde_json::to_vec(&page).unwrap().len();
         for (i, row) in self.rows.iter().enumerate().skip(start) {
             let cost = serde_json::to_vec(row).unwrap().len() + usize::from(i != start);
@@ -96,6 +133,7 @@ impl Snapshot {
                     return json!({"error":"overflow"});
                 }
                 page["next"] = json!(self.cursor(i));
+                page["rev"] = json!(self.rev);
                 break;
             }
             page["peers"].as_array_mut().unwrap().push(row.clone());
@@ -107,6 +145,23 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rows_count_from_the_request_and_the_revision_carries_their_end() {
+        let row = |ttl: u64| json!({"address":"a","owner":"o","devices":[{"alias":"x","ttl_ms":ttl}],"ttl_ms":ttl});
+        let page = |ttl, asked, now| Snapshot::new([1; 32], "h", "v", 5, vec![row(ttl)]).since(asked, now).page(&json!({}), 2048);
+        // asked at 1000, answered at 21000 with 30 s of evidence left: it ends at 51000
+        let v = page(30_000, 1_000, 21_000);
+        assert_eq!((&v["peers"][0]["ttl_ms"], &v["peers"][0]["devices"][0]["ttl_ms"]), (&json!(50_000), &json!(50_000)));
+        let rev = v["rev"].as_str().unwrap();
+        assert!(rev.len() <= 64);
+        assert_eq!(Snapshot::told(rev).1, Some(51_000));
+        // never past the most a row may live
+        assert_eq!(page(80_000, 0, 25_000)["peers"][0]["ttl_ms"], LIVE);
+        // the deadline is no change of content, and a plain revision still reads
+        let same = page(70_000, 5_000, 5_000);
+        assert_eq!(Snapshot::told(rev).0, Snapshot::told(same["rev"].as_str().unwrap()).0);
+        assert_eq!(Snapshot::told("abc"), ("abc", None));
+    }
     #[test]
     fn bounded_cursors_and_no_splicing() {
         let rows:Vec<_>=(0..500).map(|n|json!({"address":format!("addr{n}"),"owner":format!("{n:064x}"),"devices":[],"ttl_ms":4000,"legacy_present":false,"all_duplicate_safe":true})).collect();
