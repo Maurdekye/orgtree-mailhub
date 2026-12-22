@@ -1,4 +1,4 @@
-//! Run with default features and with receiver-read alone. Prepare retained
+//! Run with default features (multi-hub delivery off) and with receiver-read alone. Prepare retained
 //! evidence directly in a disposable DB, never through a product send path.
 #![cfg(not(feature = "copy-test"))]
 mod support;
@@ -12,6 +12,8 @@ use std::sync::Arc;
 use support::{feeds::*, *};
 
 const READ: bool = cfg!(feature = "receiver-read");
+// A hub whose operator turned multi-hub delivery off.
+const OFF: &[(&str, &str)] = &[("HUB_MULTIHUB", "0")];
 const GET: &str = "/api/messages/stored/routes";
 const UNREAD: &str = "/api/unread-membership";
 
@@ -30,7 +32,7 @@ fn owner(a: &Id) -> String {
 
 #[tokio::test]
 async fn legacy_works_and_no_route_writes_or_advertisements() {
-    let (_pg, url, h) = feed_hub("readgate", &[]).await;
+    let (_pg, url, h) = feed_hub("readgate", OFF).await;
     let a = register(&h, "sender").await;
     let b = register(&h, "reader").await;
     let health = Call::new("GET", "/healthz").send(&h).await.json();
@@ -113,7 +115,7 @@ async fn legacy_works_and_no_route_writes_or_advertisements() {
 
 #[tokio::test]
 async fn retained_public_history_and_local_facts_are_owner_bound() {
-    let (_pg, url, h) = feed_hub("readowner", &[]).await;
+    let (_pg, url, h) = feed_hub("readowner", OFF).await;
     let a = register(&h, "alice").await;
     let b = register(&h, "bob").await;
     let from = owner(&a);
@@ -176,7 +178,7 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
     )
     .await
     .unwrap();
-    let h = hub(&url, &data, &[]).await;
+    let h = hub(&url, &data, OFF).await;
     let health = Call::new("GET", "/healthz").send(&h).await.json();
     let get = |who: &Id| Call::new("GET", GET).auth(pair(&who.0, &who.1));
     let page = get(&b).send(&h).await;
@@ -383,7 +385,7 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
         0
     );
     drop(h);
-    let secure = hub(&url, &data, &[("HUB_SECURE", "1")]).await;
+    let secure = hub(&url, &data, &[("HUB_SECURE", "1"), ("HUB_MULTIHUB", "0")]).await;
     let redacted = Call::new("GET", "/healthz").send(&secure).await.json();
     assert_eq!(redacted["secure"], true);
     assert!(redacted.get("route_key").is_none() && redacted.get("route_keys").is_none());
@@ -405,7 +407,7 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
 #[cfg(feature = "receiver-read")]
 #[tokio::test]
 async fn retained_ids_obey_send_guards_but_legacy_retries_survive() {
-    let (_pg, url, h) = feed_hub("readguards", &[]).await;
+    let (_pg, url, h) = feed_hub("readguards", OFF).await;
     let a = register(&h, "sender").await;
     let b = register_kind(&h, "recipient", "org").await;
     let send = |id: &str, part: Value| {
@@ -466,7 +468,7 @@ async fn retained_ids_obey_send_guards_but_legacy_retries_survive() {
 #[cfg(feature = "receiver-read")]
 #[tokio::test]
 async fn withheld_poll_and_previews_do_not_publish_or_stamp_damaged_rows() {
-    let (_pg, url, h) = feed_hub("readhold", &[]).await;
+    let (_pg, url, h) = feed_hub("readhold", OFF).await;
     let a = register(&h, "writer").await;
     let b = register(&h, "reader").await;
     let c = sql_client(&url).await;
@@ -518,7 +520,7 @@ async fn withheld_poll_and_previews_do_not_publish_or_stamp_damaged_rows() {
 #[cfg(feature = "receiver-read")]
 #[tokio::test]
 async fn remaining_reservations_are_not_legacy_mail_or_unread_ids() {
-    let (_pg, url, h) = feed_hub("readtrace", &[]).await;
+    let (_pg, url, h) = feed_hub("readtrace", OFF).await;
     let a = register(&h, "writer").await;
     let b = register(&h, "reader").await;
     let c = sql_client(&url).await;

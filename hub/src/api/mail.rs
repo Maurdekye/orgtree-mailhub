@@ -1602,9 +1602,11 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         }
     }
     if let Some(LongBody { uploaded: true, part, .. }) = &long {
-        if !rows.iter().any(|r| r.get::<_, &str>(0) == part && r.get::<_, &str>(3) == frm
-            && r.get::<_, Option<&str>>(4).is_none_or(|v| v.is_empty() || v == mid)) {
+        let Some(r) = rows.iter().find(|r| r.get::<_, &str>(0) == part && r.get::<_, &str>(3) == frm) else {
             return refuse(StatusCode::UNPROCESSABLE_ENTITY, "unavailable body_part");
+        };
+        if r.get::<_, Option<&str>>(4).is_some_and(|v| !v.is_empty() && v != mid) {
+            return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("body_part {} already bound", py_repr_str(part)));
         }
     }
     let found: std::collections::HashMap<String, &tokio_postgres::Row> = rows.iter().map(|r| (r.get::<_, String>(0), r)).collect();
