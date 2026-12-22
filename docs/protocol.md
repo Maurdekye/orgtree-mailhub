@@ -25,7 +25,7 @@ Returns hub metadata, limits, clock timestamp (`now` in Unix ms), and advertised
   "max_message_bytes": 1073741824,
   "max_threads_per_pair": 500,
   "max_feed_history": 256,
-  "version": "2.12.0-alpha.4",
+  "version": "2.12.0",
   "now": 1765000000000,
   "features": [
     "person", "profile", "profile_pictures", "reply_to", "sync", "devices",
@@ -42,6 +42,7 @@ Returns hub metadata, limits, clock timestamp (`now` in Unix ms), and advertised
 ```
 
 - `stream` is omitted when `HUB_STREAM_MAX=0`.
+- With multi-hub delivery on (the default since 2.12.0; `HUB_MULTIHUB=0` turns it off), a hub also reports `device_routes_v1`, `message_copies_v1`, `route_facts_v1`, `push_ids_v1`, `retained_copy_reads_v1` and `unread_membership_v1` ([multi-hub-v1.md](multi-hub-v1.md)).
 - `max_feed_history` (2.11.0, with `feeds`): the most posts one feed answer returns (`HUB_MAX_FEED_HISTORY`, default 256).
 - `door` and `translation` are included on the main port only (never on the public door).
 - Clients estimate clock offset as `hub.now - (asked_ms + answered_ms) / 2`.

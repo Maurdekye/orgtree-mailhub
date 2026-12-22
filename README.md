@@ -380,7 +380,7 @@ The published repository tag pins a specific version of the crate.
 
 ```toml
 [dependencies]
-mailhub-client = { package = "orgtree-mailhub-client", git = "https://github.com/Maurdekye/orgtree-mailhub", tag = "v2.11.0" }
+mailhub-client = { package = "orgtree-mailhub-client", git = "https://github.com/Maurdekye/orgtree-mailhub", tag = "v2.12.0" }
 tokio = { version = "1", features = ["rt", "macros"] }
 ```
 
