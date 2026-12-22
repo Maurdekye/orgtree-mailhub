@@ -134,7 +134,7 @@ fn never_several_when_someone_could_see_the_message_twice() {
     let mut b = Book::default();
     see(&mut b, "h1", &devices(&[1], false), Some(&browsers(11)));
     see(&mut b, "h2", &devices(&[2], false), None);
-    assert_eq!(choose(&b, &[way("h1", Some(&to)), way("h2", Some(&to))], None), "usual", "browsers of one hub unknown");
+    assert_eq!(choose(&b, &[way("h1", Some(&to)), way("h2", Some(&to))], None), "h1+h2", "browsers of one hub unknown");
     assert_eq!(choose(&b, &[way("h1", Some(&to)), way("h2", Some(&other))], None), "usual", "another owner on one hub");
     assert_eq!(choose(&b, &[way("h1", Some(&to)), way("old", None)], None), "h1 true", "a hub without copies adds nothing");
     assert_eq!(choose(&b, &[way("h3", Some(&to))], None), "usual", "nothing seen there yet");
@@ -142,6 +142,31 @@ fn never_several_when_someone_could_see_the_message_twice() {
     assert_eq!(choose(&b, &[way("h1", Some(&to))], None), "usual");
 }
 
+#[test]
+fn a_hub_that_has_not_said_which_browsers_it_alerts_still_gets_its_copy() {
+    let (to, from) = (owner('b'), owner('a'));
+    let ways = [way("h1", Some(&to)), way("h2", Some(&to))];
+    let mut b = Book::default();
+    see(&mut b, "h1", &devices(&[1], false), None);
+    see(&mut b, "h2", &devices(&[2], false), Some(&browsers(12)));
+    // h2 is first, so the browser it alerts isn't given to h1 too, should h1 name it in time
+    let Choice::Several { legs, complete } = b.choose(&ways, 10, None, &from, DAY, 1_020) else { panic!("one hub's devices would miss it") };
+    assert!(complete);
+    assert_eq!(legs.iter().map(|l| (l.hub.as_str(), l.push.to.len())).collect::<Vec<_>>(), [("h2", 1), ("h1", 0)]);
+    assert!(b.late_push("h1", &["h2"], &from, &to, DAY, 1_020).is_none(), "still unknown: it keeps the empty list");
+    let mut both = browsers(11);
+    both["peers"][0]["entries"].as_array_mut().unwrap().push(json!({"group": token(201), "selector": token(21)}));
+    see(&mut b, "h1", &devices(&[1], false), Some(&both));
+    assert_eq!(b.late_push("h1", &["h2"], &from, &to, DAY, 1_020).unwrap().to, [token(21)], "only the browser h2 doesn't alert");
+    assert_eq!(b.late_push("h2", &[], &from, &to, DAY, 1_020).unwrap().to, [token(12)]);
+    // POSITIVE CONTROL: with both known, the usual order
+    assert_eq!(choose(&b, &ways, None), "h1+h2");
+    // neither has said so
+    let mut b = Book::default();
+    see(&mut b, "h1", &devices(&[1], false), None);
+    see(&mut b, "h2", &devices(&[2], false), None);
+    assert_eq!(choose(&b, &ways, None), "h1+h2");
+}
 #[test]
 fn the_list_of_holders_is_final_once_nothing_is_open() {
     let fact = |h: &str, at: u8| json!({"hub_id": h, "accepted_at": at});
