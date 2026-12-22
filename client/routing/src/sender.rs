@@ -90,7 +90,7 @@ struct There {
     /// the account's devices that aren't open here. They may have left this hub for good, so
     /// they too only add a copy.
     closed: BTreeSet<String>,
-    /// an old app is among them: it has no name here, and shows a message from two hubs twice
+    /// some have no name here: an old app, or a device not seen since the hub was updated
     closed_legacy: bool,
 }
 
@@ -361,8 +361,8 @@ impl Book {
     /// A device that isn't open on any chosen hub gets a copy on every hub that names it as
     /// closed: nobody can say through which it will be back. Those hubs come after the others
     /// and count no device in [`Leg::reaches`]. An old app that is closed may then show the
-    /// message twice, which is better than another device missing it. For its own sake a hub
-    /// gets a copy only when no chosen hub has an old app.
+    /// message twice, which is better than another device missing it. A hub that can't name a
+    /// closed device always gets a copy.
     pub fn choose(
         &self,
         ways: &[Way<'_>],
@@ -416,12 +416,11 @@ impl Book {
         let mut legs: Vec<(Target, usize, bool)> = plan.selected.iter().map(|t| (t.clone(), devices(&t.hub), false)).collect();
         let mut covered: BTreeSet<&str> = BTreeSet::new();
         let mut risk: Vec<Safety> = Vec::new();
-        let (mut old_app, mut names_closed) = (false, false);
+        let mut names_closed = false;
         for r in routes.iter().filter(|r| plan.selected.iter().any(|t| t.hub == r.hub)) {
             covered.extend(r.snapshot.iter().flat_map(|s| s.devices.iter().map(String::as_str)));
             risk.push(r.safety);
             if let Some(t) = ways.iter().find(|w| w.hub == r.hub).and_then(|w| self.there(w, to, day, now_ms)) {
-                old_app |= t.unsafe_live || t.closed_legacy;
                 names_closed |= t.closed_legacy || !t.closed.is_empty();
             }
         }
@@ -436,7 +435,7 @@ impl Book {
             .collect();
         for (w, there) in &old {
             let missed = |devices: &BTreeSet<String>| devices.iter().any(|d| !covered.contains(d.as_str()));
-            let needed = there.unmatched || missed(&there.old) || missed(&there.closed) || there.closed_legacy && !old_app;
+            let needed = there.unmatched || missed(&there.old) || missed(&there.closed) || there.closed_legacy;
             if (!w.usable && !taken.insert(w.hub)) || !needed {
                 continue;
             }
@@ -446,7 +445,6 @@ impl Book {
                 continue;
             }
             risk.push(s);
-            old_app |= there.unsafe_live || there.closed_legacy;
             legs.push((Target { hub: w.hub.into(), endpoint: w.endpoint.into() }, there.live.len() + there.old.len(), !w.usable));
         }
         if let ([(only, reaches, _)], true) = (legs.as_slice(), plan.mode != Mode::Store || names_closed) {
