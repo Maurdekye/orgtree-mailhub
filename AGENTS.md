@@ -138,6 +138,14 @@
   [decided: @coordinator-opus 2026-12-22; verified: hub/src/api/copies.rs
   `written_before`, hub/tests/copy_acceptance.rs, client/tests/thread_places.rs]
 
+- 2026-12-22: Files in copies, client side (docs/multi-hub-v1.md section 4).
+  Sign and upload a file under `routing::wire::file_name(name)`: `py_basename`
+  follows the HUB's platform, so `a\b.txt` or `c:x.txt` would be stored under
+  two names and the second hub would refuse the copy. `Book::choose` takes the
+  message's size and leaves out hubs whose `max_message_bytes` is smaller;
+  their devices make the choice `complete: false`. [verified:
+  hub/src/wire.rs `py_basename`, client/routing/tests/{sender,wire}.rs]
+
 - 2026-12-20: Optional direct routing v1, docs/multi-hub-v1.md.
   client/routing is a pure planner, re-exported by the client. Give it one authorized,
   epoch-consistent view and revalidate before dispatch. A pending search

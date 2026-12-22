@@ -349,6 +349,10 @@ and lowercase `sha256` alongside `id` and `bytes`. Hash and display the exact
 stored name after the existing platform basename, 255-character prefix,
 empty-name fallback and database text normalization. Stage the same safe
 basename on all hubs and refuse to combine divergent normalized descriptors.
+A hub on Windows and one on Linux cut a path or drive off differently, so
+upload under a name both store unchanged: `routing::wire::file_name`. Text and
+files together must fit a hub's `max_message_bytes`. Leave a smaller hub out
+before planning, and report the devices only it reaches as uncovered.
 Bind handles to their owner. Verify all contents before acceptance, using
 actual bytes for any missing legacy hashes. Under the existing send locks
 verify current owners, thread incarnation and all admission checks. A retry

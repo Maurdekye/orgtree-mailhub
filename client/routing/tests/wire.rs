@@ -1,4 +1,4 @@
-use orgtree_mailhub_routing::wire::{canonical, parse_unique, sha256, Content, FileDigest};
+use orgtree_mailhub_routing::wire::{canonical, file_name, parse_unique, sha256, Content, FileDigest};
 use serde_json::{json, Value};
 
 #[test]
@@ -132,4 +132,26 @@ fn canonical_limits_and_sorting() {
         canonical(&json!({"z":-9007199254740991_i64,"a":9007199254740991_u64})).unwrap(),
         br#"{"a":9007199254740991,"z":-9007199254740991}"#
     );
+}
+
+#[test]
+fn a_file_name_is_stored_unchanged_on_every_hub() {
+    let long = "ö".repeat(300);
+    for (given, want) in [
+        ("report.pdf", "report.pdf"),
+        (" two words.txt ", "two words.txt"),
+        ("a/b\\c.txt", "c.txt"),
+        ("C:\\tmp\\x.txt", "x.txt"),
+        ("c:d: e.txt", "e.txt"),
+        ("12:30.txt", "12:30.txt"),
+        ("a\0b.txt", "ab.txt"),
+        ("dir/", "file"),
+        ("", "file"),
+        (".", "."),
+        (long.as_str(), &long[..510]),
+    ] {
+        let name = file_name(given);
+        assert_eq!(name, want, "{given:?}");
+        assert_eq!(file_name(&name), name, "settled at once");
+    }
 }

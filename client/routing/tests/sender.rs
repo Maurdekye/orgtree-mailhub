@@ -36,13 +36,19 @@ fn see(b: &mut Book, hub: &str, routes: &Value, push: Option<&Value>) {
     assert!(!b.heard(&asked, Some(routes), push, 1_010));
 }
 fn way<'a>(hub: &'a str, to: Option<&'a str>) -> Way<'a> {
-    Way { hub, endpoint: hub, quoted: false, recent: false, to_owner: to }
+    Way { hub, endpoint: hub, quoted: false, recent: false, to_owner: to, limit: Some(1000) }
 }
 fn choose(b: &Book, ways: &[Way<'_>], priority: Option<&str>) -> String {
-    match b.choose(ways, priority, &owner('a'), DAY, 1_020) {
+    choose_sized(b, ways, 10, priority)
+}
+fn choose_sized(b: &Book, ways: &[Way<'_>], size: u64, priority: Option<&str>) -> String {
+    match b.choose(ways, size, priority, &owner('a'), DAY, 1_020) {
         Choice::Usual => "usual".into(),
         Choice::One { hub, complete, .. } => format!("{hub} {complete}"),
-        Choice::Several(l) => l.iter().map(|l| l.hub.as_str()).collect::<Vec<_>>().join("+"),
+        Choice::Several { legs, complete } => {
+            let hubs = legs.iter().map(|l| l.hub.as_str()).collect::<Vec<_>>().join("+");
+            if complete { hubs } else { format!("{hubs} false") }
+        }
     }
 }
 
@@ -87,7 +93,7 @@ fn one_hub_when_it_reaches_everyone_several_when_none_does() {
     see(&mut b, "h1", &devices(&[1], false), Some(&browsers(11)));
     see(&mut b, "h2", &devices(&[2], false), Some(&browsers(12)));
     assert_eq!(choose(&b, &ways, None), "h2+h1");
-    let Choice::Several(legs) = b.choose(&ways, None, &owner('a'), DAY, 1_020) else { panic!() };
+    let Choice::Several { legs, .. } = b.choose(&ways, 10, None, &owner('a'), DAY, 1_020) else { panic!() };
     assert_eq!(legs[0].push.to, [token(12)], "the browser on both hubs is alerted by the first");
     assert!(legs[1].push.to.is_empty() && legs[1].push.from.is_empty());
     assert_eq!(
@@ -95,6 +101,26 @@ fn one_hub_when_it_reaches_everyone_several_when_none_does() {
         json!({"v": 1, "from_owner": owner('a'), "to_owner": to, "conversation": "main", "content_digest": "d",
             "generation": "1", "intended_legs": 2, "push_selectors": {"to": [], "from": []}})
     );
+}
+
+#[test]
+fn a_hub_too_small_for_the_message_is_left_out_and_its_devices_are_missed() {
+    let to = owner('b');
+    let mut b = Book::default();
+    see(&mut b, "big", &devices(&[1, 2], false), Some(&browsers(11)));
+    see(&mut b, "small", &devices(&[2, 3], false), Some(&browsers(12)));
+    see(&mut b, "other", &devices(&[4], false), Some(&browsers(13)));
+    let at = |hub, limit| Way { limit, ..way(hub, Some(&to)) };
+    let ways = [at("big", Some(1000)), at("small", Some(100))];
+    assert_eq!(choose_sized(&b, &ways, 100, None), "big+small", "exactly the limit fits");
+    assert_eq!(choose_sized(&b, &ways, 101, None), "big false");
+    assert_eq!(choose_sized(&b, &ways, 101, Some("small")), "big false", "not even as the priority hub");
+    assert_eq!(choose_sized(&b, &ways, 1001, None), "usual", "too big for every hub");
+    let ways = [at("big", Some(1000)), at("small", Some(0)), at("other", None)];
+    assert_eq!(choose_sized(&b, &ways, 101, None), "big+other false", "one full, one with the old limit");
+    assert_eq!(choose_sized(&b, &ways, 26 << 20, None), "usual");
+    let Choice::Several { legs, .. } = b.choose(&ways, 101, None, &owner('a'), DAY, 1_020) else { panic!() };
+    assert_eq!(legs.iter().map(|l| l.reaches).collect::<Vec<_>>(), [2, 1]);
 }
 
 #[test]
