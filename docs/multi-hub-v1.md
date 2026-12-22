@@ -209,7 +209,7 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
 4. When no compatible constrained cover exists, use `limited`. Prefer one
    hub covering all of R, then a priority reaching any of R, then the first
    ranked route reaching any. Disclose the limitation. Never add this fallback
-   to a send already in flight.
+   to a send already in flight (a stand-in, section 4, is another matter).
 5. Use a frozen generation in a worker. Slice at most 50,000 search nodes
    per step. After 1,000,000 without proof retain the queued intention,
    expose `solver_capped` and continue at lower priority. No greedy dispatch.
@@ -257,6 +257,30 @@ The conversation string binds the name, **not** the incarnation. Before
 associating copies or replaying a reference, map (hub UUID, owner pair,
 thread_ref) through the local holder catalog. If the reference is not in it,
 defer reconciliation until the hub has named that thread.
+
+### One hub is enough, and goes silent
+
+An ordinary message, or a copy with `intended_legs` 1, can only wait for its hub:
+a hub that took it has closed the plan. So when one hub is enough but another
+known one could take over, send it as a copy with `intended_legs` **2** and
+explicit `push_selectors`: this hub, and room for one more.
+
+* When the hub accepts, settle with that one fact. Nothing else is different.
+* When it gives no clear answer (the request failed, or 10 seconds have passed
+  since it was asked to take the message), add the smallest set of other hubs that
+  reaches the recipient. Same ID, digest and generation. Each gives the number of
+  hubs so far as its `intended_legs`. The silent hub keeps its obligation and its
+  own number, and is asked again.
+* Adding hubs and settling exclude each other. In one transaction: add only while
+  no hub has accepted, and settle only while no leg is open. Store added legs
+  before sending them. A hub cannot notice a mistake here.
+* Never do this when a live session of either party on both hubs can't drop
+  duplicates, or the first hub's browsers aren't known. Send an ordinary message
+  and wait, as before.
+* The first hub keeps the browsers it was given. An added hub alerts only those
+  that no earlier one knows, so a closed browser may be alerted late but never twice.
+* A definite refusal such as `owner_changed` ends the leg. When every leg was
+  refused, read the recipient's owner again and send the message as an ordinary one.
 
 ### One thread on several hubs
 
@@ -315,6 +339,10 @@ the answer and drop the obligation.
 
 `intended_legs` is the positive number of planned destinations,
 including prior attempts in the plan. Never shrink it to one on retry.
+A hub compares it, `generation`, the digest and `thread_ref` only with its own
+copy, and refuses a retry where one changed. `push_selectors` and `age_ms` may
+change: until the hub has the message its latest attempt counts, after that
+neither is read.
 Stage the body and files independently on each hub. Use the same logical
 reply ID and immutable quote metadata. Local reply resolution is optional.
 Neither upload nor selection proves acceptance.
@@ -394,10 +422,9 @@ still bind, including empty suppression on a recovery leg. Null is invalid.
 A recorded assignment always wins over a retry.
 A stale or invalid selector suppresses its own assignment without rejecting
 mail. Check viewer, owner, registration generation and hub on acceptance.
-Never transfer assignments on ambiguous failure. Only definite non-acceptance
-with current matching group evidence permits reassignment. Retry unchanged
-or omit expired selectors after acceptance under the saved assignment.
-Ordinary single-route sends keep local push behavior.
+Work selectors out again at every attempt, for the browsers no earlier hub of the
+plan knows; a selector is good for minutes. Never transfer assignments on ambiguous failure. Only definite non-acceptance
+with current matching group evidence permits reassignment. Ordinary single-route sends keep local push behavior.
 
 Persist eligibility and suppression by ID, party and registration generation.
 Apply before enqueue and before LIMIT in every backlog, reaction, retry and
