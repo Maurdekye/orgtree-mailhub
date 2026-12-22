@@ -15,7 +15,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use mailhub::{db, Hub};
 use orgtree_mailhub_routing::{
     observations::{assign_browser_push, Assignments, Browser, Observations, Receiver},
-    wire::{canonical, sha256, Content},
+    wire::{canonical, sha256, Content, FileDigest},
     Mode, Plan, Planner, Progress, Rank, Route, Safety,
 };
 use serde_json::{json, Value};
@@ -413,4 +413,104 @@ async fn read_and_unsend_agree_across_two_hubs_that_share_no_installation() {
     for (device, _, reach) in [DESK, PHONE] {
         assert!(w.copies(&w.b, device, &reach, "gone").await.iter().all(|m| m["body"] != "third"), "{device}");
     }
+}
+
+/// Upload to one hub, in pieces as an app does; that hub's own handle.
+async fn stage(h: &Arc<Hub>, who: &Id, name: &str, data: &[u8]) -> Value {
+    let open = post(h, who, "/api/uploads", json!({"name":name,"bytes":data.len(),"sha256":sha256(data)})).await;
+    let id = open["id"].as_str().unwrap().to_owned();
+    let mut done = open.clone();
+    for (n, piece) in data.chunks(100_000).enumerate() {
+        let path = format!("/api/uploads/{id}?offset={}", n * 100_000);
+        let r = Call::new("PATCH", &path).auth(pair(&who.0, &who.1)).content(piece.to_vec()).send(h).await;
+        assert_eq!(r.code(), 200, "{}", r.text());
+        done = r.json();
+    }
+    assert_eq!((&done["complete"], &done["sha256"]), (&json!(true), &json!(sha256(data))));
+    done
+}
+
+async fn fetch(h: &Arc<Hub>, who: &Id, path: &str) -> Resp {
+    Call::new("GET", path).auth(pair(&who.0, &who.1)).send(h).await
+}
+
+#[tokio::test]
+async fn a_file_and_a_long_text_are_whole_on_every_hub_and_go_with_the_unsend() {
+    let w = World::new("mhfile").await;
+    let (on, _, alerts) = w.plan(Some(0), [true; 3]).await;
+    assert_eq!(on, [0, 1]);
+    let alerts = alerts.unwrap();
+    let photo: Vec<u8> = (0..250_000u32).map(|n| (n * 7 % 251) as u8).collect();
+    let text = "long \u{e9} ".repeat(9_000);
+    assert!(text.len() > 64 * 1024);
+    let send = |id: &'static str, i: usize, file: String, body: String| {
+        let digest = Content {
+            from_owner: &w.from,
+            to_owner: &w.to,
+            conversation: "main",
+            id,
+            kind: None,
+            sent_at: SENT,
+            thread_id: None,
+            reply_to: None,
+            meta: &Value::Null,
+            body_sha256: &sha256(text.as_bytes()),
+            files: &[FileDigest { name: "photo.bin", bytes: photo.len() as u64, sha256: &sha256(&photo) }],
+        }
+        .digest()
+        .unwrap();
+        json!({"id":id,"to":w.b.0,"sent_at":SENT,"body":"","body_part":body,"attachments":[file],"copy":{
+            "v":1,"conversation":"main","from_owner":w.from,"to_owner":w.to,"generation":"1",
+            "intended_legs":2,"content_digest":digest,"push_selectors":alerts.legs[w.id(i)]}})
+    };
+    let handle = |v: &Value| v["id"].as_str().unwrap().to_owned();
+    let mut sent = vec![];
+    let mut handles = vec![];
+    for &i in &on {
+        let (file, body) = (stage(&w.hubs[i], &w.a, "photo.bin", &photo).await, stage(&w.hubs[i], &w.a, "body.txt", text.as_bytes()).await);
+        let v = send("file", i, handle(&file), handle(&body));
+        let first = post(&w.hubs[i], &w.a, "/api/send", v.clone()).await;
+        let again = post(&w.hubs[i], &w.a, "/api/send", v).await;
+        assert_eq!((&again["duplicate"], &again["route_facts"]), (&json!(true), &first["route_facts"]));
+        w.verify(i, "file", &first).await;
+        handles.push([handle(&file), handle(&body)]);
+        sent.push(first);
+    }
+    assert_eq!(sent[0]["content_digest"], sent[1]["content_digest"]);
+    w.settle("file", &on, &sent).await;
+    assert_eq!(w.alerts().await, [(0, "desk".to_owned()), (1, "phone".to_owned())]);
+
+    // one message, one file, and each hub alone can hand over all of it
+    let desk = w.copies(&w.b, "desk", &DESK.2, "file").await;
+    assert_eq!(desk.len(), 2);
+    merged(&desk);
+    for (k, &i) in on.iter().enumerate() {
+        let f = &desk[k]["attachments"];
+        assert_eq!(f, &json!([{"id":handles[k][0],"name":"photo.bin","bytes":photo.len(),"sha256":sha256(&photo)}]));
+        assert_eq!(desk[k]["body_bytes"], text.len());
+        let got = fetch(&w.hubs[i], &w.b, &format!("/api/attachments/{}", handles[k][0])).await;
+        assert_eq!((got.code(), sha256(&got.body)), (200, sha256(&photo)), "hub {i}");
+        let got = fetch(&w.hubs[i], &w.b, "/api/messages/file/body").await;
+        assert_eq!((got.code(), got.text() == text), (200, true), "hub {i}");
+    }
+    // a handle is one hub's own
+    assert_eq!(fetch(&w.hubs[1], &w.b, &format!("/api/attachments/{}", handles[0][0])).await.code(), 404);
+
+    for (k, &i) in on.iter().enumerate() {
+        assert_eq!(w.cancel(i, "file").await.json()["cancelled"], true);
+        for id in &handles[k] {
+            assert!(!w.hubs[i].cfg.data_dir.join("blobs").join(id).exists(), "hub {i} keeps {id}");
+        }
+    }
+
+    // one hub lost its bytes before the send: refused there, accepted on the other
+    let mut codes = vec![];
+    for &i in &on {
+        let (file, body) = (handle(&stage(&w.hubs[i], &w.a, "photo.bin", &photo).await), handle(&stage(&w.hubs[i], &w.a, "body.txt", text.as_bytes()).await));
+        if i == 0 {
+            std::fs::remove_file(w.hubs[i].cfg.data_dir.join("blobs").join(&file)).unwrap();
+        }
+        codes.push(call(&w.hubs[i], &w.a, "/api/send", send("half", i, file, body)).await.code());
+    }
+    assert_eq!(codes, [422, 200]);
 }

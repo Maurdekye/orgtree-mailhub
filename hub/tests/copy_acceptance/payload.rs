@@ -566,6 +566,38 @@ mod replay {
 }
 mod lifetime {
     use super::*;
+    /// Checked once, then changed on disk under the same size and date: never sent as checked.
+    #[tokio::test]
+    async fn bytes_changed_after_their_check_are_never_accepted() {
+        let (_pg, _, h, a, b) = fixture("changedfile").await;
+        let good = vec![b'a'; 100_000];
+        for (n, swap) in [false, true].into_iter().enumerate() {
+            let f = upload(&h, &a, "x", &good).await;
+            let d = descriptor(&f, "x", &good);
+            let path = h.cfg.data_dir.join("blobs").join(id(&f));
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            let date = |p: &std::path::Path| std::fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+            date(&path);
+            tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+            let key = format!("changed{n}");
+            // refused for its digest, after the hub read the file
+            let mut wrong = packet(&h, &a, &b, &key, "", None, &[&d]).await;
+            wrong["copy"]["content_digest"] = json!(sha256(b"other"));
+            assert_eq!(send_copy(&h, &a, wrong).await.code(), 422);
+            if swap {
+                let other = path.with_extension("new");
+                std::fs::write(&other, vec![b'b'; good.len()]).unwrap();
+                std::fs::rename(&other, &path).unwrap();
+            } else {
+                std::fs::write(&path, vec![b'b'; good.len()]).unwrap();
+            }
+            date(&path);
+            let v = packet(&h, &a, &b, &key, "", None, &[&d]).await;
+            assert_eq!(send_copy(&h, &a, v.clone()).await.code(), 422, "swap {swap}");
+            std::fs::write(&path, &good).unwrap();
+            assert_eq!(send_copy(&h, &a, v).await.code(), 200, "swap {swap}");
+        }
+    }
     #[tokio::test]
     async fn malformed_and_missing_never_bind() {
         let (_pg, _, h, a, b) = fixture("badfiles").await;
