@@ -248,13 +248,11 @@ impl Db {
     }
 }
 
-/// Runs one request. In a debug build `Db::get` then sees that it never holds
-/// two connections at once; a release build only runs it.
-pub async fn one_request<F: std::future::Future>(request: F) -> F::Output {
-    #[cfg(debug_assertions)]
-    return one_each::REQUEST.scope(one_each::NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), request).await;
-    #[cfg(not(debug_assertions))]
-    request.await
+/// Runs one request, or one piece of background work, so that `Db::get` sees
+/// that it never holds two connections at once. Debug builds only (every test).
+#[cfg(debug_assertions)]
+pub async fn one_request<T>(request: std::pin::Pin<Box<impl std::future::Future<Output = T>>>) -> T {
+    one_each::REQUEST.scope(one_each::NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), request).await
 }
 
 /// The check behind `Db::get`. A connection given to a request is still held

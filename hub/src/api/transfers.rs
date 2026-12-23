@@ -223,9 +223,18 @@ async fn confirm(hub: &Hub, id: &str, file: &mut tokio::fs::File, at: i64) -> Ap
 
 /// Caller holds Writing. Never remove bytes belonging to a committed attachment.
 async fn remove_upload_bytes(hub: &Hub, id: &str) -> anyhow::Result<()> {
-    let c = hub.db.get().await?;
-    let published = db::query_opt(&c, "SELECT 1 FROM attachments WHERE id = $1", &[&id]).await?.is_some();
-    drop(c);
+    let published = {
+        let c = hub.db.get().await?;
+        is_published(&c, id).await?
+    };
+    remove_bytes(hub, id, published).await
+}
+
+async fn is_published(c: &impl deadpool_postgres::GenericClient, id: &str) -> Result<bool, tokio_postgres::Error> {
+    Ok(db::query_opt(c, "SELECT 1 FROM attachments WHERE id = $1", &[&id]).await?.is_some())
+}
+
+async fn remove_bytes(hub: &Hub, id: &str, published: bool) -> anyhow::Result<()> {
     let mut paths = vec![partial(hub, id)];
     if !published {
         if let Some(blob) = blobs::blob_path(&hub.cfg.blob_dir(), id) {
@@ -410,10 +419,12 @@ pub async fn sweep(hub: &Hub) -> anyhow::Result<u64> {
             // Claim before deleting either row or bytes. A contains() check
             // alone would race an append starting after that check.
             let Ok(_writing) = Writing::claim(hub, &id) else { continue };
+            // Asked before the row goes: without the row nothing would find its bytes again.
+            let published = is_published(&c, &id).await?;
             // A writer may have refreshed it since the selection above.
             let n = db::execute(&c, "DELETE FROM uploads WHERE id = $1 AND updated_at < $2", &[&id, &cut]).await?;
             if n > 0 {
-                if let Err(e) = remove_upload_bytes(hub, &id).await {
+                if let Err(e) = remove_bytes(hub, &id, published).await {
                     tracing::warn!(upload = %id, error = %e, "expired upload bytes could not be removed");
                 }
                 swept += n;

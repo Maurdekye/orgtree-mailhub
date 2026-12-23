@@ -83,6 +83,13 @@ async fn unlink_reclaimed(c: &impl deadpool_postgres::GenericClient, dir: &std::
 
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "warn"))]
 pub async fn run_once(hub: &Hub) -> Result<Swept> {
+    #[cfg(debug_assertions)]
+    return db::one_request(Box::pin(sweep_all(hub))).await;
+    #[cfg(not(debug_assertions))]
+    sweep_all(hub).await
+}
+
+async fn sweep_all(hub: &Hub) -> Result<Swept> {
     hub.tokens.sweep_rate_limiter();
     let dir = hub.cfg.blob_dir();
     crate::api::transfers::sweep(hub).await?;

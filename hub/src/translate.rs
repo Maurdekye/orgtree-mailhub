@@ -717,6 +717,13 @@ async fn again(hub: &Hub, job: &Job, attempts: i32, after_seconds: i64) -> anyho
 }
 
 async fn work(hub: &Hub, job: Job) -> anyhow::Result<()> {
+    #[cfg(debug_assertions)]
+    return db::one_request(Box::pin(work_job(hub, job))).await;
+    #[cfg(not(debug_assertions))]
+    work_job(hub, job).await
+}
+
+async fn work_job(hub: &Hub, job: Job) -> anyhow::Result<()> {
     let s = settings(&hub.cfg);
     if !s.enabled {
         // turned off with jobs waiting: they wait (and their wakes go)

@@ -646,13 +646,20 @@ pub async fn dispatch(hub: Arc<Hub>, req: Request<Body>) -> Resp {
         err.into_response()
     } else {
         match route(&req.method, &path) {
-            Some(Ok(r)) => match crate::db::one_request(handle(&hub, r, &mut req)).await {
-                Ok(resp) => resp,
-                Err(e) => {
-                    refusal_detail = e.log_detail();
-                    e.into_response()
+            Some(Ok(r)) => {
+                // boxed: a debug build's futures are large, and one more by value overflows a thread's stack
+                #[cfg(debug_assertions)]
+                let answer = crate::db::one_request(Box::pin(handle(&hub, r, &mut req))).await;
+                #[cfg(not(debug_assertions))]
+                let answer = handle(&hub, r, &mut req).await;
+                match answer {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        refusal_detail = e.log_detail();
+                        e.into_response()
+                    }
                 }
-            },
+            }
             Some(Err(allow)) => {
                 method_not_allowed(allow)
             }
