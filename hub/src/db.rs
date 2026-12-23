@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use deadpool_postgres::{GenericClient, Manager, ManagerConfig, Object, Pool, RecyclingMethod, Timeouts};
+use deadpool_postgres::{GenericClient, Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, TimeoutType, Timeouts};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{NoTls, Row};
 
@@ -157,8 +157,35 @@ impl Db {
         Ok(Db { pool })
     }
 
+    /// A connection from the pool. NEVER ask for one while holding another,
+    /// not even through a helper that takes `&Hub`: once as many requests do
+    /// that at the same moment as the pool has connections, each waits for the
+    /// others and the hub stands still (v2.6.0 to v2.12.1). Pass the one you
+    /// have, or `drop` it first. A debug build, and so every test, panics on it.
     pub async fn get(&self) -> Result<Object> {
-        self.pool.get().await.context("no database connection")
+        #[cfg(debug_assertions)]
+        one_each::check(&self.pool).await;
+        let c = self.pool.get().await.context("no database connection")?;
+        #[cfg(debug_assertions)]
+        one_each::took(&c);
+        Ok(c)
+    }
+
+    /// The same for an answer that can do without the database: None when no
+    /// connection is free within `wait`.
+    pub async fn get_within(&self, wait: Duration) -> Result<Option<Object>> {
+        #[cfg(debug_assertions)]
+        one_each::check(&self.pool).await;
+        let timeouts = Timeouts { wait: Some(wait), ..self.pool.timeouts() };
+        match self.pool.timeout_get(&timeouts).await {
+            Ok(c) => {
+                #[cfg(debug_assertions)]
+                one_each::took(&c);
+                Ok(Some(c))
+            }
+            Err(PoolError::Timeout(TimeoutType::Wait)) => Ok(None),
+            Err(e) => Err(e).context("no database connection"),
+        }
     }
 
     /// Bring the schema up to date (idempotent; serialized by an advisory
@@ -218,6 +245,58 @@ impl Db {
             bail!("another mail hub process is already serving this database");
         }
         Ok(client)
+    }
+}
+
+/// Runs one request. In a debug build `Db::get` then sees that it never holds
+/// two connections at once; a release build only runs it.
+pub async fn one_request<F: std::future::Future>(request: F) -> F::Output {
+    #[cfg(debug_assertions)]
+    return one_each::REQUEST.scope(one_each::NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), request).await;
+    #[cfg(not(debug_assertions))]
+    request.await
+}
+
+/// The check behind `Db::get`. A connection given to a request is still held
+/// by it when it is neither back in the pool nor given to somebody else.
+#[cfg(debug_assertions)]
+mod one_each {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::{atomic::AtomicU64, Arc, LazyLock};
+
+    tokio::task_local! { pub static REQUEST: u64; }
+    pub static NEXT: AtomicU64 = AtomicU64::new(1);
+    /// connection -> the request it was last given to (0: none)
+    static GIVEN: LazyLock<papaya::HashMap<usize, u64>> = LazyLock::new(papaya::HashMap::new);
+
+    fn id(c: &deadpool_postgres::ClientWrapper) -> usize {
+        Arc::as_ptr(&c.statement_cache) as usize
+    }
+
+    pub fn took(c: &Object) {
+        GIVEN.pin().insert(id(c), REQUEST.try_with(|r| *r).unwrap_or(0));
+    }
+
+    pub async fn check(pool: &Pool) {
+        let Ok(me) = REQUEST.try_with(|r| *r) else { return };
+        // one just taken over by another request is noted a moment later
+        for _ in 0..40 {
+            let mut held: HashSet<usize> = GIVEN.pin().iter().filter(|(_, r)| **r == me).map(|(c, _)| *c).collect();
+            let back = std::sync::Mutex::new(HashSet::new());
+            if !held.is_empty() {
+                pool.retain(|c, _| {
+                    back.lock().unwrap().insert(id(c));
+                    true
+                });
+            }
+            held.retain(|c| !back.lock().unwrap().contains(c));
+            if held.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("this request holds a database connection and asks for another: pass the one it has, or drop it first (Db::get)");
     }
 }
 

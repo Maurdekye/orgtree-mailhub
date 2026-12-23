@@ -139,16 +139,20 @@ pub async fn run_once(hub: &Hub) -> Result<Swept> {
             }
         }
     }
+    drop(c);
     // v2.7.0: closed threads without mail that stayed closed long enough
     let threads = crate::threads::sweep(hub, cutoff(hub.cfg.retention_days.unwrap_or(crate::threads::CLOSED_DAYS_WITHOUT_RETENTION))?).await?;
     // v2.11.0: feed retention, staged feed uploads, empty feeds, old receipts
-    unlink_reclaimed(&c, &dir).await?;
+    {
+        let c = hub.db.get().await?;
+        unlink_reclaimed(&c, &dir).await?;
+    }
     crate::feeds::sweep(hub).await?;
     let Some(org_days) = hub.cfg.org_retention_days else {
         return Ok(Swept { messages, attachments, pruned: Vec::new(), threads });
     };
     let org_cut = cutoff(org_days)?;
-    let mut c = c;
+    let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
     sync::roster_lock(&tx).await?;
     // rows a concurrent send holds are skipped this hour, never raced

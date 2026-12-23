@@ -185,6 +185,7 @@ pub async fn send(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             }
         }
         drop(tx);
+        drop(c);
         admission::seen(hub, &me).await?;
         return ok(receipt);
     }

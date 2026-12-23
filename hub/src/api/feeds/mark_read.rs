@@ -102,6 +102,7 @@ pub async fn mark_read(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if let Some(mut receipt) = ops::prior(&tx, &me, &ask.op, ROUTE, &args).await? {
         drop(tx);
         receipt["duplicate"] = json!(true);
+        drop(c);
         admission::seen(hub, &me).await?;
         return ok(receipt);
     }

@@ -43,7 +43,7 @@ All configuration is environment variables (compose reads `.env`; see
 | `HUB_DATABASE_URL` | — (required, v2) | the hub's PostgreSQL (URL or key=value); tables in schema `mailhub`. Compose sets it to its own `postgres` service |
 | `HUB_DATABASE_PASSWORD` | — | the database password apart from the URL (compose passes `HUB_DB_PASSWORD` here) |
 | `HUB_DB_PASSWORD` | — (required by compose) | compose only: the password the `postgres` service is created with and the hub connects with |
-| `HUB_DB_POOL` | `32` | database connections the hub may hold |
+| `HUB_DB_POOL` | `32` | database connections the hub may hold. A request uses one at a time and waits up to 30 s for it. Hubs v2.6.0 to v2.12.1 could stand still for that time when more messages came at once than this number |
 | `HUB_IMPORT_SQLITE` | on | import `HUB_DATA/hub.sqlite3` into an EMPTY database at startup (once) |
 | `HUB_LOG_VERBOSE` | off | `1`: every handler call/return and SQL statement on stderr |
 | `HUB_PUBLIC_PORT` | `7371` | the public listener's port inside the container/host process (v1 fixed it) |
@@ -79,7 +79,9 @@ host ports. Nothing else collides.
   max_attachment_bytes, version, features, now}`, plus `door` (where the
   relay-only door listens) on the main port when the door runs; the compose
   file wires `orgtree-mailhub healthcheck` (which asks it) as the container
-  healthcheck.
+  healthcheck. When no database connection is free for a second, it answers
+  all the same, with `database_busy: true` in place of `orgs`, `queued` and
+  `translation` (v2.12.2): a busy hub needs no restart.
 - Presence (v2.0.2 / v2.10.1): a client shutting down gracefully can call
   `POST /api/offline` (feature `offline`) to flip contacts to offline at once;
   one that hangs up on a parked poll or sync without it (stopped, killed or

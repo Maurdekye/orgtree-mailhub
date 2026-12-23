@@ -646,7 +646,7 @@ pub async fn dispatch(hub: Arc<Hub>, req: Request<Body>) -> Resp {
         err.into_response()
     } else {
         match route(&req.method, &path) {
-            Some(Ok(r)) => match handle(&hub, r, &mut req).await {
+            Some(Ok(r)) => match crate::db::one_request(handle(&hub, r, &mut req)).await {
                 Ok(resp) => resp,
                 Err(e) => {
                     refusal_detail = e.log_detail();

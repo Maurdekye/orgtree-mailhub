@@ -101,6 +101,7 @@ pub async fn list(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         items.push(store::feed_json(&f, &st, &view));
     }
     let next = more.then(|| cursor::list_cursor(&hub.hub_id, &me, q.as_deref(), mine, &view, &last));
+    drop(c);
     admission::seen(hub, &me).await?;
     ok(json!({ "items": items, "next": next }))
 }

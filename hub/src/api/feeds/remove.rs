@@ -52,6 +52,7 @@ pub async fn remove(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let feed = store::live(&tx, &feed_id, true).await?;
     if let Some(receipt) = ops::prior(&tx, &me, &op, ROUTE, &args).await? {
         drop(tx);
+        drop(c);
         admission::seen(hub, &me).await?;
         return ok(with_duplicate(receipt, true));
     }
@@ -108,6 +109,7 @@ pub async fn remove(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     tx.commit().await?;
     files::unlink(&hub.cfg.blob_dir(), &reclaimed).await;
     crate::feeds::viewers::changed(hub, feed.n);
+    drop(c);
     admission::seen(hub, &me).await?;
     ok(with_duplicate(receipt, false))
 }

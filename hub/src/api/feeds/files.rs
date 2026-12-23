@@ -165,6 +165,7 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     // a concurrent first try of the same operation may have finished meanwhile
     if let Some(receipt) = ops::prior(&tx, &me, &op, ROUTE, &args).await? {
         drop(tx);
+        drop(c);
         admission::seen(hub, &me).await?;
         return ok(duplicate(receipt, true));
     }
@@ -183,6 +184,7 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         // pass both lookups above and keep first. Ours rolls back (and the
         // guard removes our bytes); the same request answers that receipt.
         drop(tx);
+        drop(c);
         let c = hub.db.get().await?;
         if let Some(receipt) = ops::prior(&c, &me, &op, ROUTE, &args).await? {
             drop(c);
@@ -193,6 +195,7 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     }
     tx.commit().await?;
     guard.committed = true;
+    drop(c);
     admission::seen(hub, &me).await?;
     ok(duplicate(receipt, false))
 }

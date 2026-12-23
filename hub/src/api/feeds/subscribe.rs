@@ -75,6 +75,7 @@ pub async fn subscribe(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             None => replay_zero(&tx, hub, &me, &feed, &view, &state, &receipt).await?,
         };
         drop(tx);
+        drop(c);
         admission::seen(hub, &me).await?;
         return ok(answer);
     }
@@ -104,6 +105,7 @@ pub async fn subscribe(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if changed || marked {
         news::wake(hub, [me.slug.as_str()]);
     }
+    drop(c);
     admission::seen(hub, &me).await?;
     ok(answer)
 }

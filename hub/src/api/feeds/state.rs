@@ -144,6 +144,7 @@ pub async fn set_state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if changed {
         news::wake(hub, [me.slug.as_str()]);
     }
+    drop(c);
     admission::seen(hub, &me).await?;
     let mut answer = receipt;
     answer["duplicate"] = json!(false);

@@ -78,6 +78,7 @@ pub async fn react(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         }
         receipt["duplicate"] = json!(true);
         drop(tx);
+        drop(c);
         admission::seen(hub, &me).await?;
         return ok(receipt);
     }
@@ -144,6 +145,7 @@ pub async fn react(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if changed {
         crate::feeds::viewers::changed(hub, feed.n);
     }
+    drop(c);
     admission::seen(hub, &me).await?;
     let mut answer = receipt;
     answer["reactions"] = json!(reactions);

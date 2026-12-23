@@ -722,6 +722,7 @@ async fn work(hub: &Hub, job: Job) -> anyhow::Result<()> {
         // turned off with jobs waiting: they wait (and their wakes go)
         let c = hub.db.get().await?;
         crate::push::hurry(&c, &job.to).await?;
+        drop(c);
         return again(hub, &job, job.attempts, KEY_RETRY_SECONDS).await;
     }
     {

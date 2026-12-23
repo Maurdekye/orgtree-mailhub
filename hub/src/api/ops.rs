@@ -16,6 +16,9 @@ use crate::clock;
 use crate::db;
 use crate::wire::{self, pg_text};
 
+/// How long `/healthz` waits for a free database connection.
+const HEALTH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
 pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     let sec = crate::tokens::effective_secure(&hub.cfg);
@@ -71,29 +74,35 @@ pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             health["route_keys"] = Value::Array(hub.route_keys.iter().map(|k| k.wire.clone()).collect());
             health["route_key"] = json!({"version":current.version, "public_key":current.wire["public_key"]});
         }
-        let c = hub.db.get().await?;
-        let row = db::query_one(
-            &c,
-            "SELECT (SELECT count(*) FROM identities), (SELECT count(*) FROM messages WHERE state = 'queued')",
-            &[],
-        )
-        .await?;
-        if let Value::Object(o) = &mut health {
-            o.insert("orgs".into(), json!(row.get::<_, i64>(0)));
-            o.insert("queued".into(), json!(row.get::<_, i64>(1)));
-        }
-        // v2.4.0: translation, for the hub's owner (Orgtree's Hosting tab): on
-        // or off, whether its key works, this month's spend. Never at the door.
-        // On a secure hub, operator token only.
-        let show_translation = !on_door
-            && (!secure
-                || admitted
-                    .as_ref()
-                    .is_some_and(|t| t.kind == crate::tokens::TokenKind::Operator));
-        if show_translation {
+        // A hub whose connections are all in use is busy, not down: it says so
+        // soon, without what it would have to count. (The container's health
+        // check waits 3 s, and an unhealthy hub may be restarted.)
+        if let Some(c) = hub.db.get_within(HEALTH_WAIT).await? {
+            let row = db::query_one(
+                &c,
+                "SELECT (SELECT count(*) FROM identities), (SELECT count(*) FROM messages WHERE state = 'queued')",
+                &[],
+            )
+            .await?;
             if let Value::Object(o) = &mut health {
-                o.insert("translation".into(), crate::translate::health(hub, &c).await?);
+                o.insert("orgs".into(), json!(row.get::<_, i64>(0)));
+                o.insert("queued".into(), json!(row.get::<_, i64>(1)));
             }
+            // v2.4.0: translation, for the hub's owner (Orgtree's Hosting tab): on
+            // or off, whether its key works, this month's spend. Never at the door.
+            // On a secure hub, operator token only.
+            let show_translation = !on_door
+                && (!secure
+                    || admitted
+                        .as_ref()
+                        .is_some_and(|t| t.kind == crate::tokens::TokenKind::Operator));
+            if show_translation {
+                if let Value::Object(o) = &mut health {
+                    o.insert("translation".into(), crate::translate::health(hub, &c).await?);
+                }
+            }
+        } else if let Value::Object(o) = &mut health {
+            o.insert("database_busy".into(), json!(true));
         }
     }
     // where the relay-only door listens, so a client on this machine can

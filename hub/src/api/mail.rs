@@ -1888,7 +1888,7 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
         // v2.6.0 / v2.8.0: sending a message monotonically advances `active_at`
         // for any non-invisible kind (the message is stored: a failure here is
         // logged, the send stands)
-        if let Err(e) = sent_active_at(hub, &frm, received).await {
+        if let Err(e) = sent_active_at(hub, &mut c, &frm, received).await {
             tracing::warn!(error = ?e, "could not keep when sender was last active");
         }
     }
@@ -1907,9 +1907,10 @@ async fn send_core(hub: &Arc<Hub>, req: &mut Req, named: bool) -> ApiResult {
 /// Any non-invisible address sent a message at `at`: monotonically advance
 /// `active_at` (v2.8.0 `client_kinds`, symmetric across all kinds). Its roster
 /// row goes out again via `soft_roster_changed` (devices in use hear it at
-/// once, the rest with their next answer).
-async fn sent_active_at(hub: &Hub, frm: &str, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
-    let mut c = hub.db.get().await?;
+/// once, the rest with their next answer). On the send's own connection: a
+/// second one, asked for while holding the first, hung the hub when as many
+/// sends arrived at once as the pool has connections (v2.12.2).
+async fn sent_active_at(hub: &Hub, c: &mut deadpool_postgres::Object, frm: &str, at: chrono::DateTime<chrono::Utc>) -> ApiResult<()> {
     let tx = c.transaction().await?;
     sync::roster_lock(&tx).await?;
     let moved = db::execute(

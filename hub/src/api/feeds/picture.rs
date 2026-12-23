@@ -132,6 +132,7 @@ pub async fn set(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     if let Some(mut receipt) = ops::prior(&tx, &me, &op, ROUTE, &args).await? {
         receipt["duplicate"] = json!(true);
         drop(tx);
+        drop(c);
         admission::seen(hub, &me).await?;
         return ok(receipt);
     }
@@ -167,6 +168,7 @@ pub async fn set(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     ops::keep(&tx, &me, &op, ROUTE, &feed.slug, &args, &receipt, at).await?;
     tx.commit().await?;
     crate::feeds::viewers::changed(hub, feed.n);
+    drop(c);
     admission::seen(hub, &me).await?;
     let mut answer = receipt;
     answer["duplicate"] = json!(false);
