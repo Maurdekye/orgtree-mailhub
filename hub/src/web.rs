@@ -29,11 +29,14 @@ use crate::config::Config;
 pub const ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE";
 /// The request headers a listed page may send beyond the browser's own:
 /// the credentials, optional hub access token, a JSON or file body's type,
-/// and a resumed download's.
-pub const ALLOW_HEADERS: &str = "X-Org-Auth, X-Hub-Token, Content-Type, Range, If-Range";
+/// a resumed download's, and the retry key of a feed's read and subscribe.
+/// A header a route reads and this list lacks never leaves a page's browser:
+/// `tests/web_origins.rs` fails for one (2.12.0 lacked `Idempotency-Key`, so
+/// no feed opened in Hubchat Web).
+pub const ALLOW_HEADERS: &str = "X-Org-Auth, X-Hub-Token, Content-Type, Range, If-Range, Idempotency-Key";
 /// The answer headers a listed page may read beyond the browser's defaults:
-/// what a download, a resumed download and a retry need.
-pub const EXPOSE_HEADERS: &str = "Content-Range, Content-Length, Content-Disposition, Accept-Ranges, ETag, Last-Modified, Date, Retry-After";
+/// what a download, a resumed download, a retry and a feed's file need.
+pub const EXPOSE_HEADERS: &str = "Content-Range, Content-Length, Content-Disposition, Accept-Ranges, ETag, Last-Modified, Date, Retry-After, X-Feed-File-Size, X-Feed-File-SHA256";
 /// How long a browser may remember a preflight answer, in seconds (browsers
 /// cap it lower themselves).
 pub const MAX_AGE: &str = "86400";

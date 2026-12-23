@@ -20,8 +20,8 @@ const OTHER: &str = "https://other.example:8443";
 const EVIL: &str = "https://evil.example";
 
 const ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE";
-const ALLOW_HEADERS: &str = "X-Org-Auth, X-Hub-Token, Content-Type, Range, If-Range";
-const EXPOSE: &str = "Content-Range, Content-Length, Content-Disposition, Accept-Ranges, ETag, Last-Modified, Date, Retry-After";
+const ALLOW_HEADERS: &str = "X-Org-Auth, X-Hub-Token, Content-Type, Range, If-Range, Idempotency-Key";
+const EXPOSE: &str = "Content-Range, Content-Length, Content-Disposition, Accept-Ranges, ETag, Last-Modified, Date, Retry-After, X-Feed-File-Size, X-Feed-File-SHA256";
 
 fn h<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
@@ -113,6 +113,8 @@ async fn a_listed_origin_may_ask_and_read() {
         ("/api/messages/some-id", "DELETE", false),
         ("/healthz", "GET", false),
         ("/api/sync", "POST", true),
+        ("/api/feeds/read", "POST", true),
+        ("/api/feeds/subscribe", "POST", false),
     ] {
         let mut call = preflight(path, CHAT, method);
         if public {
@@ -326,4 +328,101 @@ fn a_bad_list_refuses_to_start() {
         assert!(mailhub::Config::from_vars(&vars(good)).is_ok(), "{good:?}");
     }
     println!("  ok  HUB_WEB_ORIGINS: origins only (scheme, host, optional port), at most 64, or *");
+}
+
+/// Every header the hub's own code reads from a request, or sets on an
+/// answer, as (lower-case name, where). Test code and the two files that are
+/// clients of other servers are left out.
+fn header_uses(calls: &[&str]) -> Vec<(String, String)> {
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                if name != "tests" {
+                    sources(&p, out);
+                }
+            } else if name.ends_with(".rs") && !name.ends_with("tests.rs") && name != "translate.rs" && name != "push.rs" {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    assert!(files.len() > 20, "the hub's sources were not found");
+    let mut found = Vec::new();
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap().replace("\r\n", "\n");
+        let end = ["\n#[cfg(test)]\nmod ", "\n#[cfg(all(test"].iter().filter_map(|m| text.find(m)).min().unwrap_or(text.len());
+        let code = &text[..end];
+        for call in calls {
+            let pat = format!(".{call}(");
+            for (at, _) in code.match_indices(&pat) {
+                let before = code[..at].trim_end();
+                let map = ["headers", "headers()", "headers_mut()", "hdrs"].iter().any(|r| before.ends_with(r));
+                let short = before.ends_with(" h") || before.ends_with("(h");
+                let arg = code[at + pat.len()..].split([',', ')']).next().unwrap().trim();
+                let name = if let Some(c) = arg.strip_prefix("http::").unwrap_or(arg).strip_prefix("header::") {
+                    c.to_ascii_lowercase().replace('_', "-")
+                } else if let Some(lit) = arg.strip_prefix('"').and_then(|a| a.strip_suffix('"')) {
+                    // `h` also names other maps; their keys have no hyphen
+                    if !map && !lit.contains('-') {
+                        continue;
+                    }
+                    lit.to_ascii_lowercase()
+                } else if !map {
+                    continue;
+                } else {
+                    match arg {
+                        "HEADER_NAME" | "crate::tokens::HEADER_NAME" => "x-hub-token".into(),
+                        "ORG_AUTH_HEADER" => "x-org-auth".into(),
+                        // a refused WebSocket upgrade: a page never sees such an answer
+                        "k.clone(" if f.ends_with("stream.rs") => continue,
+                        other => panic!("{}: teach this test which header `{other}` is", f.display()),
+                    }
+                };
+                if map || short {
+                    found.push((name, format!("{}:{}", f.display(), code[..at].matches('\n').count() + 1)));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn listed(list: &str, name: &str) -> bool {
+    list.split(", ").any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// A header a route reads but `ALLOW_HEADERS` lacks keeps a page's request in
+/// its browser; one an answer carries but `EXPOSE_HEADERS` lacks is invisible
+/// to the page. No other client notices either. Feeds shipped both in 2.12.0.
+#[test]
+fn every_header_the_hub_uses_is_open_to_a_listed_page() {
+    use mailhub::web;
+    // the browser writes these itself; a page can not
+    let browsers = ["content-length", "host", "origin", "upgrade", "sec-websocket-protocol", "access-control-request-method"];
+    let read = header_uses(&["get", "get_all", "contains_key"]);
+    for need in ["x-org-auth", "x-hub-token", "idempotency-key", "range", "if-range"] {
+        assert!(read.iter().any(|(n, _)| n == need), "the scan no longer sees {need}: it is looking in the wrong place");
+    }
+    for (name, at) in &read {
+        assert!(
+            browsers.contains(&name.as_str()) || name == "last-modified" || listed(web::ALLOW_HEADERS, name),
+            "{at} reads the request header {name}: add it to web::ALLOW_HEADERS, or Hubchat Web can not send it"
+        );
+    }
+    // always readable, or nothing a page needs
+    let not_needed = ["content-type", "cache-control", "allow", "vary", "location", "x-content-type-options", "sec-websocket-protocol"];
+    let set = header_uses(&["insert", "append"]);
+    for need in ["x-feed-file-size", "x-feed-file-sha256", "content-range", "retry-after"] {
+        assert!(set.iter().any(|(n, _)| n == need), "the scan no longer sees {need}: it is looking in the wrong place");
+    }
+    for (name, at) in &set {
+        assert!(
+            not_needed.contains(&name.as_str()) || name.starts_with("access-control-") || listed(web::EXPOSE_HEADERS, name),
+            "{at} answers with the header {name}: add it to web::EXPOSE_HEADERS, or Hubchat Web can not read it"
+        );
+    }
+    println!("  ok  {} header reads and {} answer headers in the hub's code are open to a listed page", read.len(), set.len());
 }

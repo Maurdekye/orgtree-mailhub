@@ -1815,19 +1815,21 @@ default port, so `HTTPS://Chat.Example.com:443/` is
   ```
   Access-Control-Allow-Origin: <the page's origin, as it sent it>
   Access-Control-Allow-Methods: GET, POST, PATCH, DELETE
-  Access-Control-Allow-Headers: X-Org-Auth, Content-Type, Range, If-Range
+  Access-Control-Allow-Headers: X-Org-Auth, X-Hub-Token, Content-Type, Range, If-Range, Idempotency-Key
   Access-Control-Max-Age: 86400
   Vary: Origin
   ```
 
   A preflight is the browser asking, not the page: it carries no
   credentials and needs none, reaches no route (so it answers 204 for a
-  path that would be 404) and writes no request line.
+  path that would be 404) and writes no request line. `Idempotency-Key`
+  (feeds) is allowed from 2.12.1; without it a page can not read or
+  subscribe to a feed.
 - **Every other answer** to it, a refusal as much as a success, carries
 
   ```
   Access-Control-Allow-Origin: <the page's origin>
-  Access-Control-Expose-Headers: Content-Range, Content-Length, Content-Disposition, Accept-Ranges, ETag, Last-Modified, Date, Retry-After
+  Access-Control-Expose-Headers: Content-Range, Content-Length, Content-Disposition, Accept-Ranges, ETag, Last-Modified, Date, Retry-After, X-Feed-File-Size, X-Feed-File-SHA256
   Vary: Origin
   ```
 

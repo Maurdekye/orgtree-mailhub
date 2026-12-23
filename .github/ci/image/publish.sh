@@ -45,9 +45,26 @@ repo="${image#ghcr.io/}"
 token="$(curl -fsS -u "$creds" "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull,push" | jq -r .token)"
 [ -n "$token" ] && [ "$token" != null ] || fail "no registry token"
 
+# GHCR sometimes answers 404 for a manifest it has just taken, or drops a layer during a push ("unknown blob"): both
+# happened to 2.12.0. again <what> <command>...: run it until it works, with growing pauses (about 4 minutes in all),
+# then fail with its own last error. <what> goes to the log, never the command: that holds the token. Only for asking
+# the registry; a wrong digest or media type is never tried again.
+RETRY_PAUSES=${RETRY_PAUSES-"5 10 20 40 60 90"}
+again() {
+  local what=$1 pause rc; shift
+  for pause in $RETRY_PAUSES; do
+    "$@" && return 0
+    echo "$what failed; trying again in $pause s" >&2
+    sleep "$pause"
+  done
+  "$@" && return 0 || rc=$?
+  echo "::error::$what failed every time" >&2
+  return "$rc"
+}
+
 # reg_get <ref (tag or digest)> <out file>; reg_put <tag> <media type> <file>
-reg_get() { curl -fsS -H "Authorization: Bearer $token" -H "Accept: $ACCEPT" -o "$2" "https://ghcr.io/v2/$repo/manifests/$1"; }
-reg_put() { curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $2" --data-binary "@$3" -o /dev/null "https://ghcr.io/v2/$repo/manifests/$1"; }
+reg_get() { again "reading manifest $1" curl -fsS -H "Authorization: Bearer $token" -H "Accept: $ACCEPT" -o "$2" "https://ghcr.io/v2/$repo/manifests/$1"; }
+reg_put() { again "writing manifest $1" curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $2" --data-binary "@$3" -o /dev/null "https://ghcr.io/v2/$repo/manifests/$1"; }
 digest_of() { echo "sha256:$(sha256sum "$1" | cut -d' ' -f1)"; }
 
 declare -A mdigest expected
@@ -56,7 +73,7 @@ for a in amd64 arm64; do
     f="$dist/$(jq -r .file "$dist/image-$a.json")"
     docker load -i "$f"
     docker tag "$(jq -r .tag "$dist/image-$a.json")" "$image:$prefix-$a"
-    docker push "$image:$prefix-$a"
+    again "pushing $image:$prefix-$a" docker push "$image:$prefix-$a"
     expected[$a]="$(jq -r .config_digest "$dist/image-$a.json")"
   else
     expected[$a]="$(jq -r ".platforms.$a.config_digest" "$info")"
@@ -77,7 +94,7 @@ for a in amd64 arm64; do
 done
 
 # the labels, from the amd64 image's config; the annotations are the package's description, source, ...
-labels="$(skopeo inspect --config --creds "$creds" "docker://$image@${mdigest[amd64]}" | jq -c '.config.Labels // {}')"
+labels="$(again "reading the amd64 labels" skopeo inspect --config --creds "$creds" "docker://$image@${mdigest[amd64]}" | jq -c '.config.Labels // {}')"
 ann="$(jq -nc --argjson l "$labels" '["description","source","url","documentation","licenses"]
   | map(select(($l["org.opencontainers.image." + .] // "") != ""))
   | map({key: ("org.opencontainers.image." + .), value: $l["org.opencontainers.image." + .]}) | from_entries')"
