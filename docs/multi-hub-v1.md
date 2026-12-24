@@ -312,6 +312,10 @@ take a message alone. What it does tell is whether an address is online:
   devices on the other one can miss the message.
 * When no hub names any device, choose only among those where the recipient is
   online, if there are any.
+* The first and the last of these rules count only for a sender with other devices of
+  its own, on lists that are current. Without them, as always for an organization, the
+  choice stays as in rules 0 to 5: a message can go to a hub where the recipient is
+  offline and wait there, though they are online on a hub that names no devices.
 
 ## 4. Send the same logical message
 
