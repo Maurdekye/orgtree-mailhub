@@ -306,7 +306,8 @@ take a message alone. What it does tell is whether an address is online:
 * An answer to a person goes back through such a hub, alone, when their latest
   message in the conversation came through it and they are online there: their app
   chose it for their devices. It must be a message they wrote, not the sender's own
-  last one. A priority hub comes before this.
+  last one. A priority hub comes before this. The app shows no mark then, even if
+  another hub names a device of theirs.
 * Otherwise a hub that names a person's devices comes first, and the sender's
   devices on the other one can miss the message.
 * When no hub names any device, choose only among those where the recipient is
