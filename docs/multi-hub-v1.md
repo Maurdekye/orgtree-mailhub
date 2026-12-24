@@ -265,6 +265,53 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
    Recheck eligibility before committing the plan. Durable outboxes store
    obligations and hub identities, never the observations or search frontier.
 
+### The sender's own devices
+
+A message must also reach the sender's other devices: they see it only through a
+hub that has it. `routing::sender::Book` applies these rules when the app gives it
+the lists below. They need nothing from a hub that v2 doesn't have.
+
+* **Where they are** comes from `GET /api/devices` on each hub, also one without
+  the features of section 1: `device_id` is the same on every hub. Read the list
+  when a hub connects and every few minutes, never for a message. The sending
+  device doesn't count.
+* A device counts for 30 days after its latest contact with any hub, on every hub
+  it used within a day of that contact. One of those hubs is enough, open or closed.
+* A device with `signed_out_at` doesn't count on that hub, nor on another one it
+  hasn't used since: that hub may not have been told. A device that is no longer
+  in a hub's list doesn't count there.
+* While a hub that is there has no list, or one older than an hour, the sender's
+  devices are left out and the message goes by the rules above. It never waits for
+  a list. For a hub that is down the last list counts.
+* **Choice.** The recipient comes first: never reach fewer of their devices, open
+  or closed, than the rules above, and never leave a hub where they have an old app
+  open. Among such choices take the one that reaches the most of the sender's
+  devices, then the one with the fewest hubs, then the usual order. So a hub that
+  reaches everybody takes the message alone, also when the last message or the
+  quoted one came through another. A hub that only the sender's devices need gets a
+  copy like any other, when the recipient is registered there and nobody could see
+  the message twice. A hub that is down is owed it.
+* **A priority hub** stays as it is: the sender's devices never add or change a hub.
+* An app says when one of the sender's devices is left out although another hub
+  could reach it (`Book::misses_own`), as it does for the recipient's.
+* A stand-in (section 4) is chosen for the recipient alone. The silent hub keeps
+  its copy for the sender's devices.
+* **A new thread** is made first on the hub this choice gives for a message.
+
+**A hub that names no devices** (it is older, or has several hubs turned off) can only
+take a message alone. What it does tell is whether an address is online:
+
+* An organization is one device. Online there, it is reached there, as long as the
+  other hubs name at most one device of it. This counts only for the choice above.
+* An answer to a person goes back through such a hub, alone, when their latest
+  message in the conversation came through it and they are online there: their app
+  chose it for their devices. It must be a message they wrote, not the sender's own
+  last one. A priority hub comes before this.
+* Otherwise a hub that names a person's devices comes first, and the sender's
+  devices on the other one can miss the message.
+* When no hub names any device, choose only among those where the recipient is
+  online, if there are any.
+
 ## 4. Send the same logical message
 
 Use the existing authenticated `POST /api/send` or `POST /api/threads/send`

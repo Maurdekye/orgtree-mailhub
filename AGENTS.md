@@ -1,5 +1,15 @@
 # Mail hub development invariants
 
+- 2026-12-24: The sender's own devices count when hubs are chosen, after the
+  recipient's (docs/multi-hub-v1.md section 3). They come from `GET /api/devices`,
+  given to `Book::own_devices`, never from the route rows: a hub without
+  multi-hub delivery has that list too. `choose` works out the choice without
+  them first and may only replace it with one that reaches no less of the
+  recipient. `stand_in` and a priority hub ignore them. `Way::wrote_here` is
+  the contact's own last message, not the chat's last hub. [decided: user
+  2026-12-24 maf2c32124b93, coordinator mbefe11fae7a6; verified:
+  client/routing/src/sender.rs, client/routing/tests/own_devices.rs]
+
 - 2026-12-22: A copy's files are hashed from disk before each send. Only
   `blobs::Checked` may skip that: same size, `modified` and file-system
   `changed` time as at the last read in this process, at most an hour ago, and
