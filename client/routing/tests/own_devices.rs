@@ -202,6 +202,10 @@ fn a_device_that_was_signed_out_never_counts() {
     // it only left star, and is still on the public hub
     ours(&mut b, "public", &[dev("browser", MINUTE)]);
     assert_eq!(choose(&b, &ways), "public");
+    // a request that was still under way when it was signed out
+    ours(&mut b, "star", &[]);
+    ours(&mut b, "public", &[out("browser", MINUTE, HOUR)]);
+    assert_eq!(choose(&b, &ways), "star");
     // taken off the list
     ours(&mut b, "public", &[]);
     assert_eq!(choose(&b, &ways), "star");
@@ -298,4 +302,67 @@ fn a_hub_added_for_ours_does_not_stand_in() {
     let ways = ["h1", "h2", "h3"].map(|h| way(h, Some(&to)));
     let legs = b.stand_in(&ways, 10, &["h1"], None, &owner('a'), &to, DAY, 1_020);
     assert_eq!(legs.iter().map(|l| l.hub.as_str()).collect::<Vec<_>>(), ["h2"], "one hub that reaches the recipient");
+}
+
+/// A hub that is down, for a contact who was there.
+fn down<'a>(hub: &'a str, to: &'a str) -> Way<'a> {
+    Way { usable: false, ..way(hub, Some(to)) }
+}
+
+#[test]
+fn a_hub_for_ours_never_takes_the_place_of_one_for_theirs() {
+    let to = owner('b');
+    let mut b = Book::default();
+    hears(&mut b, "h1", &[], &[1], false);
+    hears(&mut b, "h2", &[], &[], true);
+    hears(&mut b, "h3", &[1], &[], true);
+    b.lost("h3", 1_010);
+    let ways = [way("h1", Some(&to)), way("h2", Some(&to)), down("h3", &to)];
+    assert_eq!(choose(&b, &ways), "h1+(h3)", "CONTROL: without the lists");
+    ours(&mut b, "h1", &[]);
+    ours(&mut b, "h2", &[dev("steam", 0)]);
+    assert_eq!(choose(&b, &ways), "h1+(h3)");
+}
+
+#[test]
+fn a_message_that_takes_the_usual_hub_starts_from_it() {
+    let to = owner('b');
+    let mut b = Book::default();
+    see(&mut b, "h2", &[]);
+    see(&mut b, "h3", &[]);
+    let ways = [mute("h1", Online::All), Way { recent: true, ..way("h2", Some(&to)) }, way("h3", Some(&to))];
+    assert_eq!(choose(&b, &ways), "usual");
+    ours(&mut b, "h1", &[]);
+    ours(&mut b, "h2", &[dev("steam", 0)]);
+    ours(&mut b, "h3", &[dev("frame", 0)]);
+    assert_eq!(choose(&b, &ways), "usual", "the organization is online only there");
+}
+
+#[test]
+fn a_usual_hub_that_is_too_small_gets_no_copy() {
+    let to = owner('b');
+    let mut b = Book::default();
+    see(&mut b, "h1", &[]);
+    see(&mut b, "h2", &[]);
+    ours(&mut b, "h1", &[dev("phone", 0)]);
+    ours(&mut b, "h2", &[dev("steam", 0)]);
+    let small = Way { limit: Some(9), ..way("h1", Some(&to)) };
+    assert_eq!(choose(&b, &[small, way("h2", Some(&to))]), "h2");
+    assert_eq!(choose(&b, &[way("h1", Some(&to)), way("h2", Some(&to))]), "h1+h2", "CONTROL: big enough");
+}
+
+#[test]
+fn a_choice_that_is_short_already_loses_nobody_else() {
+    let to = owner('b');
+    let mut b = Book::default();
+    see(&mut b, "h1", &[]);
+    see(&mut b, "h2", &[1, 2]);
+    see(&mut b, "h3", &[3]);
+    b.lost("h3", 1_010);
+    let ways = [way("h1", Some(&to)), Way { limit: Some(9), ..way("h2", Some(&to)) }, down("h3", &to), mute("h4", Online::Some)];
+    assert_eq!(choose(&b, &ways), "h1+(h3) short", "CONTROL: without the lists");
+    ours(&mut b, "h1", &[]);
+    ours(&mut b, "h2", &[]);
+    ours(&mut b, "h4", &[dev("steam", 0)]);
+    assert_eq!(choose(&b, &ways), "h1+(h3) short");
 }

@@ -416,10 +416,14 @@ impl Book {
         let mut signed_out: BTreeMap<&str, i64> = BTreeMap::new();
         for (hub, list) in &self.own {
             for d in &list.devices {
-                devices.entry(&d.id).or_default().push((hub, d.seen));
-                if let Some(at) = d.signed_out {
-                    let last = signed_out.entry(&d.id).or_insert(at);
-                    *last = at.max(*last);
+                let on = devices.entry(&d.id).or_default();
+                match d.signed_out {
+                    None => on.push((hub, d.seen)),
+                    // whatever it still asked there afterwards
+                    Some(at) => {
+                        let last = signed_out.entry(&d.id).or_insert(at);
+                        *last = at.max(*last);
+                    }
                 }
             }
         }
@@ -580,22 +584,26 @@ impl Book {
         };
         let Some(plan) = ready(&routes) else { return Choice::Usual };
         let whole = BTreeSet::new();
-        let extend = |base: Base<'_>, routes: &[Route], whole: &BTreeSet<&str>| self.extend(base, routes, whole, ways, to, size, from_owner, own, day, now_ms);
-        let base = Base { selected: &plan.selected, mode: plan.mode, complete: plan.uncovered.is_empty() && plan.mode != Mode::Limited };
-        let mut best = extend(base, &routes, &whole);
+        let extend = |base: Base<'_>, routes: &[Route], whole: &BTreeSet<&str>, own: &[BTreeSet<String>]| {
+            self.extend(base, routes, whole, ways, to, size, from_owner, own, day, now_ms)
+        };
+        let base = || Base { selected: &plan.selected, mode: plan.mode, complete: plan.uncovered.is_empty() && plan.mode != Mode::Limited };
+        let mut best = extend(base(), &routes, &whole, &[]);
         // Nobody is known to be anywhere: the app's usual hub takes it, whatever the plan says.
-        let usual = to.is_none() || best.legs.len() == 1 && best.mode == Mode::Store && !best.names_closed;
-        if usual && !own.is_empty() {
-            if let Some(r) = routes.first() {
-                let first = [Target { hub: r.hub.clone(), endpoint: r.endpoint.clone() }];
-                best = extend(Base { selected: &first, mode: Mode::Store, complete: true }, &routes, &whole);
-            }
-        }
-        let before = best.legs.clone();
+        let mut usual = to.is_none() || best.legs.len() == 1 && best.mode == Mode::Store && !best.names_closed;
         if !own.is_empty() {
+            let first = routes.first().filter(|r| usual && r.eligible).map(|r| [Target { hub: r.hub.clone(), endpoint: r.endpoint.clone() }]);
+            usual = first.is_some();
+            let start = match &first {
+                Some(first) => Base { selected: first, mode: Mode::Store, complete: true },
+                None => base(),
+            };
+            best = extend(start, &routes, &whole, own);
+            let before = best.legs.clone();
             best = self.with_own(best, routes, ways, to, own, day, now_ms, &ready, &extend);
+            usual &= best.legs == before && before.len() == 1;
         }
-        if usual && best.legs == before && best.legs.len() == 1 {
+        if usual {
             return Choice::Usual;
         }
         let Picked { mut legs, mode, complete, names_closed, covered, risk } = best;
@@ -679,29 +687,35 @@ impl Book {
         }
         // the recipient's one device is on this hub: none is missed elsewhere
         let all = base.selected.iter().any(|t| whole.contains(t.hub.as_str()));
-        // Who else is remembered to have a device that no chosen hub names now. First the hubs
-        // that are back, then those that are down.
-        let mut there = BTreeSet::new();
-        for w in [true, false].into_iter().flat_map(|usable| ways.iter().filter(move |w| w.usable == usable)) {
-            // two addresses of one hub are one way, the one that is there
-            if !there.insert(w.hub) || p.has(w.hub) || to.is_none() || w.to_owner != to {
-                continue;
+        // First who else is remembered to have a device of the recipient that no chosen hub names
+        // now, then who reaches one of ours: never at the cost of theirs. Each time the hubs that
+        // are there come before those that are down.
+        for for_us in [false, true] {
+            let mut taken = BTreeSet::new();
+            for w in [true, false].into_iter().flat_map(|usable| ways.iter().filter(move |w| w.usable == usable)) {
+                // two addresses of one hub are one way, the one that is there
+                if !taken.insert(w.hub) || p.has(w.hub) || to.is_none() || w.to_owner != to {
+                    continue;
+                }
+                let there = to.and_then(|to| self.there(w, to, day, now_ms));
+                let missed = |devices: &BTreeSet<String>| devices.iter().any(|d| !p.covered.contains(d));
+                let needed = if for_us {
+                    own.iter().any(|on| on.contains(w.hub) && !on.iter().any(|h| p.has(h)))
+                } else {
+                    !all && there.as_ref().is_some_and(|t| t.unmatched || missed(&t.old) || missed(&t.closed) || t.closed_legacy)
+                };
+                if !needed {
+                    continue;
+                }
+                let s = self.safety(w, there.as_ref(), from_owner, day, now_ms);
+                if p.risk.iter().any(|r| twice(r, &s)) || size > w.limit.unwrap_or(OLD_LIMIT) {
+                    p.complete &= for_us;
+                    continue;
+                }
+                p.risk.push(s);
+                let reaches = there.map_or(0, |t| t.live.len() + t.old.len());
+                p.legs.push((Target { hub: w.hub.into(), endpoint: w.endpoint.into() }, reaches, !w.usable));
             }
-            let there = to.and_then(|to| self.there(w, to, day, now_ms));
-            let missed = |devices: &BTreeSet<String>| devices.iter().any(|d| !p.covered.contains(d));
-            let theirs = !all && there.as_ref().is_some_and(|t| t.unmatched || missed(&t.old) || missed(&t.closed) || t.closed_legacy);
-            let ours = own.iter().any(|on| on.contains(w.hub) && !on.iter().any(|h| p.has(h)));
-            if !theirs && !ours {
-                continue;
-            }
-            let s = self.safety(w, there.as_ref(), from_owner, day, now_ms);
-            if p.risk.iter().any(|r| twice(r, &s)) || size > w.limit.unwrap_or(OLD_LIMIT) {
-                p.complete &= !theirs;
-                continue;
-            }
-            p.risk.push(s);
-            let reaches = there.map_or(0, |t| t.live.len() + t.old.len());
-            p.legs.push((Target { hub: w.hub.into(), endpoint: w.endpoint.into() }, reaches, !w.usable));
         }
         p
     }
@@ -719,7 +733,7 @@ impl Book {
         day: u64,
         now_ms: u64,
         ready: &dyn Fn(&[Route]) -> Option<crate::Plan>,
-        extend: &dyn Fn(Base<'_>, &[Route], &BTreeSet<&str>) -> Picked,
+        extend: &dyn Fn(Base<'_>, &[Route], &BTreeSet<&str>, &[BTreeSet<String>]) -> Picked,
     ) -> Picked {
         let way = |hub: &str| ways.iter().find(|w| w.usable && w.hub == hub);
         let mut names: BTreeSet<String> = routes.iter().flat_map(|r| r.snapshot.iter().flat_map(|s| s.devices.iter().cloned())).collect();
@@ -760,10 +774,15 @@ impl Book {
             let devices = reached(hubs);
             let complete = devices.len() == names.len();
             let mode = if devices.is_empty() { Mode::Store } else { Mode::Cover };
-            let p = extend(Base { selected: hubs, mode, complete }, &routes, &whole);
-            let no_less = today.covered.iter().all(|d| p.covered.contains(d))
-                && p.complete >= today.complete
-                && today.legs.iter().all(|(t, ..)| !old_app(&t.hub) || p.has(&t.hub));
+            let p = extend(Base { selected: hubs, mode, complete }, &routes, &whole, own);
+            let all = hubs.iter().any(|t| whole.contains(t.hub.as_str()));
+            // each hub of today's choice is in this one too, or adds nobody to it
+            let spared = |hub: &str| {
+                let Some(t) = to.and_then(|to| ways.iter().find(|w| w.hub == hub).and_then(|w| self.there(w, to, day, now_ms))) else { return true };
+                let theirs = t.live.iter().chain(t.old.iter()).chain(t.closed.iter());
+                !t.unsafe_live && (all || !t.unmatched && !t.closed_legacy && theirs.into_iter().all(|d| p.covered.contains(d)))
+            };
+            let no_less = p.complete >= today.complete && today.legs.iter().all(|(t, ..)| p.has(&t.hub) || spared(&t.hub));
             if no_less {
                 found.push(p);
             }
