@@ -36,7 +36,7 @@ fn see(b: &mut Book, hub: &str, routes: &Value, push: Option<&Value>) {
     assert!(!b.heard(&asked, Some(routes), push, 1_010));
 }
 fn way<'a>(hub: &'a str, to: Option<&'a str>) -> Way<'a> {
-    Way { hub, endpoint: hub, usable: true, quoted: false, recent: false, to_owner: to, limit: Some(1000) }
+    Way { hub, endpoint: hub, usable: true, quoted: false, recent: false, wrote_here: false, online: Online::No, to_owner: to, limit: Some(1000) }
 }
 fn choose(b: &Book, ways: &[Way<'_>], priority: Option<&str>) -> String {
     choose_sized(b, ways, 10, priority)
