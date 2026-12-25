@@ -134,9 +134,15 @@ async fn a_device_that_could_not_be_stored_takes_the_time_away() {
     // another device's good write doesn't bring the time back
     app(&h, &b, "desk", 1).await;
     assert_eq!(listening(&answer(&h, &a).await), None);
+    // it keeps asking: the 30 days count from its last receive, not from the first failure
+    h.advance_routes(Duration::from_millis(29 * 24 * 60 * MINUTE));
+    app(&h, &b, "phone", 2).await;
+    h.advance_routes(Duration::from_millis(2 * 24 * 60 * MINUTE));
+    assert_eq!(listening(&answer(&h, &a).await), None, "31 days after the first failure, 2 after the last");
     // the write works again
     run(&url, "DROP TRIGGER no_phone ON route_devices").await;
     app(&h, &b, "phone", 2).await;
+    app(&h, &b, "desk", 1).await;
     let v = answer(&h, &a).await;
     assert_eq!(counts(&row(&v, &b)).0, 2, "{v}");
     assert!(listening(&v).unwrap() >= 10 * MINUTE, "{v}");

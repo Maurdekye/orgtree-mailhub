@@ -168,11 +168,15 @@ impl Table {
             if !u.keys.is_empty() {
                 u.keys.remove(&(slug.to_owned(), device.to_owned()));
             }
-        } else if u.keys.len() < UNSTORED_MAX {
-            let now = self.now();
-            u.keys.entry((slug.to_owned(), device.to_owned())).or_insert(now);
-        } else if !u.keys.contains_key(&(slug.to_owned(), device.to_owned())) {
-            u.full = true;
+        } else {
+            // the 30 days count from its last receive, as for a stored device
+            let key = (slug.to_owned(), device.to_owned());
+            if u.keys.len() < UNSTORED_MAX || u.keys.contains_key(&key) {
+                let now = self.now();
+                u.keys.insert(key, now);
+            } else {
+                u.full = true;
+            }
         }
     }
     fn lock(&self) -> MutexGuard<'_, BTreeMap<Key, Entry>> {
@@ -563,6 +567,9 @@ impl<'a> Exchange<'a> {
         if asks.is_empty() {
             return;
         }
+        // Read before the lists: a device whose row is written in between is then
+        // missing from a list that carries no time, never from one that does.
+        let listening = table.listening();
         let Ok(view) = self.view().await else { return };
         let n = asks.len();
         asks.rotate_left(table.turn.fetch_add(1, Ordering::Relaxed) % n);
@@ -579,18 +586,19 @@ impl<'a> Exchange<'a> {
                 .max(10 * 1024)
                 .min(remaining)
                 .saturating_sub(overhead);
+            // Said per answer and never part of `rev` or of `news()`: a growing
+            // time is no news. Its bytes come out of the page's budget.
+            let listening = listening.filter(|_| section == "routes");
+            let room = if listening.is_some() { LISTENING_BYTES } else { 0 };
+            let budget = budget.saturating_sub(room);
             if budget < 128 {
                 continue;
             }
-            // Said per answer and never part of `rev` or of `news()`: a growing
-            // time is no news. Its bytes come out of the page's budget.
-            let listening = if section == "routes" { table.listening() } else { None };
-            let room = if listening.is_some() { LISTENING_BYTES } else { 0 };
             let mut page = if s.bad && section == "routes" {
                 json!({"error":"invalid_route"})
             } else {
                 match view.snapshot(self.hub, s, req, section) {
-                    Ok(snapshot) => snapshot.since(self.asked, table.now()).page(req, budget.saturating_sub(room)),
+                    Ok(snapshot) => snapshot.since(self.asked, table.now()).page(req, budget),
                     Err(error) => error,
                 }
             };

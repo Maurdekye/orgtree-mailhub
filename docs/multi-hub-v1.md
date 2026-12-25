@@ -168,7 +168,7 @@ carry `listening_ms`: for how many milliseconds this hub process has been taking
 receives from devices. The hub counts from the moment all its listeners serve,
 after it read the stored devices, by a clock that never jumps. It is the hub's
 own measure: no caller compares it with a wall clock or with another hub's. It
-is measured when the answer is written, on every page. It is not part of `rev`
+is measured when the answer is put together, on every page. It is not part of `rev`
 and not news: a parked request is never answered because of it. Its bytes count
 in the budget. A sender uses it only as rule 0 of section 3 says. A missing
 member, or one that isn't a whole number of 0 or more, means 0; an older hub
