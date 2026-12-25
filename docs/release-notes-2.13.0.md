@@ -1,7 +1,5 @@
 # Mail hub 2.13.0
 
-Draft, not published.
-
 - **Every hub now carries messages sent through several hubs.** Whether to send a message that way is up to the app, so a hub has no setting for it any more. A hub that had it off offers it after the update. Its mail, devices and addresses stay as they are.
 - **`HUB_MULTIHUB` is ignored.** A hub that still has it starts normally with any value and says so once in its log. You can leave it where it is.
 - **Who can see your messages.** When you and a contact share a private hub and a public one, messages can go through both, and the public hub's operator can see them. To rule that out, leave the public hub in your app. Choosing a priority hub isn't enough, because other hubs can still be added for devices it doesn't reach.
