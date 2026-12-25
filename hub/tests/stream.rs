@@ -939,7 +939,6 @@ async fn route_updates_optional_cursor_over_http_and_stream() {
     let r = rig(&[]).await;
     let a = register(&r.hub, "viewer", "person").await;
     let header = pair(&a.0, &a.1);
-    let read = cfg!(feature = "receiver-read");
     for (transport, device) in [("http", "one"), ("stream", "two")] {
         let ws = if transport == "stream" {
             let mut ws = open(r.full, Some(&header)).await;
@@ -952,7 +951,7 @@ async fn route_updates_optional_cursor_over_http_and_stream() {
         let req = |cursor: Value| json!({"device_id":device,"wait":0,"route_updates":cursor});
         for invalid in [json!(false), json!(0), json!([]), json!({})] {
             let (code, answer) = d.sync(req(invalid)).await;
-            assert_eq!(code, if read { 422 } else { 200 }, "{transport}");
+            assert_eq!(code, 422, "{transport}");
             assert!(answer.get("route_updates").is_none());
         }
         for body in [json!({"device_id":device,"wait":0}), req(Value::Null)] {
@@ -963,10 +962,6 @@ async fn route_updates_optional_cursor_over_http_and_stream() {
         for start in ["", "stale"] {
             let (code, answer) = d.sync(req(json!(start))).await;
             assert_eq!(code, 200, "{transport}");
-            if !read {
-                assert!(answer.get("route_updates").is_none());
-                continue;
-            }
             let page = &answer["route_updates"];
             assert_eq!(page["reset"], true);
             assert_eq!(page["changes"], json!([]));

@@ -550,7 +550,7 @@ async fn session(hub: &Arc<Hub>, ws: &mut WebSocket, place: &mut Reservation, he
                                 }
                                 last_id = f.id;
                                 // a newer request replaces the parked one: dropped, never answered
-                                pending = Some(start(hub, &creds, f, hub.routes_on().then(|| guard.clone())));
+                                pending = Some(start(hub, &creds, f, Some(guard.clone())));
                             }
                         }
                     }

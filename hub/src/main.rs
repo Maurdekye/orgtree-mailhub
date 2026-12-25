@@ -35,7 +35,6 @@ fn main() -> ExitCode {
     }
     // Public-key inspection. Keep this away from the ordinary CLI
     // config diagnostics, startup routines, migrations and HTTP clients.
-    #[cfg(feature = "receiver-read")]
     if cmd == "route-key" {
         if args.len() != 3 || args[1] != "list" || args[2] != "--json" {
             eprintln!("usage: orgtree-mailhub route-key list --json");

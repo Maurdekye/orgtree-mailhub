@@ -1,6 +1,5 @@
 //! A sender learns which hubs an account's closed devices use, and nothing about
 //! who is online (docs/multi-hub-v1.md section 2, "Closed devices").
-#![cfg(feature = "multihub")]
 mod support;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use mailhub::Hub;
@@ -192,13 +191,4 @@ async fn invisible_looks_like_closing_the_apps() {
     assert_eq!((aliases(&i).len(), i["closed"].as_array().unwrap().len()), (0, 2), "{i}");
     // its own devices see it as it is
     assert_eq!(aliases(&row(&h, &hidden, &hidden).await).len(), 2);
-}
-
-#[tokio::test]
-async fn off_keeps_no_list() {
-    let (_pg, url, h) = feed_hub("closedoff", &[("HUB_MULTIHUB", "0")]).await;
-    let b = register(&h, "bob").await;
-    app(&h, &b, "phone", 2, 1, false).await;
-    let n = sql_client(&url).await.query_one("SELECT count(*) FROM route_devices", &[]).await.unwrap();
-    assert_eq!(n.get::<_, i64>(0), 0);
 }

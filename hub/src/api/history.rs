@@ -533,7 +533,6 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
     if let Some(body) = refusal {
         // Only an actual cancellation attempt establishes a refusal. Do
         // not expose the private reason or read timestamp in route news.
-        #[cfg(mh_copies)]
         if let Some(f) = &mut facts {
             if super::retention::record_terminal(f, hub, super::retention::Terminal::Refused)? {
                 super::metadata::write_live(&tx, hub, id, f).await?;
@@ -584,7 +583,6 @@ pub async fn cancel_message(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResul
         thread_name.as_deref(),
     )
     .await?;
-    #[cfg(mh_copies)]
     if let Some(f) = &facts {
         super::route_news::append(&tx, hub, id, f).await?;
     }

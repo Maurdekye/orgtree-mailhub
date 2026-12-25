@@ -5,7 +5,7 @@
 //! hub leaves it out while it knows of a device that list can't name.
 //!
 //!     HUB_TEST_PG=<folder> cargo test --features test-clock --test listening -- --nocapture
-#![cfg(all(feature = "multihub", feature = "test-clock"))]
+#![cfg(feature = "test-clock")]
 mod support;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use mailhub::Hub;

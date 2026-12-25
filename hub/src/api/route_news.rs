@@ -1,7 +1,6 @@
 //! A private metadata journal. Pointers never grant message access. Read
 //! today's visible receipt in one snapshot, verifying its local signature
 //! still identifies the same acceptance. Never take or acknowledge mail.
-#[cfg(mh_copies)]
 use super::copies::conflict;
 use super::{pictures::owner_token, refuse, ApiError, ApiResult, Hub};
 use crate::db;
@@ -20,7 +19,6 @@ const REPLY_BYTES: usize = 1024 * 1024;
 
 // Acquire heads in owner order, after ordinary mailbox changes. No other
 // lock on a message or a mailbox may be taken after this call.
-#[cfg(mh_copies)]
 pub(super) async fn append(
     tx: &impl GenericClient,
     hub: &Hub,
@@ -243,7 +241,6 @@ impl Request {
             viewers,
         })
     }
-    #[cfg(mh_copies)]
     pub(super) fn poll(
         hub: &Hub,
         callers: &[crate::auth::Caller],

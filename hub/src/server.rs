@@ -34,21 +34,13 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
         tracing::info!(removed, "removed partial uploads left by a previous run");
     }
     let hub_id = crate::tokens::ensure_hub_id(&db).await.context("could not initialize hub_id")?;
-    // Only a hub that serves direct copies ever mints a signer.
-    #[cfg(mh_copies)]
-    let route_key = if cfg!(feature = "copy-test") || cfg.multihub {
-        Some(crate::route_history::signer(&db, &hub_id).await?)
-    } else {
-        None
-    };
+    let route_key = Some(crate::route_history::signer(&db, &hub_id).await?);
     let watch_stop = CancellationToken::new();
     let hub = Arc::new(Hub {
         cfg,
-        #[cfg(feature = "receiver-read")]
         route_keys: crate::route_history::public::receiver(&db, &hub_id).await?,
         db,
         hub_id,
-        #[cfg(mh_copies)]
         route_key,
         presence: Presence::default(),
         typing: Default::default(),
@@ -83,9 +75,7 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
         hub.blocks.load(&c).await.context("could not read the blocks")?;
         // v2.6.0: who is in lockdown
         hub.lockdown.load(&c).await.context("could not read the lockdowns")?;
-        if hub.routes_on() {
-            crate::receiver_routes::adopt(&c).await.context("could not read the devices")?;
-        }
+        crate::receiver_routes::adopt(&c).await.context("could not read the devices")?;
     }
     // v2.3.0 / v2.8.0: each address's chosen status and devices' last use, so
     // busy and chosen status hold across a restart
@@ -136,6 +126,9 @@ pub async fn serve(cfg: Config) -> Result<()> {
     let public_listener = bind_door(&hub).await?;
     log::line(&json!({ "ts": clock::now_iso(), "hub": hub.cfg.hub_name, "retention_days": hub.cfg.retention_days }));
     tracing::info!(bind = %hub.cfg.bind, port = hub.cfg.port, public = hub.cfg.public, "mail hub listening");
+    if hub.cfg.old_multihub_setting {
+        tracing::info!("HUB_MULTIHUB is ignored: since 2.13.0 every hub carries messages sent through several hubs. You can take it out of this hub's settings.");
+    }
     // Hubchat Web: say at start which pages may call (the runtime file can change it later)
     match crate::web::origins(&hub.cfg) {
         crate::web::Origins::None => {}

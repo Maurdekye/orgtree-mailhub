@@ -17,11 +17,9 @@ pub(super) fn local<'a>(facts: &'a Value, hub: &Hub, _id: &str) -> Option<&'a Va
         .iter()
         .filter(|f| f["hub_id"] == hub.hub_id);
     let f = rows.next()?;
-    #[cfg(feature = "receiver-read")]
     if rows.next().is_some() {
         return None;
     }
-    #[cfg(feature = "receiver-read")]
     if !cfg!(feature = "copy-test") && !crate::route_history::public::verified(&hub.route_keys, _id, f) {
         return None;
     }
@@ -31,7 +29,6 @@ pub(super) fn local<'a>(facts: &'a Value, hub: &Hub, _id: &str) -> Option<&'a Va
 /// A new owner of either address removes the old owner's threads and files
 /// their mail as main mail (`threads::owner_changed`): `thread_n` goes, the
 /// name stays. That is a changed filing, not damaged evidence.
-#[cfg(feature = "receiver-read")]
 pub(super) fn refiled(env: &Value, thread: Option<i64>, thread_id: Option<&str>) -> bool {
     thread.is_none()
         && thread_id.is_some_and(|name| {
@@ -47,7 +44,6 @@ pub(super) fn refiled(env: &Value, thread: Option<i64>, thread_id: Option<&str>)
 /// Check the envelope against the verified local fact and stored filing.
 /// A main message's opaque thread_id is never a named thread reference.
 /// Clients still verify the complete content and each remote report.
-#[cfg(feature = "receiver-read")]
 pub(super) fn matches_envelope(
     env: &Value,
     fact: &Value,
@@ -97,7 +93,6 @@ pub(super) fn matches_envelope(
 
 // Keep exactly the original candidate order, lock order and cancellation
 // boundary. Only stamp rows that survived projection under those same locks.
-#[cfg(feature = "receiver-read")]
 pub(super) async fn poll(
     hub: &Hub,
     c: &mut deadpool_postgres::Object,
@@ -147,7 +142,6 @@ pub(super) async fn poll(
     Ok(messages)
 }
 
-#[cfg(feature = "receiver-read")]
 pub(super) enum Claim<'a> {
     Sync(&'a str, i64, i64),
     Ack(&'a [String], &'a [String], bool),
@@ -157,7 +151,6 @@ pub(super) enum Claim<'a> {
 /// a replacement owner. Never infer current eligibility from either. Check
 /// the same projection under the existing ordered locks, without bodies.
 /// Page the reads to bound proof memory and keep sync's SKIP LOCKED.
-#[cfg(feature = "receiver-read")]
 pub(super) async fn claim(
     hub: &Hub,
     c: &mut deadpool_postgres::Object,
@@ -221,7 +214,6 @@ pub(super) async fn claim(
 
 pub(super) enum Terminal {
     Cancelled,
-    #[cfg(mh_copies)]
     Refused,
 }
 
@@ -235,7 +227,6 @@ pub(super) fn record_terminal(
 ) -> super::ApiResult<bool> {
     let state = match terminal {
         Terminal::Cancelled => "cancelled",
-        #[cfg(mh_copies)]
         Terminal::Refused => "refused",
     };
     if facts.get("outcomes").is_none() {
@@ -264,7 +255,6 @@ pub(super) fn record_terminal(
 
 /// A single snapshot sees the live copy or its tombstone even when
 /// cancellation commits concurrently. Never fetch the body or mark it seen.
-#[cfg(feature = "receiver-read")]
 pub(super) async fn get(hub: &Hub, req: &mut super::Req, id: &str) -> super::ApiResult {
     use super::{mail::caller_with_owner, ok, refuse};
     use http::StatusCode;

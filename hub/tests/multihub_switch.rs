@@ -1,5 +1,5 @@
-//! Multi-hub delivery is on unless HUB_MULTIHUB=0, and off serves none of it.
-#![cfg(feature = "multihub")]
+//! Multi-hub delivery is always served. `HUB_MULTIHUB`, the switch of 2.12.x,
+//! may still be in a hub's environment, with any value: it changes nothing.
 mod support;
 use mailhub::Hub;
 use serde_json::{json, Value};
@@ -33,21 +33,17 @@ async fn send(h: &Arc<Hub>, a: &Id, b: &Id, id: &str, copy: bool) -> Resp {
     }
     Call::new("POST", "/api/send").auth(pair(&a.0, &a.1)).json(body).send(h).await
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn off_serves_no_multihub_surface() {
-    let (_pg, _url, h) = feed_hub("mh_off", &[("HUB_MULTIHUB", "0")]).await;
+async fn serves(env: &[(&str, &str)]) {
+    let (_pg, _url, h) = feed_hub("mh_on", env).await;
     let (a, b) = (register(&h, "alice").await, register(&h, "bob").await);
-    assert!(caps(&h).await.is_empty());
+    assert_eq!(caps(&h).await, CAPS);
     let health = Call::new("GET", "/healthz").send(&h).await.json();
-    assert!(health.get("route_key").is_none(), "off must not mint a signer");
+    assert_eq!(health["route_key"]["version"], "1");
     let v = sync(&h, &b).await;
-    assert!(v.get("routes").is_none() && v.get("push_dedup").is_none(), "{v}");
-    let r = send(&h, &a, &b, "off-copy", true).await;
-    assert_eq!(r.code(), 422, "{}", r.text());
-    assert!(r.text().contains("direct copy sends disabled"), "{}", r.text());
-    let r = Call::new("POST", "/api/messages/off-copy/routes").auth(pair(&a.0, &a.1)).json(json!({})).send(&h).await;
-    assert_eq!(r.code(), 405, "{}", r.text());
+    assert!(v["routes"].is_object() && v["push_dedup"].is_object(), "{v}");
+    // parsed as a copy, and refused for its content
+    let r = send(&h, &a, &b, "on-copy", true).await;
+    assert_eq!((r.code(), r.json()["code"].clone()), (422, json!("invalid_copy")));
     // ordinary mail is untouched, retries included
     for _ in 0..2 {
         assert_eq!(send(&h, &a, &b, "plain", false).await.code(), 200);
@@ -56,34 +52,28 @@ async fn off_serves_no_multihub_surface() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unset_advertises_and_serves() {
-    let (_pg, _url, h) = feed_hub("mh_on", &[]).await;
-    let (a, b) = (register(&h, "alice").await, register(&h, "bob").await);
-    assert_eq!(caps(&h).await, CAPS);
-    let health = Call::new("GET", "/healthz").send(&h).await.json();
-    assert_eq!(health["route_key"]["version"], "1");
-    let v = sync(&h, &b).await;
-    assert!(v["routes"].is_object() && v["push_dedup"].is_object(), "{v}");
-    // parsed as a copy now, and refused for its content
-    let r = send(&h, &a, &b, "on-copy", true).await;
-    assert_eq!((r.code(), r.json()["code"].clone()), (422, json!("invalid_copy")));
-    assert_eq!(send(&h, &a, &b, "plain", false).await.code(), 200);
+    serves(&[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leftover_off_advertises_and_serves() {
+    serves(&[("HUB_MULTIHUB", "0")]).await;
 }
 
 #[test]
-fn only_a_plain_no_turns_it_off() {
-    let on = |v: Option<&str>| {
+fn any_leftover_value_starts_and_is_noticed() {
+    let noticed = |v: Option<&str>| {
         let mut vars = std::collections::HashMap::from([("HUB_DATABASE_URL".to_string(), "postgres://x@127.0.0.1/x".to_string())]);
         if let Some(v) = v {
             vars.insert("HUB_MULTIHUB".into(), v.into());
         }
-        mailhub::Config::from_vars(&vars).map(|c| c.multihub)
+        mailhub::Config::from_vars(&vars).unwrap().old_multihub_setting
     };
-    // compose passes an empty value when the operator sets nothing
-    for v in [None, Some(""), Some("1"), Some("true")] {
-        assert!(on(v).unwrap(), "{v:?}");
+    for v in ["0", "false", "1", "true", "off", "maybe"] {
+        assert!(noticed(Some(v)), "{v:?}");
     }
-    for v in ["0", "false", " FALSE "] {
-        assert!(!on(Some(v)).unwrap(), "{v:?}");
+    // an older compose file passes an empty value when the operator set nothing
+    for v in [None, Some(""), Some("  ")] {
+        assert!(!noticed(v), "{v:?}");
     }
-    assert!(on(Some("maybe")).is_err());
 }

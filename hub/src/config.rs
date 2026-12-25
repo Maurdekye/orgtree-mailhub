@@ -67,10 +67,10 @@ pub struct Config {
     /// `HUB_STREAM_MAX`: how many WebSocket streams may be open at once;
     /// 0 turns the stream off (v2.5.0)
     pub stream_max: usize,
-    /// `HUB_MULTIHUB`: serve multi-hub delivery (docs/multi-hub-v1.md).
-    /// On unless set to 0/false, in a build with the `multihub` feature (the
-    /// default); a build without it can't turn it on.
-    pub multihub: bool,
+    /// The environment still has `HUB_MULTIHUB`, the switch of 2.12.x. Its
+    /// value is never read: multi-hub delivery is always served. Only for the
+    /// line `server::serve` logs about it.
+    pub old_multihub_setting: bool,
     /// the stream's timers (`HUB_STREAM_TIMERS_MS` moves them in tests only)
     pub stream_timers: StreamTimers,
     /// `HUB_THREADS_PER_PAIR`: how many threads two addresses keep between
@@ -137,7 +137,7 @@ impl std::fmt::Debug for Config {
             .field("translate_key_file", &self.translate_key_file)
             .field("translate_url", &self.translate_url)
             .field("stream_max", &self.stream_max)
-            .field("multihub", &self.multihub)
+            .field("old_multihub_setting", &self.old_multihub_setting)
             .field("threads_per_pair", &self.threads_per_pair)
             .field("secure", &self.secure)
             .field("max_feed_history", &self.max_feed_history)
@@ -211,18 +211,6 @@ impl Config {
             Some(v) if matches!(v.as_str(), "1" | "true") => true,
             Some(v) => anyhow::bail!("HUB_SECURE must be 0, 1, false, or true, got {v:?}"),
         };
-        let multihub = match get("HUB_MULTIHUB").map(|v| py_strip(v).to_ascii_lowercase()) {
-            None => cfg!(feature = "multihub"),
-            Some(v) if v.is_empty() => cfg!(feature = "multihub"),
-            Some(v) if matches!(v.as_str(), "0" | "false") => false,
-            Some(v) if matches!(v.as_str(), "1" | "true") => {
-                if !cfg!(feature = "multihub") {
-                    anyhow::bail!("HUB_MULTIHUB=1 needs a hub built with the multihub feature");
-                }
-                true
-            }
-            Some(v) => anyhow::bail!("HUB_MULTIHUB must be 0, 1, false, or true, got {v:?}"),
-        };
         let token_reconcile_ms = token_reconcile_ms(get("HUB_TOKEN_RECONCILE_MS"));
         // v2.11.0: a positive whole number; anything else stops the start
         let max_feed_history = match get("HUB_MAX_FEED_HISTORY").map(py_strip) {
@@ -278,7 +266,8 @@ impl Config {
             },
             stream_max: usize::try_from(int("HUB_STREAM_MAX", 1000)?.clamp(0, 1_000_000)).unwrap_or(1000),
             stream_timers: stream_timers(get("HUB_STREAM_TIMERS_MS")),
-            multihub,
+            // an older compose file passes an empty value when nothing is set
+            old_multihub_setting: get("HUB_MULTIHUB").is_some_and(|v| !py_strip(v).is_empty()),
             threads_per_pair,
             secure,
             token_reconcile_ms,

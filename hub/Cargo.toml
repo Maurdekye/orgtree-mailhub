@@ -7,20 +7,12 @@ publish.workspace = true
 description = "The orgtree mail hub: org-to-org mail across machines (Rust + PostgreSQL)"
 
 [features]
-# What every build and image of the hub includes.
-default = ["multihub"]
-# Opt-in public history and authenticated reads of retained copies only.
-receiver-read = ["dep:aes-gcm"]
 # Opt-in fixed-secure read-only account observation endpoint (POST /api/account/v1/observe).
-# Independent of receiver-read/F4/FEATURES; default-off.
+# Independent of FEATURES; default-off.
 account-observe = []
-# Multi-hub delivery (docs/multi-hub-v1.md): route presence, direct copies,
-# signed route facts and per-registration push assignment. On in a hub that has
-# it unless the operator sets HUB_MULTIHUB=0.
-multihub = ["receiver-read"]
 # Private protocol fixtures only. Never advertised to deployed clients.
 route-test = []
-copy-test = ["route-test", "receiver-read"]
+copy-test = ["route-test"]
 # Only for isolated integration tests. Release builds reject this feature.
 push-test = []
 # Only for tests: a presence clock they can move forward (tests/busy.rs).
@@ -39,7 +31,7 @@ name = "orgtree-mailhub"
 path = "src/main.rs"
 
 [dependencies]
-aes-gcm = { version = "0.10", optional = true }
+aes-gcm = "0.10"
 orgtree-mailhub-routing = { path = "../client/routing" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }

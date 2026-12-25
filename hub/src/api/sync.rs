@@ -211,7 +211,6 @@ struct Cursor {
     base: Option<i64>,
 }
 
-#[cfg(feature = "receiver-read")]
 pub(super) fn membership_head(cursor: &Value) -> ApiResult<i64> {
     Cursor::parse(Some(cursor)).map(|c| c.mail)
 }
@@ -438,36 +437,6 @@ async fn signed_out(c: &impl GenericClient, slug: &str, device: &str) -> Result<
     Ok(db::query_opt(c, "SELECT 1 FROM devices WHERE slug = $1 AND device_id = $2 AND revoked_at IS NOT NULL", &[&slug, &device])
         .await?
         .is_some())
-}
-
-/// Custody, as an ack: the device's cursor says it holds everything up to
-/// there, so mail to the address still queued below it is handed over
-/// (and the senders' v1 polls are owed a "fetched" receipt). A device that
-/// started from now holds nothing at or below its start (`base`), so mail
-/// queued there stays in v1's queue. A message another writer holds right
-/// now is left for the next sync, never waited for, so this can never
-/// deadlock with a receipt or an ack.
-#[cfg(not(feature = "receiver-read"))]
-#[tracing::instrument(level = "debug", skip(c), err(level = "debug", Debug))]
-async fn take_custody(c: &impl GenericClient, slug: &str, upto: i64, base: i64) -> Result<Vec<String>, tokio_postgres::Error> {
-    if upto <= base {
-        return Ok(Vec::new());
-    }
-    let rows = db::query(
-        c,
-        "WITH due AS (
-            SELECT m.n FROM messages m
-             WHERE m.to_slug = $1 AND m.state = 'queued'
-               AND $2 <= COALESCE((SELECT seq FROM mailbox_heads WHERE slug = $1), 0)
-               AND EXISTS (SELECT 1 FROM mailbox_log l WHERE l.slug = $1 AND l.message_n = m.n AND l.seq <= $2 AND l.seq > $4)
-             ORDER BY m.n FOR UPDATE SKIP LOCKED)
-         UPDATE messages m SET state = 'fetched', fetched_at = $3, receipts_pushed = false
-           FROM due WHERE m.n = due.n AND m.state = 'queued'
-         RETURNING m.from_slug",
-        &[&slug, &upto, &clock::now(), &base],
-    )
-    .await?;
-    Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
 struct Batch {
@@ -921,7 +890,6 @@ pub(crate) async fn sync_core(
     let Some(viewer_fp) = callers.iter().find(|c| c.slug == slug).map(|c| c.fingerprint.clone()) else {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     };
-    #[cfg(feature = "receiver-read")]
     let updates = super::route_news::Request::sync(hub, &slug, &viewer_fp, &device, body.get("route_updates"))?;
     // feed_view: this request's viewer entries, made before its first check
     // (a change after it wakes the request) and dropped with the request's
@@ -929,7 +897,6 @@ pub(crate) async fn sync_core(
     let mut watch: Option<crate::feeds::viewers::Watch> = None;
     {
         let c = hub.db.get().await?;
-        #[cfg(feature = "receiver-read")]
         let mut c = c;
         if !super::mail::owner_matches(&c, &slug, &viewer_fp).await? {
             return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
@@ -954,14 +921,11 @@ pub(crate) async fn sync_core(
                 reactions_after = Some(head.get(1));
             }
         }
-        #[cfg(feature = "receiver-read")]
         let senders = {
             super::retention::claim(hub, &mut c, &callers,
                 super::retention::Claim::Sync(&slug, cur.mail, cur.base.unwrap_or(0)))
                 .await?.into_iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>()
         };
-        #[cfg(not(feature = "receiver-read"))]
-        let senders = take_custody(&c, &slug, cur.mail, cur.base.unwrap_or(0)).await?;
         hub.presence.wake(senders.iter().map(String::as_str));
         if let Some(named) = &feeds_view {
             watch = Some(hub.feed_viewers.watch(&crate::feeds::view::keys(&c, named).await?));
@@ -987,10 +951,7 @@ pub(crate) async fn sync_core(
             }
             let slot = hub.presence.slot_of(&slug);
             let mut listener = hub.presence.sync_listener(&slot);
-            #[cfg(feature = "receiver-read")]
             let route_ready = updates.ready(hub).await?;
-            #[cfg(not(feature = "receiver-read"))]
-            let route_ready = false;
             // v2.6.0: soft roster changes so far (read before the check)
             let soft = hub.presence.soft_roster();
             let batch = sync_check(hub, &slug, &viewer_fp, cur, threads_after, reactions_after, feeds_after.as_ref(), feeds_view.as_ref(), client_kinds).await?;
@@ -1083,15 +1044,10 @@ pub(crate) async fn sync_core(
     .await;
     parked.finish();
     let mut out = answer?;
-    #[cfg(feature = "receiver-read")]
     updates.finish(hub, &mut out).await?;
-    if hub.routes_on() {
-        exchange.finish(&mut out).await;
-    }
-    if hub.routes_on() || cfg!(feature = "receiver-read") {
-        if let Some(g) = &guard {
-            g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
-        }
+    exchange.finish(&mut out).await;
+    if let Some(g) = &guard {
+        g.check_now(hub).map_err(crate::tokens::TokenRefusal::into_api_error)?;
     }
     ok(out)
 }
@@ -1762,9 +1718,7 @@ pub async fn offline(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     )
     .await?;
     hub.presence.mark_offline(&target);
-    if hub.routes_on() {
-        hub.routes.offline(&target);
-    }
+    hub.routes.offline(&target);
     ok(json!({ "offline": target }))
 }
 

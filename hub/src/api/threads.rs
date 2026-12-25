@@ -76,10 +76,9 @@ pub(super) fn ago(now: chrono::DateTime<chrono::Utc>, age_ms: i64) -> chrono::Da
 }
 
 /// `age_ms` (docs/multi-hub-v1.md, "One thread on several hubs"): how long
-/// ago the caller's change was decided. Read only while multi-hub delivery is
-/// on; any other hub ignores the field, as before.
-fn age_of(hub: &Hub, body: &serde_json::Map<String, Value>) -> ApiResult<Option<i64>> {
-    match body.get("age_ms").filter(|_| hub.copies_on()) {
+/// ago the caller's change was decided. Hubs before 2.12.0 ignore the field.
+fn age_of(body: &serde_json::Map<String, Value>) -> ApiResult<Option<i64>> {
+    match body.get("age_ms") {
         None => Ok(None),
         Some(v) => match v.as_i64() {
             Some(age) => Ok(Some(age)),
@@ -106,7 +105,7 @@ pub async fn create(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Some(Value::String(o)) if (1..=OP_MAX).contains(&o.len()) && o.bytes().all(|b| (0x21..=0x7e).contains(&b)) => Some(o.clone()),
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, format!("op must be 1 to {OP_MAX} printable ASCII characters without spaces")),
     };
-    let age = age_of(hub, &body)?;
+    let age = age_of(&body)?;
     let (lo, hi) = threads::pair(&me, &with);
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
@@ -210,7 +209,7 @@ pub async fn state(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, "thread_ref must be the thread's id (a string)"),
     };
-    let age = age_of(hub, &body)?;
+    let age = age_of(&body)?;
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
     lock_pair(&tx, &me, &with).await?;

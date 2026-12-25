@@ -7,16 +7,11 @@
 //! differs by its trailing slash.
 
 mod retention;
-#[cfg(mh_copies)]
 mod metadata;
-#[cfg(feature = "receiver-read")]
 mod route_news;
-#[cfg(feature = "receiver-read")]
 mod unread;
-#[cfg(mh_copies)]
 mod payload;
 pub mod blocks;
-#[cfg(mh_copies)]
 pub(crate) mod copies;
 pub mod feeds;
 pub mod lockdown;
@@ -71,32 +66,17 @@ fn method_not_allowed(allow: &'static str) -> Resp {
     r
 }
 
-impl Hub {
-    /// Route presence and push hints: compiled in and switched on
-    /// (`HUB_MULTIHUB`; the private fixtures are always on).
-    pub(crate) fn routes_on(&self) -> bool {
-        cfg!(mh_routes) && (cfg!(feature = "route-test") || self.cfg.multihub)
-    }
-    /// Accepting, signing and settling direct copies: the same switch.
-    pub(crate) fn copies_on(&self) -> bool {
-        cfg!(mh_copies) && (cfg!(feature = "copy-test") || self.cfg.multihub)
-    }
-}
-
 pub struct Hub {
     pub cfg: Config,
     pub db: Db,
     /// Stable non-secret hub identity UUID persisted in `hub_meta` (`hub_id`, v2.10.0).
     pub hub_id: String,
-    /// Set while multi-hub delivery is on: only then does a hub sign copies.
-    #[cfg(mh_copies)]
+    /// The key this hub signs accepted copies with. `None` only in unit-test hubs.
     pub(crate) route_key: Option<crate::route_history::SignerState>,
-    #[cfg(feature = "receiver-read")]
     pub(crate) route_keys: Vec<crate::route_history::public::Entry>,
     pub presence: Presence,
     pub(crate) routes: crate::receiver_routes::Table,
     /// files read and hashed lately (`crate::blobs::Checked`)
-    #[cfg_attr(not(mh_copies), allow(dead_code))]
     pub(crate) checked: crate::blobs::Checked,
     /// the typing heartbeats of the last seconds (feature `typing`; memory
     /// only)
@@ -334,7 +314,6 @@ impl Req {
         let bytes = read_limited(body, MAX_JSON_BODY).await?;
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(o)) => {
-                #[cfg(mh_copies)]
                 if _send && o.contains_key("copy") {
                     copies::validate_raw(&bytes)?;
                 }
@@ -414,9 +393,7 @@ enum Route {
     History,
     DeleteMessage,
     CancelMessage,
-    #[cfg(feature = "receiver-read")]
     MessageRoutes,
-    #[cfg(feature = "receiver-read")]
     UnreadMembership,
     MessageBody,
     DeleteConversation,
@@ -518,7 +495,6 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
         "/api/presence" => (Busy, Method::POST),
         "/api/offline" => (Offline, Method::POST),
         "/api/status" => (Status, Method::POST),
-        #[cfg(feature = "receiver-read")]
         "/api/unread-membership" => (UnreadMembership, Method::POST),
         "/api/conversations" => (Conversations, Method::GET),
         "/api/directory" => (Directory, Method::GET),
@@ -545,8 +521,7 @@ fn route(method: &Method, path: &str) -> Option<Result<Route, &'static str>> {
                 if id.is_empty() {
                     return None;
                 }
-                #[cfg(feature = "receiver-read")]
-                if (*method == Method::GET || (cfg!(mh_copies) && *method == Method::POST))
+                if (*method == Method::GET || *method == Method::POST)
                     && id.strip_suffix("/routes").is_some_and(orgtree_mailhub_routing::wire::valid_route_id) {
                     return Some(Ok(MessageRoutes));
                 }
@@ -780,16 +755,10 @@ async fn handle(hub: &Arc<Hub>, r: Route, req: &mut Req) -> ApiResult {
             let id = req.path.strip_prefix("/api/messages/").unwrap_or_default().to_string();
             history::delete_message(hub, req, &id).await
         }
-        #[cfg(feature = "receiver-read")]
         Route::UnreadMembership => unread::page(hub, req).await,
-        #[cfg(feature = "receiver-read")]
         Route::MessageRoutes => {
             let id = req.path.strip_prefix("/api/messages/").and_then(|p| p.strip_suffix("/routes")).unwrap_or_default().to_string();
-            #[cfg(mh_copies)]
             if req.method == Method::POST {
-                if !hub.copies_on() {
-                    return Ok(method_not_allowed("GET"));
-                }
                 return metadata::publish(hub, req, &id).await;
             }
             retention::get(hub, req, &id).await

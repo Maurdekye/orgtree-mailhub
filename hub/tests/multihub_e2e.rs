@@ -8,7 +8,6 @@
 //! alert per installation, and one answer to "read" and "unsend".
 //!
 //! Disposable databases only. No provider, no socket, no live hub.
-#![cfg(any(feature = "copy-test", feature = "multihub"))]
 mod support;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -27,9 +26,6 @@ use support::{feeds::*, *};
 
 const SENT: &str = "2026-12-20T10:26:00.000Z";
 const READ: &str = "2026-12-20T10:30:00.000Z";
-/// A release build serves multi-hub only with the switch; a fixture build has
-/// no switch and always serves it.
-const SWITCH: &[(&str, &str)] = if cfg!(feature = "multihub") { &[("HUB_MULTIHUB", "1")] } else { &[] };
 
 /// The recipient's installations and the hubs each one is connected to.
 const DESK: (&str, u8, [usize; 2]) = ("desk", 1, [0, 1]);
@@ -95,13 +91,13 @@ async fn subscribe(h: &Arc<Hub>, who: &Id, device: &str, n: u8) {
 
 impl World {
     async fn new(tag: &str) -> World {
-        let (pg, _, first) = feed_hub(tag, SWITCH).await;
+        let (pg, _, first) = feed_hub(tag, &[]).await;
         let mut hubs = vec![first];
         for n in 1..3 {
             let url = pg.fresh_db(&format!("{tag}{n}")).await;
             let data = hubs[0].cfg.data_dir.join(format!("hub{n}"));
             std::fs::create_dir_all(&data).unwrap();
-            hubs.push(hub(&url, &data, SWITCH).await);
+            hubs.push(hub(&url, &data, &[]).await);
         }
         assert_eq!(hubs.iter().map(|h| &h.hub_id).collect::<BTreeSet<_>>().len(), 3);
         let a = register(&hubs[0], "alice").await;

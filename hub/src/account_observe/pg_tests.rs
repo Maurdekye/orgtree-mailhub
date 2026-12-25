@@ -643,9 +643,7 @@ impl Fixture {
             cfg,
             db,
             hub_id,
-            #[cfg(mh_copies)]
             route_key: None,
-            #[cfg(feature = "receiver-read")]
             route_keys: Vec::new(),
             presence: Default::default(),
             routes: Default::default(), checked: Default::default(),

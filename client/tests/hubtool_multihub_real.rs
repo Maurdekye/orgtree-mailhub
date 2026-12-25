@@ -1,11 +1,11 @@
-//! hubtool as the receiver of a message sent to two REAL hubs with multi-hub delivery on,
+//! hubtool as the receiver of a message sent to two REAL hubs,
 //! and the client crate as its sender: observations, planner, copies and route facts.
-//! Needs `HUBTOOL_BIN` and PostgreSQL as `hubtool_real_hub.rs`, and the hub's release
-//! feature; without any of them it FAILS, never skips:
+//! Needs `HUBTOOL_BIN` and PostgreSQL as `hubtool_real_hub.rs`;
+//! without any of them it FAILS, never skips:
 //!
 //! ```text
 //! HUBTOOL_BIN=hubtool/target/debug/hubtool cargo test -p orgtree-mailhub-client \
-//!   --features orgtree-mailhub/multihub --test hubtool_multihub_real
+//!   --test hubtool_multihub_real
 //! ```
 
 #![cfg(not(target_arch = "wasm32"))]
@@ -45,7 +45,7 @@ impl Drop for RealHub {
 }
 
 async fn real_hub(tag: &str) -> RealHub {
-    let (pg, _db_url, hub) = support::feeds::feed_hub(tag, &[("HUB_MULTIHUB", "1")]).await;
+    let (pg, _db_url, hub) = support::feeds::feed_hub(tag, &[]).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
     let app = server::full_app(hub.clone());

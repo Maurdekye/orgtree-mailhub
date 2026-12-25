@@ -32,16 +32,13 @@ use crate::config::Config;
 use crate::db::{self, Db};
 
 // Dormant private diagnostic. No route or startup caller.
-#[cfg(all(
-    feature = "receiver-read",
-    not(any(
-        feature = "route-test",
-        feature = "copy-test",
-        feature = "push-test",
-        feature = "test-clock",
-        feature = "translate-test"
-    ))
-))]
+#[cfg(not(any(
+    feature = "route-test",
+    feature = "copy-test",
+    feature = "push-test",
+    feature = "test-clock",
+    feature = "translate-test"
+)))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod discovery;
 

@@ -45,9 +45,9 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let owner = callers[0].slug.clone();
-    let proof = hub.copies_on().then(|| token(&callers[0]));
+    let proof = token(&callers[0]);
     let tainted = name.contains('\0');
-    let mut hash = proof.as_ref().map(|_| Sha256::new());
+    let mut hash = Sha256::new();
     // the limit is read ONCE per upload: a change applies to later uploads
     let Ok(limit) = blobs::attachment_limit(&hub.cfg) else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "attachment limit configuration is invalid");
@@ -74,7 +74,7 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         // a client that hangs up mid-upload: the guard removes the partial
         let chunk = chunk.map_err(|e| ApiError::Http(StatusCode::BAD_REQUEST, format!("upload interrupted: {e}")))?;
         size = size.checked_add(chunk.len() as u64).ok_or_else(|| ApiError::Http(StatusCode::PAYLOAD_TOO_LARGE, too_large.clone()))?;
-        if let Some(h) = &mut hash { h.update(&chunk); }
+        hash.update(&chunk);
         if size > limit {
             return refuse(StatusCode::PAYLOAD_TOO_LARGE, too_large);
         }
@@ -85,10 +85,10 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     tokio::fs::rename(&files.partial, &files.final_path).await?;
     let declared = py_prefix(py_basename(&name), 255);
     let name = pg_text(if declared.is_empty() { "file".to_string() } else { declared.to_string() });
-    let observed = hash.map(|h| hex::encode(h.finalize()));
+    let observed = hex::encode(hash.finalize());
     let mut c = hub.db.get().await?;
     let tx = c.transaction().await?;
-    check_owner(&tx, &owner, proof.as_deref()).await?;
+    check_owner(&tx, &owner, Some(&proof)).await?;
     db::execute(
         &tx,
         "INSERT INTO attachments (id, owner_slug, name, bytes, created_at, upload_owner, verified_sha256, name_tainted)
@@ -98,10 +98,7 @@ pub async fn upload(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     tx.commit().await?;
     files.committed = true;
     mark_seen(hub, &c, std::slice::from_ref(&owner)).await?;
-    if let Some(hash) = observed {
-        return ok(json!({"id":aid, "name":name, "bytes":size, "sha256":hash}));
-    }
-    ok(json!({ "id": aid, "bytes": size }))
+    ok(json!({"id":aid, "name":name, "bytes":size, "sha256":observed}))
 }
 
 #[tracing::instrument(level = "debug", skip_all, ret(level = "debug"), err(level = "debug", Debug))]
@@ -112,7 +109,7 @@ pub async fn download(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNAUTHORIZED, "no valid org credentials");
     }
     let c = hub.db.get().await?;
-    let file = readable(hub, &c, &callers, &aid).await?;
+    let file = readable(&c, &callers, &aid).await?;
     drop(c);
     let Some(path) = blobs::blob_path(&hub.cfg.blob_dir(), &aid) else { return refuse(StatusCode::GONE, "blob expired") };
     serve_file(RangeAsk::of(req), &path, Some(&file.name), "application/octet-stream").await
@@ -122,7 +119,7 @@ pub async fn download(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
 struct Readable {
     name: String,
     reader: String,
-    target: Option<String>,
+    target: String,
     expected: Option<String>,
     bytes: i64,
     tainted: bool,
@@ -131,7 +128,7 @@ struct Readable {
 /// Who may read an attachment: its owner, or the recipient of the message it
 /// is bound to. The ONE rule, for a download and for a copy alike
 /// (`attachment-copy`): 404 for an unknown id, 403 for anyone else.
-async fn readable(hub: &Hub, c: &impl deadpool_postgres::GenericClient, callers: &[Caller], aid: &str) -> ApiResult<Readable> {
+async fn readable(c: &impl deadpool_postgres::GenericClient, callers: &[Caller], aid: &str) -> ApiResult<Readable> {
     let row = if aid.contains('\0') {
         None
     } else {
@@ -147,7 +144,7 @@ async fn readable(hub: &Hub, c: &impl deadpool_postgres::GenericClient, callers:
         let caller = callers.iter().find(|a| a.slug == slug && (!protected || Some(token(a)) == required))?;
         Some(Readable {
             name: name.clone(), reader: slug.to_owned(), expected: row.get(5), bytes: row.get(6),
-            target: hub.copies_on().then(|| token(caller)),
+            target: token(caller),
             tainted: !protected || row.get(7),
         })
     };
@@ -178,7 +175,7 @@ pub async fn copy(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "from: an attachment id");
     };
     let mut c = hub.db.get().await?;
-    let file = readable(hub, &c, &callers, from).await?;
+    let file = readable(&c, &callers, from).await?;
     let dir = hub.cfg.blob_dir();
     let Some(source) = blobs::blob_path(&dir, from) else { return refuse(StatusCode::GONE, "blob expired") };
     let aid = uuid::Uuid::new_v4().simple().to_string();
@@ -192,16 +189,13 @@ pub async fn copy(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         }
     }
     let size = tokio::fs::metadata(&files.final_path).await?.len();
-    let observed = if file.target.is_some() {
-        let hash = super::transfers::sha256_file(&files.final_path).await?;
-        if Some(size) != u64::try_from(file.bytes).ok() || file.expected.as_ref().is_some_and(|v| v != &hash) {
-            return refuse(StatusCode::GONE, "attachment changed");
-        }
-        Some(hash)
-    } else { None };
+    let observed = super::transfers::sha256_file(&files.final_path).await?;
+    if Some(size) != u64::try_from(file.bytes).ok() || file.expected.as_ref().is_some_and(|v| v != &observed) {
+        return refuse(StatusCode::GONE, "attachment changed");
+    }
     let tx = c.transaction().await?;
-    check_owner(&tx, &file.reader, file.target.as_deref()).await?;
-    let source = readable(hub, &tx, &callers, from).await?;
+    check_owner(&tx, &file.reader, Some(&file.target)).await?;
+    let source = readable(&tx, &callers, from).await?;
     if source.reader != file.reader || source.target != file.target {
         return refuse(StatusCode::FORBIDDEN, "source authorization changed");
     }
@@ -214,9 +208,7 @@ pub async fn copy(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     tx.commit().await?;
     files.committed = true;
     mark_seen(hub, &c, std::slice::from_ref(&file.reader)).await?;
-    let mut response = json!({ "id": aid, "bytes": size, "name": file.name });
-    if let Some(hash) = observed { response["sha256"] = json!(hash); }
-    ok(response)
+    ok(json!({ "id": aid, "bytes": size, "name": file.name, "sha256": observed }))
 }
 
 /// The request's Range and If-Range, read before the response is built (the
@@ -261,16 +253,13 @@ pub async fn message_body(hub: &Arc<Hub>, req: &mut Req, id: &str) -> ApiResult 
     let Some(row) = row else { return refuse(StatusCode::NOT_FOUND, "no such message") };
     let sent = row.get::<_, &str>(2) == me;
     if let Some(env) = row.get::<_, Option<serde_json::Value>>(3) {
-        #[cfg(feature = "receiver-read")]
         let allowed = super::retention::local(&env["route_facts"], hub, id).is_some_and(|f|
             f[if sent { "from_owner" } else { "to_owner" }] == token(&who)
             && super::retention::matches_envelope(&env, f, row.get(8), row.get(9), &row.get(10)));
-        #[cfg(not(feature = "receiver-read"))]
-        let allowed = super::retention::owns(&env["route_facts"], hub, id, &me, &who.fingerprint, sent);
         if !allowed {
             return refuse(StatusCode::FORBIDDEN, "not yours");
         }
-    } else if cfg!(feature = "receiver-read") && row.get::<_, bool>(7) {
+    } else if row.get::<_, bool>(7) {
         return refuse(StatusCode::FORBIDDEN, "not yours");
     }
     // A committed sweep may still have disk work to do. Preserve the

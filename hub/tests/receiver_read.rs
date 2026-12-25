@@ -1,4 +1,4 @@
-//! Run with default features (multi-hub delivery off) and with receiver-read alone. Prepare retained
+//! What a receiver may read of retained copies. Prepare retained
 //! evidence directly in a disposable DB, never through a product send path.
 #![cfg(not(feature = "copy-test"))]
 mod support;
@@ -11,9 +11,6 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use support::{feeds::*, *};
 
-const READ: bool = cfg!(feature = "receiver-read");
-// A hub whose operator turned multi-hub delivery off.
-const OFF: &[(&str, &str)] = &[("HUB_MULTIHUB", "0")];
 const GET: &str = "/api/messages/stored/routes";
 const UNREAD: &str = "/api/unread-membership";
 
@@ -31,91 +28,8 @@ fn owner(a: &Id) -> String {
 }
 
 #[tokio::test]
-async fn legacy_works_and_no_route_writes_or_advertisements() {
-    let (_pg, url, h) = feed_hub("readgate", OFF).await;
-    let a = register(&h, "sender").await;
-    let b = register(&h, "reader").await;
-    let health = Call::new("GET", "/healthz").send(&h).await.json();
-    assert!(health.get("route_key").is_none() && health.get("route_keys").is_none());
-    for flag in [
-        "device_routes_v1",
-        "message_copies_v1",
-        "route_facts_v1",
-        "push_ids_v1",
-        "unread_membership_v1",
-        "retained_copy_reads_v1",
-    ] {
-        assert!(!health["features"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f == flag));
-    }
-    let legacy = post(
-        &h,
-        &a,
-        "/api/send",
-        json!({"to":b.0,"id":"normal","body":"legacy"}),
-    )
-    .await;
-    assert_eq!(legacy["duplicate"], false);
-    let first = post(&h, &b, "/api/sync", json!({"device_id":"reader","wait":0})).await;
-    assert!(first.get("route_updates").is_none());
-    assert_eq!(first["changes"][0]["message"]["body"], "legacy");
-    let sync = post(
-        &h,
-        &b,
-        "/api/sync",
-        json!({"device_id":"reader","wait":0,"route_updates":""}),
-    )
-    .await;
-    assert_eq!(sync.get("route_updates").is_some(), READ);
-    let query = json!({"hub_id":h.hub_id,"slug":b.0,"to_owner":owner(&b),"with":a.0,"from_owner":owner(&a),
-        "thread":null,"thread_ref":null,"sync_cursor":sync["cursor"],"limit":2,"after":null});
-    let page = Call::new("POST", UNREAD)
-        .auth(pair(&b.0, &b.1))
-        .json(query.clone())
-        .send(&h)
-        .await;
-    if READ {
-        assert_eq!(page.code(), 200);
-        assert_eq!(page.json()["legacy_ids"], json!(["normal"]));
-        assert_eq!(
-            Call::new("POST", UNREAD).json(query).send(&h).await.code(),
-            401
-        );
-        // Neither send variant may silently downgrade a copy into v2.
-        for path in ["/api/send", "/api/threads/send"] {
-            assert_eq!(
-                Call::new("POST", path)
-                    .auth(pair(&a.0, &a.1))
-                    .json(json!({"to":b.0,"id":"blocked","body":"x","copy":{}}))
-                    .send(&h)
-                    .await
-                    .code(),
-                422
-            );
-        }
-    } else {
-        assert_eq!(page.code(), 404);
-    }
-    assert_eq!(
-        Call::new("POST", GET)
-            .auth(pair(&a.0, &a.1))
-            .json(json!({}))
-            .send(&h)
-            .await
-            .code(),
-        405
-    );
-    let c = sql_client(&url).await;
-    assert!(c.query_one("SELECT NOT EXISTS(SELECT FROM route_signing) AND NOT EXISTS(SELECT FROM route_public_keys)
-        AND NOT EXISTS(SELECT FROM route_update_heads) AND NOT EXISTS(SELECT FROM messages WHERE id='blocked')",&[]).await.unwrap().get::<_,bool>(0));
-}
-
-#[tokio::test]
 async fn retained_public_history_and_local_facts_are_owner_bound() {
-    let (_pg, url, h) = feed_hub("readowner", OFF).await;
+    let (_pg, url, h) = feed_hub("readowner", &[]).await;
     let a = register(&h, "alice").await;
     let b = register(&h, "bob").await;
     let from = owner(&a);
@@ -165,9 +79,15 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
     let id = h.hub_id.clone();
     drop(h);
     let c = sql_client(&url).await;
-    c.execute("INSERT INTO route_public_keys(hub_id,version,public_key,is_current) VALUES($1,'1',$2,true)",&[&id,&&pk[..]]).await.unwrap();
+    // the fixture's key in place of the one the hub made at its first start
+    for (sql, raw) in [
+        ("UPDATE route_signing SET seed=$2 WHERE hub_id=$1", [73; 32]),
+        ("UPDATE route_public_keys SET public_key=$2 WHERE hub_id=$1", pk),
+    ] {
+        assert_eq!(c.execute(sql, &[&id, &&raw[..]]).await.unwrap(), 1);
+    }
     c.execute(
-        "INSERT INTO hub_meta(k,v) VALUES('route_signer_initialized',$1)",
+        "UPDATE hub_meta SET v=$1 WHERE k='route_signer_initialized'",
         &[&json!({"hub_id":id,"root":sha256(&pk)})],
     )
     .await
@@ -178,7 +98,7 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
     )
     .await
     .unwrap();
-    let h = hub(&url, &data, OFF).await;
+    let h = hub(&url, &data, &[]).await;
     let health = Call::new("GET", "/healthz").send(&h).await.json();
     let get = |who: &Id| Call::new("GET", GET).auth(pair(&who.0, &who.1));
     let page = get(&b).send(&h).await;
@@ -191,32 +111,12 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
     .await;
     let row = &s["changes"][0]["message"];
     assert_eq!(row["id"], "stored");
-    if !READ {
-        assert_eq!(page.code(), 405);
-        assert!(
-            health.get("route_key").is_none()
-                && row.get("route_facts").is_none()
-                && s.get("route_updates").is_none()
-        );
-        return;
-    }
     assert_eq!(health["route_key"]["public_key"], B64.encode(pk));
     assert_eq!(health["route_keys"][0], health["route_key"]);
     assert_eq!(page.json()["route_facts"], facts);
     assert_eq!(row["route_facts"], facts);
     assert_eq!(s["route_updates"]["reset"], true);
     assert_eq!(Call::new("GET", GET).send(&h).await.code(), 401);
-    let mut next = facts.clone();
-    next["settled"] = json!(true);
-    assert_eq!(
-        Call::new("POST", GET)
-            .auth(pair(&a.0, &a.1))
-            .json(next)
-            .send(&h)
-            .await
-            .code(),
-        405
-    );
     assert_eq!(get(&a).send(&h).await.json()["route_facts"], facts);
     assert_eq!(
         Call::new("POST", "/api/send")
@@ -377,15 +277,8 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
         .unwrap()
         .iter()
         .all(|ev| ev["message"].get("route_facts").is_none()));
-    assert_eq!(
-        c.query_one("SELECT count(*) FROM route_signing", &[])
-            .await
-            .unwrap()
-            .get::<_, i64>(0),
-        0
-    );
     drop(h);
-    let secure = hub(&url, &data, &[("HUB_SECURE", "1"), ("HUB_MULTIHUB", "0")]).await;
+    let secure = hub(&url, &data, &[("HUB_SECURE", "1")]).await;
     let redacted = Call::new("GET", "/healthz").send(&secure).await.json();
     assert_eq!(redacted["secure"], true);
     assert!(redacted.get("route_key").is_none() && redacted.get("route_keys").is_none());
@@ -393,30 +286,31 @@ async fn retained_public_history_and_local_facts_are_owner_bound() {
     drop(secure);
     c.execute("UPDATE hub_meta SET v=jsonb_set(v,'{root}',to_jsonb('wrong'::text)) WHERE k='route_signer_initialized'",&[]).await.unwrap();
     assert!(mailhub::server::prepare(cfg.clone()).await.is_err());
-    c.execute(
+    // a lost signing key is never replaced by a new one: the evidence it signed is still here
+    for sql in [
         "DELETE FROM hub_meta WHERE k='route_signer_initialized'",
-        &[],
-    )
-    .await
-    .unwrap();
+        "DELETE FROM route_signing",
+    ] {
+        assert_eq!(c.execute(sql, &[]).await.unwrap(), 1);
+    }
     assert!(mailhub::server::prepare(cfg).await.is_err());
 }
 
-// Reserving a non-legacy row must not bypass either send guard. The
-// reservation depends only on envelope presence, even before verification.
-#[cfg(feature = "receiver-read")]
+// The sender's own message ids stay theirs under a block or a lockdown: a
+// repeat of ordinary mail is a duplicate, and the id of a retained copy is
+// taken for a plain send. A new id is refused by the guard.
 #[tokio::test]
-async fn retained_ids_obey_send_guards_but_legacy_retries_survive() {
-    let (_pg, url, h) = feed_hub("readguards", OFF).await;
+async fn retained_ids_stay_taken_and_legacy_retries_survive_the_send_guards() {
+    let (_pg, url, h) = feed_hub("readguards", &[]).await;
     let a = register(&h, "sender").await;
     let b = register_kind(&h, "recipient", "org").await;
-    let send = |id: &str, part: Value| {
+    let send = |id: &str| {
         Call::new("POST", "/api/send")
             .auth(pair(&a.0, &a.1))
-            .json(json!({"id":id,"to":b.0,"body":"original","body_part":part}))
+            .json(json!({"id":id,"to":b.0,"body":"original"}))
     };
     for id in ["ordinary", "reserved"] {
-        assert_eq!(send(id, Value::Null).send(&h).await.code(), 200);
+        assert_eq!(send(id).send(&h).await.code(), 200);
     }
     let c = sql_client(&url).await;
     assert_eq!(
@@ -428,9 +322,7 @@ async fn retained_ids_obey_send_guards_but_legacy_retries_survive() {
         .unwrap(),
         1
     );
-    assert_eq!(send("reserved", Value::Null).send(&h).await.code(), 409);
-    // Block alone exercises the locked decision. During lockdown a bad
-    // body_part would instead give 422 if we skipped the pre-body decision.
+    assert_eq!(send("reserved").send(&h).await.code(), 409);
     for (locked, blocked) in [(false, true), (true, true), (true, false)] {
         post(&h, &b, "/api/lockdown", json!({"on":locked,"allow":[]})).await;
         post(
@@ -440,19 +332,12 @@ async fn retained_ids_obey_send_guards_but_legacy_retries_survive() {
             json!({"address":a.0,"blocked":blocked}),
         )
         .await;
-        let refusal = send("unseen", Value::Null).send(&h).await;
+        let refusal = send("unseen").send(&h).await;
         assert_eq!(refusal.code(), 403);
         let expected = refusal.json();
         assert_eq!(expected[if blocked { "blocked_by" } else { "locked" }], b.0);
-        for part in [Value::Null, json!(false)] {
-            if !locked && !part.is_null() {
-                continue;
-            }
-            let result = send("reserved", part).send(&h).await;
-            assert_eq!(result.code(), 403);
-            assert_eq!(result.json(), expected);
-        }
-        let retry = send("ordinary", Value::Null).send(&h).await;
+        assert_eq!(send("reserved").send(&h).await.code(), 409);
+        let retry = send("ordinary").send(&h).await;
         assert_eq!(retry.code(), 200);
         assert_eq!(retry.json()["duplicate"], true);
     }
@@ -465,10 +350,9 @@ async fn retained_ids_obey_send_guards_but_legacy_retries_survive() {
     );
 }
 
-#[cfg(feature = "receiver-read")]
 #[tokio::test]
 async fn withheld_poll_and_previews_do_not_publish_or_stamp_damaged_rows() {
-    let (_pg, url, h) = feed_hub("readhold", OFF).await;
+    let (_pg, url, h) = feed_hub("readhold", &[]).await;
     let a = register(&h, "writer").await;
     let b = register(&h, "reader").await;
     let c = sql_client(&url).await;
@@ -517,10 +401,9 @@ async fn withheld_poll_and_previews_do_not_publish_or_stamp_damaged_rows() {
     assert_eq!(c.query_one("SELECT count(*) FROM messages WHERE state='queued' AND fetched_at IS NULL AND polled_at IS NULL AND id<>'normal'",&[]).await.unwrap().get::<_,i64>(0),2);
 }
 
-#[cfg(feature = "receiver-read")]
 #[tokio::test]
 async fn remaining_reservations_are_not_legacy_mail_or_unread_ids() {
-    let (_pg, url, h) = feed_hub("readtrace", OFF).await;
+    let (_pg, url, h) = feed_hub("readtrace", &[]).await;
     let a = register(&h, "writer").await;
     let b = register(&h, "reader").await;
     let c = sql_client(&url).await;

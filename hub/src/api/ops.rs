@@ -66,14 +66,7 @@ pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     });
     let on_door = req.on_door;
     if !redacted {
-        #[cfg(mh_copies)]
         super::copies::health(hub, &mut health);
-        #[cfg(feature = "receiver-read")]
-        if hub.copies_on() {
-        } else if let Some(current) = hub.route_keys.last() {
-            health["route_keys"] = Value::Array(hub.route_keys.iter().map(|k| k.wire.clone()).collect());
-            health["route_key"] = json!({"version":current.version, "public_key":current.wire["public_key"]});
-        }
         // A hub whose connections are all in use is busy, not down: it says so
         // soon, without what it would have to count. (The container's health
         // check waits 3 s, and an unhealthy hub may be restarted.)
@@ -139,13 +132,11 @@ fn features(hub: &Hub) -> Vec<&'static str> {
     if hub.cfg.stream_max > 0 {
         f.push("stream");
     }
-    if cfg!(feature = "multihub") && hub.cfg.multihub {
-        f.extend(MULTIHUB_FEATURES);
-    }
+    f.extend(MULTIHUB_FEATURES);
     f
 }
 
-/// Multi-hub delivery (docs/multi-hub-v1.md), told only while it is served.
+/// Multi-hub delivery (docs/multi-hub-v1.md), always served.
 /// `retained_copy_reads_v1` and `unread_membership_v1` promise a party the
 /// verified reads of its own accepted copies (docs/receiver-read.md).
 const MULTIHUB_FEATURES: &[&str] = &[
