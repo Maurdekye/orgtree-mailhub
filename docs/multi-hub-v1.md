@@ -99,7 +99,7 @@ Example response fragments (symbolic owners, aliases, revisions and selectors).
     {"address":"alex.123456","owner":"R","devices":[{"alias":"a","ttl_ms":54000}],
      "legacy_present":true,"all_duplicate_safe":false,"ttl_ms":54000,
      "closed":["b"],"closed_legacy":true}
-  ]},
+  ],"listening_ms":734000},
   "push_dedup":{"epoch":42,"rev":"p9","reset":true,"next":null,"peers":[
     {"address":"alex.123456","owner":"R","entries":[{"group":"g","selector":"s"}],"ttl_ms":54000}
   ]}
@@ -163,6 +163,29 @@ after 30 days without a receive. Callers that poll without a device ID share the
 address's one queue and count as one device. A hub that starts takes devices it
 knows from before into the list as `closed_legacy`, until they advertise.
 
+**How long the hub has listened.** A `routes` answer that isn't an error may
+carry `listening_ms`: for how many milliseconds this hub process has been taking
+receives from devices. The hub counts from the moment all its listeners serve,
+after it read the stored devices, by a clock that never jumps. It is the hub's
+own measure: no caller compares it with a wall clock or with another hub's. It
+is measured when the answer is written, on every page. It is not part of `rev`
+and not news: a parked request is never answered because of it. Its bytes count
+in the budget. A sender uses it only as rule 0 of section 3 says. A missing
+member, or one that isn't a whole number of 0 or more, means 0; an older hub
+never sends it and an older app ignores it.
+
+The time only shortens a wait. What keeps a device's copy is the stored list
+above, which names the device as closed whenever no lease of this process shows
+it as open: after a restart, and also when the process ran on while nothing
+could reach it. So the hub **leaves the member out** as long as it knows of a
+device that list can't name: one whose entry it couldn't write, until a write
+for that device works (or 30 days pass), and an address with more live sessions
+than the hub tracks one by one. It remembers a limited number of them; beyond
+that it leaves the member out until it restarts. A receive whose device was
+signed out or removed in the meantime is no such case: that device isn't named
+while open either. A hub host that was suspended may show a device as open
+for up to 90 seconds after waking, as before; that hub gets its copy either way.
+
 For the following hashes, frame each argument with a four-byte unsigned
 big-endian byte length, including the domain. Encode strings as UTF-8, the
 epoch as ASCII decimal without padding. Use the first 16 digest bytes.
@@ -212,8 +235,17 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
 0. Losing the connection to a hub, or an answer that can't be used, says nothing
    about who is there. Keep what the hub last said, in memory, for 30 days. It
    counts while the hub is down, until its first complete answer afterwards and
-   for 5 minutes after that one: a hub that restarted knows nobody until each
-   device asks it again. A connected hub is otherwise believed at once. Plan with
+   for 5 minutes after that one, less that answer's `listening_ms` (section 2):
+   a hub that restarted shows nobody as open until each device asks it again,
+   and one that has listened for 5 minutes or more is believed at its first
+   complete answer. Only that first answer sets the time. A later one doesn't
+   move it, and an answer that can't be used or a page that isn't the last sets
+   nothing. Without the member the 5 minutes are whole. Known limit: an old app
+   without duplicate protection that was open when the connection was lost is
+   remembered as such only during this wait. Afterwards the hub names it as
+   `closed_legacy` until it asks again, and rule 4 may then send to two hubs
+   that both reach it, so it can show a message twice. Rule 4 accepts the same
+   for old apps that are closed. A connected hub is otherwise believed at once. Plan with
    the usable hubs, then add a hub that is down when it reached a device none of
    the chosen ones does: its copy is owed, sent when it is back (section 4), and
    doesn't hold up "sent". A device that is only remembered on a usable hub adds
@@ -229,7 +261,8 @@ endpoint key (bytewise UTF-8 order). Retain the best eligible endpoint per hub.
    stores, per hub and with its verified id, only which owners (its own too)
    count as being there and whether an old app is among them, never an alias.
    After a restart each of them is owed a copy on that hub like a device that
-   can't be compared, until the hub has answered for 5 minutes, or for 30 days.
+   can't be compared, until the hub has answered for 5 minutes less its
+   `listening_ms`, or for 30 days.
 1. Expired, missing or different-day observations contribute no aliases and
    set `unknown`. Let D be the union of fresh observations before eligibility
    and R the union after. Report sorted `uncovered` = D minus selected coverage.
