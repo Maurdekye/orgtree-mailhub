@@ -54,7 +54,5 @@ for GET and journal metadata, which do not carry a message envelope.
 
 The poll window still stops at 500 candidates. There is no per-request
 participation signal. Old readers can ignore extensions on a valid copy.
-This patch does not authorize mixed-client rollout, receipt policy changes,
-protected dispatch, queue progress, or discovery. Keep the debug fixture
-separate from product signature verification. Exercise receiver_read in
-both modes before using the source candidate.
+Keep the debug fixture separate from
+product signature verification (hub/tests/receiver_read.rs).
