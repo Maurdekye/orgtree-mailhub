@@ -283,6 +283,100 @@ fn a_hub_that_is_back_is_counted_until_its_devices_had_time_to_return() {
     assert_eq!(plan(&c, &ways, DAY, 20), ("h1".into(), true));
 }
 
+/// An answer that says how long the hub has been listening for devices.
+fn listened(mut routes: Value, listening: Value) -> Value {
+    routes["listening_ms"] = listening;
+    routes
+}
+
+#[test]
+fn a_hub_that_has_listened_long_enough_is_believed_at_its_first_answer() {
+    let to = owner('b');
+    let ways = [way("h1", Some(&to)), way("h2", Some(&to))];
+    let nobody = || page(json!([]));
+    // the app lost the connection, the hub ran on: its devices had their time already
+    for long in [5 * MINUTE, 5 * MINUTE + 1, 400 * 24 * HOUR, u64::MAX] {
+        let mut b = one_down(0);
+        hear(&mut b, "h2", 2, listened(nobody(), json!(long)), DAY, 20);
+        assert_eq!(plan(&b, &ways, DAY, 30), ("h1".into(), true), "listening {long}");
+    }
+    // it started two minutes ago: three minutes are left
+    let mut b = one_down(0);
+    hear(&mut b, "h2", 2, listened(nobody(), json!(2 * MINUTE)), DAY, 20);
+    assert_eq!(plan(&b, &ways, DAY, 30).0, "h1+h2");
+    // a later answer's longer time doesn't move the first one's
+    hear(&mut b, "h2", 2, listened(nobody(), json!(5 * MINUTE)), DAY, 3 * MINUTE);
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 3 * MINUTE + 20);
+    assert_eq!(plan(&b, &ways, DAY, 3 * MINUTE + 19).0, "h1+h2");
+    assert_eq!(plan(&b, &ways, DAY, 3 * MINUTE + 20), ("h1".into(), true));
+    // lost twice: each first answer counts by its own time, and a hub that restarted starts over
+    let mut b = one_down(0);
+    hear(&mut b, "h2", 2, listened(nobody(), json!(4 * MINUTE)), DAY, 20);
+    b.lost("h2", 30);
+    hear(&mut b, "h2", 3, listened(nobody(), json!(10)), DAY, 40);
+    hear(&mut b, "h1", 1, devices(&[1], false), DAY, 5 * MINUTE + 30);
+    assert_eq!(plan(&b, &ways, DAY, 5 * MINUTE + 29).0, "h1+h2", "it restarted");
+    assert_eq!(plan(&b, &ways, DAY, 5 * MINUTE + 30).0, "h1");
+    // POSITIVE CONTROL: a time that can't be read is no time, and the answer is still used
+    for bad in [json!("300000"), json!(-1), json!(300000.5), json!(null), json!([300000]), json!(true)] {
+        let mut b = one_down(0);
+        hear(&mut b, "h2", 2, listened(nobody(), bad.clone()), DAY, 20);
+        assert_eq!(plan(&b, &ways, DAY, 30).0, "h1+h2", "{bad}");
+        hear(&mut b, "h1", 1, devices(&[1], false), DAY, 5 * MINUTE + 20);
+        hear(&mut b, "h2", 2, nobody(), DAY, 5 * MINUTE + 20);
+        assert_eq!(plan(&b, &ways, DAY, 5 * MINUTE + 20).0, "h1", "{bad}: the answer itself counted");
+    }
+}
+
+#[test]
+fn a_long_listening_hub_still_gets_the_copy_of_a_device_it_names_as_closed() {
+    // The hub ran on while nothing reached it (its tunnel was down, the PC slept): every
+    // device's time ran out, and it names them as closed. Its long time forgets none of them.
+    let to = owner('b');
+    let ways = [way("h1", Some(&to)), way("h2", Some(&to))];
+    let mut b = one_down(0);
+    hear(&mut b, "h2", 2, listened(known(&[], &[2], false), json!(9 * HOUR)), DAY, 20);
+    assert_eq!(plan(&b, &ways, DAY, 30), ("h1+h2".into(), true));
+    // a device without a name there
+    let mut b = one_down(0);
+    hear(&mut b, "h2", 2, listened(known(&[], &[], true), json!(9 * HOUR)), DAY, 20);
+    assert_eq!(plan(&b, &ways, DAY, 30), ("h1+h2".into(), true));
+    // an answer that can't be used forgets nobody, whatever time it carries
+    let mut b = one_down(0);
+    hear(&mut b, "h2", 2, listened(json!({"error": "reset"}), json!(9 * HOUR)), DAY, 20);
+    assert_eq!(plan(&b, &ways, DAY, 30).0, "h1+h2");
+    // nor does a page that isn't the last one
+    let mut b = one_down(0);
+    let mut first = listened(page(json!([])), json!(9 * HOUR));
+    first["next"] = json!("more");
+    hear(&mut b, "h2", 2, first, DAY, 20);
+    assert_eq!(plan(&b, &ways, DAY, 30).0, "h1+h2");
+}
+
+#[test]
+fn after_a_restart_a_long_listening_hub_is_believed_at_its_first_answer() {
+    let to = owner('b');
+    let on = [way("h1", Some(&to)), way("h2", Some(&to))];
+    let was = two(all(&[1], false), all(&[2], false));
+    let nobody = || page(json!([]));
+    // the device left h2 while the app was closed: no extra copy from the first answer on
+    let mut b = restarted(&was, 10);
+    hear(&mut b, "h1", 5, listened(all(&[1], false), json!(HOUR)), DAY, 10);
+    hear(&mut b, "h2", 5, listened(nobody(), json!(HOUR)), DAY, 10);
+    assert_eq!(plan(&b, &on, DAY, 20), ("h1".into(), true));
+    assert!(b.people("h2", DAY, 20).is_empty());
+    // it is closed there: the hub says so, and gets its copy
+    let mut b = restarted(&was, 10);
+    hear(&mut b, "h1", 5, listened(all(&[1], false), json!(HOUR)), DAY, 10);
+    hear(&mut b, "h2", 5, listened(known(&[], &[2], false), json!(HOUR)), DAY, 10);
+    assert_eq!(plan(&b, &on, DAY, 20), ("h1+h2".into(), true));
+    // POSITIVE CONTROL: a hub that says no time is waited for as before
+    let mut b = restarted(&was, 10);
+    hear(&mut b, "h1", 5, all(&[1], false), DAY, 10);
+    hear(&mut b, "h2", 5, nobody(), DAY, 10);
+    assert_eq!(plan(&b, &on, DAY, 20).0, "h1+h2");
+}
+
 #[test]
 fn an_answer_that_could_not_be_used_forgets_nobody() {
     let to = owner('b');
