@@ -10,8 +10,8 @@ use crate::{
 use serde_json::Map;
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Mutex, MutexGuard, OnceLock,
     },
     time::Instant,
 };
@@ -25,6 +25,38 @@ const MAX_KEYS: usize = 128;
 /// How long before a caller's rows end a waiting request may already be
 /// answered: time for the answer to travel and for the next request.
 const EARLY: u64 = 5_000;
+/// How many devices without a row are remembered one by one. Beyond it the hub
+/// stops saying how long it has listened, until it restarts.
+const UNSTORED_MAX: usize = 1024;
+/// A device this process heard from and has no row in route_devices for: after
+/// its lease nothing names it to senders. As long as there is one, the hub
+/// doesn't say how long it has listened (`listening_ms`), and senders give its
+/// devices the time to come back as after a restart.
+#[derive(Default)]
+struct Unstored {
+    /// (address, device): since when
+    keys: BTreeMap<(String, String), u64>,
+    full: bool,
+}
+/// The device part of an address with more live sessions than the table
+/// holds: no device ID has a NUL.
+const OVERFLOW: &str = "\0overflow";
+/// `,"listening_ms":` and the longest number
+const LISTENING_BYTES: usize = 40;
+
+impl Hub {
+    /// Call once every listener serves, after the stored devices were read.
+    #[doc(hidden)]
+    pub fn listening(&self) {
+        self.routes.serve();
+    }
+    /// Move the clock of the device leases forward (feature `test-clock`,
+    /// tests only): what 90 seconds do to a lease, without waiting for them.
+    #[cfg(feature = "test-clock")]
+    pub fn advance_routes(&self, by: std::time::Duration) {
+        self.routes.skew.fetch_add(by.as_millis() as u64, Ordering::AcqRel);
+    }
+}
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Slot {
     Nonce([u8; 32]),
@@ -83,6 +115,11 @@ struct Live {
 
 pub(crate) struct Table {
     start: Instant,
+    /// tests only (feature `test-clock`): time that passed without waiting
+    skew: AtomicU64,
+    /// when every listener began to serve, on this clock
+    serving: OnceLock<u64>,
+    unstored: Mutex<Unstored>,
     entries: Mutex<BTreeMap<Key, Entry>>,
     changed: watch::Sender<()>,
     turn: AtomicUsize,
@@ -95,6 +132,9 @@ impl Default for Table {
         Self {
             secret,
             start: Instant::now(),
+            skew: AtomicU64::new(0),
+            serving: OnceLock::new(),
+            unstored: Default::default(),
             entries: Default::default(),
             changed: watch::channel(()).0,
             turn: AtomicUsize::new(0),
@@ -103,7 +143,37 @@ impl Default for Table {
 }
 impl Table {
     fn now(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
+        (self.start.elapsed().as_millis() as u64).saturating_add(self.skew.load(Ordering::Acquire))
+    }
+    /// Every listener serves from now on: devices can be heard.
+    pub(crate) fn serve(&self) {
+        let _ = self.serving.set(self.now());
+    }
+    /// `listening_ms`: how long this process has been taking receives from
+    /// devices, by a clock that never jumps. None before the listeners serve,
+    /// and while a device is known that could not be stored: its absence from
+    /// the lists would then say nothing.
+    fn listening(&self) -> Option<u64> {
+        let (now, start) = (self.now(), *self.serving.get()?);
+        let mut u = self.unstored.lock().unwrap_or_else(|p| p.into_inner());
+        // after 30 days a stored device isn't named either
+        u.keys.retain(|_, at| now.saturating_sub(*at) < 30 * DAY);
+        (!u.full && u.keys.is_empty()).then(|| now.saturating_sub(start))
+    }
+    /// Whether this device's row could be written. Not part of an `Entry`:
+    /// those go with their lease.
+    fn stored(&self, slug: &str, device: &str, ok: bool) {
+        let mut u = self.unstored.lock().unwrap_or_else(|p| p.into_inner());
+        if ok {
+            if !u.keys.is_empty() {
+                u.keys.remove(&(slug.to_owned(), device.to_owned()));
+            }
+        } else if u.keys.len() < UNSTORED_MAX {
+            let now = self.now();
+            u.keys.entry((slug.to_owned(), device.to_owned())).or_insert(now);
+        } else if !u.keys.contains_key(&(slug.to_owned(), device.to_owned())) {
+            u.full = true;
+        }
     }
     fn lock(&self) -> MutexGuard<'_, BTreeMap<Key, Entry>> {
         self.entries.lock().unwrap_or_else(|p| p.into_inner())
@@ -283,6 +353,8 @@ impl<'a> Exchange<'a> {
                 if cold.is_empty() {
                     key.1 = Slot::Overflow;
                     bad = true;
+                    // it gets no row, so nothing names it once its lease is over
+                    table.stored(slug, OVERFLOW, false);
                 } else {
                     for k in cold {
                         entries.remove(&k);
@@ -431,7 +503,11 @@ impl<'a> Exchange<'a> {
         let table = &self.hub.routes;
         for s in &mut self.sessions {
             if !s.bad && authorized(self.hub, s.token.as_deref()) {
-                if let Err(e) = s.keep(self.hub).await {
+                // Ok without a row is a device that was signed out or removed: it isn't
+                // named while open either.
+                let kept = s.keep(self.hub).await;
+                table.stored(&s.slug, s.device.as_deref().unwrap_or_default(), kept.is_ok());
+                if let Err(e) = kept {
                     tracing::warn!(error = %format!("{e:#}"), "could not keep a device for senders");
                 }
             }
@@ -506,14 +582,21 @@ impl<'a> Exchange<'a> {
             if budget < 128 {
                 continue;
             }
-            let page = if s.bad && section == "routes" {
+            // Said per answer and never part of `rev` or of `news()`: a growing
+            // time is no news. Its bytes come out of the page's budget.
+            let listening = if section == "routes" { table.listening() } else { None };
+            let room = if listening.is_some() { LISTENING_BYTES } else { 0 };
+            let mut page = if s.bad && section == "routes" {
                 json!({"error":"invalid_route"})
             } else {
                 match view.snapshot(self.hub, s, req, section) {
-                    Ok(snapshot) => snapshot.since(self.asked, table.now()).page(req, budget),
+                    Ok(snapshot) => snapshot.since(self.asked, table.now()).page(req, budget.saturating_sub(room)),
                     Err(error) => error,
                 }
             };
+            if let (Some(ms), None) = (listening, page.get("error")) {
+                page["listening_ms"] = json!(ms);
+            }
             let bytes = serde_json::to_vec(&page).unwrap().len() + overhead;
             if bytes > remaining {
                 continue;

@@ -157,6 +157,9 @@ pub async fn serve(cfg: Config) -> Result<()> {
         });
     }
     let stop = hub.shutdown.clone();
+    // Both doors are bound and the stored devices are read: from here on the hub
+    // counts how long it has been listening for devices (`listening_ms`).
+    hub.listening();
     let full = axum::serve(
         full_listener,
         full_app(hub.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
