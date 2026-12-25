@@ -24,15 +24,17 @@
   Selectors are good for their window and the next. [verified:
   hub/src/receiver_routes/, hub/tests/{device_routes,stream}.rs]
 
-- 2026-12-22: Cargo feature `multihub` (in the default features) serves
-  multi-hub delivery and advertises its six capabilities unless
-  `HUB_MULTIHUB=0` (USER 2026-12-22: on by default). hub/build.rs turns the feature or a test fixture into
-  `cfg(mh_routes)` / `cfg(mh_copies)`; every request path also asks
-  `Hub::routes_on()` / `copies_on()`. Off behaves as receiver-read and
-  never mints a signer. A new owner's
+- 2026-12-25: Every hub serves multi-hub delivery and advertises its six
+  capabilities; there is no setting and no Cargo feature for it (`multihub` and
+  `receiver-read` are gone). Whether to use it is the sending app's choice.
+  `HUB_MULTIHUB` in an environment is ignored with any value and logged once at
+  start. Clients still handle hubs that lack it. [decided: user 2026-12-25
+  m354c72a72417, m6375615f9f38; verified: hub/tests/multihub_switch.rs]
+
+- 2026-12-22: A new owner's
   registration refiles the old owner's thread copies as main mail: verified
   evidence with a changed filing reads as plain mail and must not answer
-  503 for the recipient's whole page. [verified: hub/tests/multihub_switch.rs,
+  503 for the recipient's whole page. [verified:
   hub/tests/copy_acceptance/unread.rs, hub/src/api/retention.rs]
 
 - 2026-12-21: Private receiver hardening. Never strip an invalid or hidden
@@ -41,11 +43,8 @@
   locks. No participation signal or queue-progress claim.
   [verified: docs/receiver-read.md, hub/src/api/{mail,retention}.rs]
 
-- 2026-12-21: Private Cargo receiver-read adds verification of retained
-  local facts and authenticated reads only. No signing, copy submission,
-  route publication or advertised capability. Keep copy-test and route-test
-  debug-only. Existing migrations still apply in default builds. Use only
-  disposable data until cleared. [verified: docs/receiver-read.md,
+- 2026-12-21: Retained copies are read only through a verified local fact.
+  Keep copy-test and route-test debug-only. [verified: docs/receiver-read.md,
   hub/src/api/retention.rs, hub/src/route_history.rs, hub/tests/receiver_read.rs]
 
 - 2026-12-20: Private schema 35 on disposable databases only. Keep

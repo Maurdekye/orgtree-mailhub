@@ -331,7 +331,7 @@ the lists below. They need nothing from a hub that v2 doesn't have.
   its copy for the sender's devices.
 * **A new thread** is made first on the hub this choice gives for a message.
 
-**A hub that names no devices** (it is older, or has several hubs turned off) can only
+**A hub that names no devices** (it is older than 2.12.0, or a 2.12.x hub with this turned off) can only
 take a message alone. What it does tell is whether an address is online:
 
 * An organization is one device. Online there, it is reached there, as long as the
