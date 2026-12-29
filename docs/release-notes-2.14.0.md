@@ -8,10 +8,12 @@
 - **Mentions written until now keep working.**
 - **Two hubs with the same short name:** if you're on both, a mention adds a few characters of the hub's id, such as `@feed:star-hub_c4d1e2/shop-app`.
 - **Restoring a backup is safe for the apps now.** Start the hub once with `HUB_RESTORED` set to a new id, such as the time. Devices then keep the messages they have and get all new ones. [Backup and restore](OPERATIONS.md#backup-and-restore) has the steps and what a restore can't bring back.
-- **hubtool** writes and reads the short names, and `--hub` accepts one too.
+- **hubtool 1.3.0** writes and reads the short names, and `--hub` accepts one too.
 
 ## Before you update
 
+- **Use the new `compose.yaml` too.** An older one doesn't pass `HUB_SLUG` and `HUB_RESTORED` on to the hub.
 - **If the hub's name has no Latin letters or digits,** set `HUB_SLUG` too. The hub asks for it otherwise.
 - **You need new versions of Orgtree and Hubchat** to click the new mentions. Older versions show them as plain text.
-- **Going back** to 2.13.0 works without restoring a backup.
+- **Going back** to 2.13.0 works without restoring a backup: the database stays at schema 37.
+- **Coming from 2.11.0 or older,** first read [the notes for 2.12.0](release-notes-2.12.0.md) and make the backup they describe.
