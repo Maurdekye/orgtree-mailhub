@@ -12,6 +12,7 @@ use super::error::FeedError;
 use super::visibility::View;
 use crate::clock;
 use crate::db;
+use crate::restored::{BASE_SQL, FEED_BASE_SQL};
 
 /// A feed id: 1 to 64 lowercase letters and digits in groups joined by
 /// single hyphens (the thread rule).
@@ -119,8 +120,9 @@ pub async fn create_or_lock(tx: &impl GenericClient, slug: &str, name: Option<&s
     let name_by_fp = name.map(|_| by.fp.as_str());
     let inserted = db::execute(
         tx,
-        "INSERT INTO feeds (slug, created_at, name, name_at, name_by, name_by_fp, empty_since) VALUES ($1, $2, $3, $4, $5, $6, $2)
-         ON CONFLICT (slug) DO NOTHING",
+        &format!("INSERT INTO feeds (slug, created_at, name, name_at, name_by, name_by_fp, empty_since, head_seq, floor_seq, change_seq, changes_floor, fanned_through)
+         SELECT $1::text, $2::timestamptz, $3::text, $4::timestamptz, $5::text, $6::text, $2::timestamptz, f.n, f.n, b.n, b.n, b.n FROM (SELECT {FEED_BASE_SQL} AS n) f, (SELECT {BASE_SQL} AS n) b
+         ON CONFLICT (slug) DO NOTHING"),
         &[&slug, &now, &name, &name_at, &name_by, &name_by_fp],
     )
     .await

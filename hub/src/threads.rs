@@ -954,10 +954,11 @@ pub async fn touch_active_by_id(
 /// is now. Scoped to the authenticated `viewer_fp` so address turnover during a
 /// parked poll or sync can never return another owner's thread changes.
 pub async fn news(hub: &Hub, c: &impl GenericClient, slug: &str, viewer_fp: &str, after: i64) -> Result<News, tokio_postgres::Error> {
-    let head: i64 = db::query_one(c, "SELECT COALESCE((SELECT thread_seq FROM mailbox_heads WHERE slug = $1), 0)", &[&slug]).await?.get(0);
-    // a cursor beyond what this hub has written comes from another history
-    // (a restored database): start over
-    let reset = after > head;
+    let heads = db::query_one(c, &format!("SELECT COALESCE((SELECT thread_seq FROM mailbox_heads WHERE slug = $1), 0), {}", crate::restored::BASE_SQL), &[&slug]).await?;
+    let (head, base): (i64, i64) = (heads.get(0), heads.get(1));
+    // a cursor beyond what this hub has written, or from before a restore
+    // (`crate::restored`), comes from another history: start over
+    let reset = after > head || (after > 0 && after < base);
     let from = if reset { 0 } else { after };
     let rows = db::query(
         c,

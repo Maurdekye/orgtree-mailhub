@@ -99,7 +99,8 @@ async fn expire_posts(hub: &Hub, dir: &std::path::Path, cut: DateTime<Utc>, now:
     let due: Vec<i64> = db::query(
         &c,
         &format!(
-            "SELECT f.n FROM feeds f JOIN feed_posts p ON p.feed_n = f.n AND p.seq = f.floor_seq + 1
+            "SELECT f.n FROM feeds f JOIN feed_posts p ON p.feed_n = f.n AND p.seq =
+                    (SELECT min(q.seq) FROM feed_posts q WHERE q.feed_n = f.n AND q.seq > f.floor_seq)
               WHERE f.state = 'live' AND p.at < $1 ORDER BY f.n LIMIT {BATCH}"
         ),
         &[&cut],
@@ -126,7 +127,9 @@ async fn expire_posts(hub: &Hub, dir: &std::path::Path, cut: DateTime<Utc>, now:
             // the expired prefix, a bounded step at a time
             let upto: Option<i64> = db::query_one(
                 &tx,
-                "SELECT max(seq) FROM feed_posts WHERE feed_n = $1 AND seq > $2 AND seq <= $2 + $3 AND at < $4",
+                // from the oldest one kept: numbers were left out after a restore (`crate::restored`)
+                "SELECT max(seq) FROM feed_posts WHERE feed_n = $1 AND seq > $2 AND at < $4
+                    AND seq < $3 + (SELECT min(seq) FROM feed_posts WHERE feed_n = $1 AND seq > $2)",
                 &[&n, &floor, &BATCH, &cut],
             )
             .await?
@@ -156,9 +159,6 @@ async fn expire_posts(hub: &Hub, dir: &std::path::Path, cut: DateTime<Utc>, now:
             }
             tx.commit().await?;
             files::unlink(dir, &ids).await;
-            if upto - floor < BATCH {
-                break;
-            }
         }
     }
     Ok(())

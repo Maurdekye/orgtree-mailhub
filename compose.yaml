@@ -35,6 +35,8 @@ services:
       # its short name in feed mentions, @feed:star-hub/shop-app (empty: made
       # from HUB_NAME once, then kept)
       HUB_SLUG: ${HUB_SLUG:-}
+      # set for the first start after restoring a backup (docs/OPERATIONS.md)
+      HUB_RESTORED: ${HUB_RESTORED:-}
       HUB_RETENTION_DAYS: ${HUB_RETENTION_DAYS:-}
       HUB_ORG_RETENTION_DAYS: ${HUB_ORG_RETENTION_DAYS:-}
       HUB_PUSH_ALLOW: ${HUB_PUSH_ALLOW:-}

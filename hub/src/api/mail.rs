@@ -513,6 +513,14 @@ pub async fn register(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
             } else {
                 Default::default()
             };
+            // after a restore, a device of this address may know positions from before it
+            let base = crate::restored::BASE_SQL;
+            db::execute(
+                &tx,
+                &format!("INSERT INTO mailbox_heads (slug, seq, thread_seq, reaction_seq, feed_seq) SELECT $1::text, b.n, b.n, b.n, b.n FROM (SELECT {base} AS n) b WHERE b.n > 0 ON CONFLICT (slug) DO NOTHING"),
+                &[&slug],
+            )
+            .await?;
             tx.commit().await?;
             removed.done(hub);
             for id in &feed_files {

@@ -23,6 +23,8 @@ pub struct Config {
     pub hub_name_explicit: bool,
     /// `HUB_SLUG`: the hub's short name, as set (`crate::slug`).
     pub hub_slug: Option<String>,
+    /// `HUB_RESTORED`: the id of the restore this database comes from (`crate::restored`).
+    pub restored: Option<String>,
     /// `HUB_SLUG_FALLBACK`: the short name when the name gives none (Orgtree sets it).
     pub hub_slug_fallback: Option<String>,
     pub port: u16,
@@ -242,6 +244,7 @@ impl Config {
             hub_name_explicit: hub_name_given && !hub_name_from_computer,
             hub_slug: text("HUB_SLUG"),
             hub_slug_fallback: text("HUB_SLUG_FALLBACK"),
+            restored: crate::restored::parse(get("HUB_RESTORED").unwrap_or(""))?,
             port,
             bind: stripped_or("HUB_BIND", "0.0.0.0"),
             public: !py_strip(get("HUB_PUBLIC").unwrap_or("")).is_empty(),

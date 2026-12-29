@@ -32,6 +32,9 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
     if let Some(report) = import::auto_import(&cfg, &db).await.context("importing the v1 store failed")? {
         log::line(&json!({ "ts": clock::now_iso(), "import_sqlite": report.json }));
     }
+    if crate::restored::run(&cfg, &db).await? {
+        log::line(&json!({ "ts": clock::now_iso(), "restored": cfg.restored }));
+    }
     let removed = blobs::clean_partials(&cfg.blob_dir());
     if removed > 0 {
         tracing::info!(removed, "removed partial uploads left by a previous run");

@@ -55,15 +55,21 @@ pub async fn removed_through(c: &impl GenericClient, feed_n: i64, s: i64) -> Res
 /// `feeds.removed_total`. The caller holds the feed head lock and has set
 /// the post's tombstone; it calls this once per post.
 pub async fn add_removal(tx: &impl GenericClient, feed_n: i64, seq: i64) -> Result<(), tokio_postgres::Error> {
+    add_removals(tx, feed_n, seq, 1).await
+}
+
+/// `k` withdrawn posts counted at `seq`: one that was withdrawn, or the numbers left out below
+/// `seq` after a restore (`crate::restored`), where no post is.
+pub async fn add_removals(tx: &impl GenericClient, feed_n: i64, seq: i64, k: i64) -> Result<(), tokio_postgres::Error> {
     let nodes = update_nodes(seq);
     db::execute(
         tx,
-        "INSERT INTO feed_removal_tree (feed_n, node, removed) SELECT $1, u, 1 FROM unnest($2::bigint[]) AS u
-         ON CONFLICT (feed_n, node) DO UPDATE SET removed = feed_removal_tree.removed + 1",
-        &[&feed_n, &nodes],
+        "INSERT INTO feed_removal_tree (feed_n, node, removed) SELECT $1, u, $3 FROM unnest($2::bigint[]) AS u
+         ON CONFLICT (feed_n, node) DO UPDATE SET removed = feed_removal_tree.removed + EXCLUDED.removed",
+        &[&feed_n, &nodes, &k],
     )
     .await?;
-    db::execute(tx, "UPDATE feeds SET removed_total = removed_total + 1 WHERE n = $1", &[&feed_n]).await?;
+    db::execute(tx, "UPDATE feeds SET removed_total = removed_total + $2 WHERE n = $1", &[&feed_n, &k]).await?;
     Ok(())
 }
 

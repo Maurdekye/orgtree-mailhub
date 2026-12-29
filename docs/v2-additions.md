@@ -2721,3 +2721,27 @@ What feed mentions call the hub: `@feed:star-hub/shop-app` instead of
   or had it (`star-hub_c4d1e2`); or 8 to 32 digits of the id, the form before
   2.14.0, which keeps working. The hub itself reads no feed mention.
 - Older apps show a mention with a short name as plain text.
+
+## After a restore (`HUB_RESTORED`, v2.14.0, no schema change)
+
+A database set back to a backup is behind the positions its clients hold. The
+first start with an id in `HUB_RESTORED` that `hub_meta` (`restored`) doesn't
+name yet moves every counter past what the hub can have given out before, in
+one transaction (`hub/src/restored.rs`; `tests/restored.rs`):
+
+- **Mail, roster, reaction, cancel and feed news positions** go on: no
+  `reset`, nothing sent twice, everything new delivered. The new start is the
+  time in microseconds, so two restores of one backup don't overlap.
+- **Threads** start over (`"reset": true` inside `threads`) and are sent as
+  the hub has them, with a `rev` above any earlier one.
+- **Feeds**: each account gets a `state` hint; deliveries go on. A feed's next
+  post number is higher than any before. The numbers left out are counted as
+  withdrawn posts, so `more` and `newer` stay exact, and reading back crosses
+  them in one step. The numbers of posts and changes can have gaps.
+- **An address or feed that isn't in the backup** starts behind the same mark
+  when it comes (back).
+- Not moved: lockdown revisions (the owner's own count, which only has to be
+  the highest), `key_version` and a subscription's `rev`. A client whose `rev`
+  is ahead gets the ordinary 409 and asks again.
+
+Without the variable, a cursor ahead of the hub is a `reset`, as before.

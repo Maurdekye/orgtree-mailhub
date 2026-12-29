@@ -1,5 +1,13 @@
 # Mail hub development invariants
 
+- 2026-12-29: After a restore (`HUB_RESTORED`) every counter an app keeps a
+  position in starts anew behind the clock's time (`hub/src/restored.rs`). A new
+  counter of that kind has to be moved there too, and code must not assume that
+  mailbox, change or feed post numbers have no gaps: numbers left out in a feed
+  are counted as withdrawn posts at the last of them. Never answer `reset` for
+  mail instead: Hubchat then deletes what it has only from this hub.
+  [decided: coordinator 2026-12-29 ma7a3046ac43c; verified: hub/tests/restored.rs]
+
 - 2026-12-24: The sender's own devices count when hubs are chosen, after the
   recipient's (docs/multi-hub-v1.md section 3). They come from `GET /api/devices`,
   given to `Book::own_devices`, never from the route rows: a hub without

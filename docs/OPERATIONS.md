@@ -39,6 +39,7 @@ All configuration is environment variables (compose reads `.env`; see
 |---|---|---|
 | `HUB_NAME` | — (required, v2.14.0) | display name; clients discover it on connect, and it titles the hub UI. Without it the server doesn't start; the hub's own operator commands work without it. With `compose.yaml` it has to be in `.env` for every `docker compose` command, `exec` and `stop` too, as `HUB_DB_PASSWORD` does |
 | `HUB_SLUG` | made from `HUB_NAME` | the hub's short name in feed mentions (`@feed:star-hub/shop-app`; v2.14.0): lowercase letters and digits in groups joined by single hyphens, at most 32 characters, not 8 or more hex digits alone. Made once, at the first start, and then kept in the database, also when `HUB_NAME` changes. Setting it changes the short name; the last 10 earlier ones keep working in mentions. Required when `HUB_NAME` has no Latin letter or digit |
+| `HUB_RESTORED` | unset | for the first start after restoring a backup (v2.14.0): any id of that restore, such as the time. See [Backup and restore](#backup-and-restore) |
 | `HUB_NAME_FROM`, `HUB_SLUG_FALLBACK` | unset | for Orgtree, which runs its own hub: `computer` says that `HUB_NAME` is the computer's name because the user gave none (it stays out of invite files and delivery facts, and the first given name replaces the short name made from it); the short name when a name gives none |
 | `HUB_PORT` | `7370` | the FULL app: API + the unauthenticated read-only UI |
 | `HUB_DATA` | `/data` | data root: `blobs/` (attachment bytes); a v1 `hub.sqlite3` found here is imported at the first v2 start and kept |
@@ -381,7 +382,7 @@ if [ -s "$B/key.sql" ]; then
   docker compose up -d --wait postgres
   if [ "$(sql -c "$ID")" = "$(cat "$B/key.id")" ] && sql -q -1 < "$B/key.sql" > /dev/null; then echo "Signing key kept"; else echo "The signing key was NOT kept"; fi
 fi
-docker compose up -d
+HUB_RESTORED="$(date -u +%Y%m%dT%H%M%SZ)" docker compose up -d
 echo "Restored. Check: docker compose logs mailhub" )
 ```
 
@@ -415,9 +416,30 @@ docker volume inspect "$VOL" >/dev/null             # errors if it does not exis
   API if you prefer not to stop; copying the raw files while the hub is
   running is NOT safe (WAL).
 - **Restore**: stop the container, restore the copied files into the volume,
-  start. Clients need no action: identities live client-side, and
-  re-registration is idempotent (same secret → same fingerprint → same
-  address).
+  and start it once with `HUB_RESTORED` set to an id you haven't used before:
+
+  ```sh
+  HUB_RESTORED="$(date -u +%Y%m%dT%H%M%SZ)" docker compose up -d
+  ```
+
+  ⚠ **Don't leave `HUB_RESTORED` out (v2.14.0).** The apps know how far they
+  had read, and that is ahead of the restored hub. With it, the hub counts on
+  from where no app has been, and every device keeps its messages and gets all
+  new ones. Without it, Hubchat can delete messages that are newer than the
+  backup from people's devices, or miss new ones without a word. The hub acts
+  on each id once, so it does no harm if the variable stays set.
+
+  Clients need no action: identities live client-side, and re-registration is
+  idempotent (same secret → same fingerprint → same address).
+- **What a restore doesn't bring back or undoes**: messages, posts and files
+  from after the backup are gone from the hub (devices that have them keep
+  them; someone who hadn't received them won't). Messages deleted or unsent
+  since then are back. Threads opened since then are gone, and one closed
+  since then is open again; Hubchat moves the messages of a gone thread into
+  the main conversation. Blocks, lockdown changes and feed subscriptions made
+  since then are undone, so a contact blocked since the backup can write
+  again. On a secure hub, access tokens revoked since then work again: revoke
+  them again. Tokens and invites created since then no longer work.
 
 ## Upgrades
 

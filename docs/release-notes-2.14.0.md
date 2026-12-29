@@ -7,6 +7,7 @@
 - **You can choose the short name** with `HUB_SLUG`. It stays the same when you rename the hub, and mentions with an earlier short name keep working.
 - **Mentions written until now keep working.**
 - **Two hubs with the same short name:** if you're on both, a mention adds a few characters of the hub's id, such as `@feed:star-hub_c4d1e2/shop-app`.
+- **Restoring a backup is safe for the apps now.** Start the hub once with `HUB_RESTORED` set to a new id, such as the time. Devices then keep the messages they have and get all new ones. [Backup and restore](OPERATIONS.md#backup-and-restore) has the steps and what a restore can't bring back.
 - **hubtool** writes and reads the short names, and `--hub` accepts one too.
 
 ## Before you update
