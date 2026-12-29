@@ -827,7 +827,7 @@ async fn delivery_reset_rebuilds_from_retained_posts() {
 /// (both sides) and its own lockdown; an inspector gets none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn feed_news_refresh_on_blocks_and_lockdown() {
-    let (_pg, _url, hub, hid) = fresh_hub("fdrefresh", &[]).await;
+    let (_pg, url, hub, hid) = fresh_hub("fdrefresh", &[]).await;
     let alice = register(&hub, "alice").await;
     let bob = register(&hub, "bob").await;
     let carol = register(&hub, "carol").await;
@@ -835,6 +835,15 @@ async fn feed_news_refresh_on_blocks_and_lockdown() {
     assert_eq!(subscribe(&hub, &hid, &alice, "build", json!({ "limit": 0 })).await.code(), 200);
     assert_eq!(subscribe(&hub, &hid, &bob, "build", json!({ "limit": 0 })).await.code(), 200);
     read(&hub, &hid, &carol, "build", json!({})).await;
+    // the first post's own hint goes to whoever is subscribed when the fan-out gets to it: let it
+    // come before the starting positions, not among the hints below
+    let db = sql_client(&url).await;
+    for _ in 0..200 {
+        if db.query_one("SELECT bool_and(fanned_through = change_seq) FROM feeds", &[]).await.unwrap().get::<_, bool>(0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let a0 = s(&sync_feeds(&hub, &alice, "desk", "", 0.0).await["cursor"]);
     let b0 = s(&sync_feeds(&hub, &bob, "desk", "", 0.0).await["cursor"]);
     let c0 = s(&sync_feeds(&hub, &carol, "desk", "", 0.0).await["cursor"]);
