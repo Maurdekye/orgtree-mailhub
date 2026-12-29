@@ -728,29 +728,20 @@ impl App {
     }
 
     /// The pending digests of one hub, with their mentions (K18 against every hub of this
-    /// identity that answers).
+    /// identity; one that doesn't answer may share the name, so the mention gets id digits).
     pub async fn feed_take(&self, p: &Profile, h: &str) -> Vec<Digest> {
         let Ok(mut digests) = take(&self.store.db, &p.name, h) else { return vec![] };
         if digests.is_empty() {
             return digests;
         }
-        let mut ids = vec![];
-        let mut mine = None;
+        let mut hubs = vec![];
         for hub in &p.hubs {
-            let id = async {
-                let c = self.client(p, hub)?;
-                Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(5), c.capabilities()).await??.health.hub_name())
-            }
-            .await;
-            if let Ok(Some(id)) = id {
-                if hub == h {
-                    mine = Some(id.clone());
-                }
-                ids.push(id);
-            }
+            hubs.push(self.hub_name(p, hub, Duration::from_secs(5)).await);
         }
+        // without its id the hub can't be named in a mention: the digest gives its address
+        let mine = p.hubs.iter().position(|hub| hub == h).map(|i| &hubs[i]).filter(|m| !m.hub_id.is_empty());
         for d in &mut digests {
-            d.mention = mine.as_ref().map(|m| mh::feed_mention(m, &ids, &d.feed));
+            d.mention = mine.map(|m| mh::feed_mention(m, &hubs, &d.feed));
         }
         digests
     }

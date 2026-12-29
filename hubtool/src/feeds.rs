@@ -206,18 +206,35 @@ fn hint_unread(name: &str, feed: &str, n: u64) -> String {
 }
 
 impl App {
-    /// Which of `pool` (saved hub addresses) a mention's hub part names, among those that answer.
-    async fn named_hub(&self, p: &Profile, part: &mh::HubPart, pool: &[String]) -> std::result::Result<String, mh::HubMiss> {
+    /// Which of `pool` (saved hub addresses) a hub part names. A hub that doesn't answer may be the
+    /// one a short name alone means, so that is refused. `what`: the mention or `--hub` value;
+    /// `none`: what to say when no hub has the name.
+    async fn named_hub(&self, p: &Profile, what: &str, part: &mh::HubPart, pool: &[String], none: String) -> Result<String> {
         let mut hubs = vec![];
         for h in pool {
-            let health = async {
-                let c = self.client(p, h)?;
-                Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(10), c.capabilities()).await??.health)
-            }
-            .await;
-            hubs.push(health.ok().and_then(|h| h.hub_name()).unwrap_or_default());
+            hubs.push(self.hub_name(p, h, Duration::from_secs(10)).await);
         }
-        mh::resolve_hub(part, &hubs, mh::Writer::Me).map(|i| pool[i].clone())
+        let list = |is: Vec<usize>| is.into_iter().map(|i| pool[i].as_str()).collect::<Vec<_>>().join(", ");
+        let silent = list((0..pool.len()).filter(|&i| hubs[i].unknown).collect());
+        match mh::resolve_hub(part, &hubs, mh::Writer::Me) {
+            Ok(i) => Ok(pool[i].clone()),
+            Err(mh::HubMiss::Ambiguous(is)) => bail!("'{what}' matches more than one of your hubs ({}): pass hub with the address of one of them", list(is)),
+            Err(mh::HubMiss::Unsure(is)) => bail!("'{what}' can't be matched to a hub now: {} doesn't answer and may be the hub that is meant. Pass hub with the hub's address, and the feed's slug alone", list(is)),
+            Err(_) if !silent.is_empty() => bail!("'{what}' is not on a hub you're connected to that answers now; {silent} doesn't answer"),
+            Err(_) => bail!(none),
+        }
+    }
+
+    /// The names a hub announces, `unknown` when it doesn't answer in time.
+    pub(crate) async fn hub_name(&self, p: &Profile, h: &str, wait: Duration) -> mh::HubName {
+        let health = async {
+            let c = self.client(p, h)?;
+            Ok::<_, anyhow::Error>(tokio::time::timeout(wait, c.capabilities()).await??.health)
+        };
+        match health.await {
+            Ok(health) => health.hub_name().unwrap_or_default(),
+            Err(_) => mh::HubName { unknown: true, ..Default::default() },
+        }
     }
 
     /// Pick the hub and the feed slug for a call (K18 for mentions).
@@ -225,19 +242,11 @@ impl App {
         let mut given = opt(a, "hub").map(|h| norm(&h));
         // one of this identity's hubs by its short name
         if let Some(h) = given.as_ref().filter(|h| !p.hubs.contains(h)) {
-            let part = mh::HubPart::parse(opt(a, "hub").unwrap_or_default().trim());
-            let named = match &part {
-                Some(part) => self.named_hub(p, part, &p.hubs).await,
-                None => Err(mh::HubMiss::NoHub),
-            };
-            match named {
-                Ok(url) => given = Some(url),
-                Err(mh::HubMiss::Ambiguous(_)) => bail!("'{}' matches more than one of your hubs: pass its address ({})", opt(a, "hub").unwrap_or_default(), p.hubs.join(", ")),
-                Err(_) => bail!(
-                    "'{h}' is not one of this identity's hubs ({}); join it first with: hubtool addhub {} {h}",
-                    p.hubs.join(", "),
-                    p.name
-                ),
+            let typed = opt(a, "hub").unwrap_or_default();
+            let none = format!("'{h}' is not one of this identity's hubs ({}); join it first with: hubtool addhub {} {h}", p.hubs.join(", "), p.name);
+            match mh::HubPart::parse(typed.trim()) {
+                Some(part) => given = Some(self.named_hub(p, &typed, &part, &p.hubs, none).await?),
+                None => bail!(none),
             }
         }
         let raw = opt(a, "feed").unwrap_or_default();
@@ -256,14 +265,7 @@ impl App {
                 Some(h) => vec![h.clone()],
                 None => p.hubs.clone(),
             };
-            return match self.named_hub(p, &part, &pool).await {
-                Ok(h) => Ok((h, slug)),
-                Err(mh::HubMiss::Ambiguous(is)) => bail!(
-                    "'{raw}' matches more than one of your hubs ({}): pass hub",
-                    is.iter().map(|&i| pool[i].as_str()).collect::<Vec<_>>().join(", ")
-                ),
-                Err(_) => bail!("'{raw}' is not on a hub you're connected to"),
-            };
+            return Ok((self.named_hub(p, &raw, &part, &pool, format!("'{raw}' is not on a hub you're connected to")).await?, slug));
         }
         let hub = match given {
             Some(h) => h,

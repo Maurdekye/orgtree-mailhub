@@ -112,6 +112,7 @@ impl Health {
             hub_id: hub_id.into(),
             slug: self.slug.clone().filter(|s| crate::valid_hub_slug(s)),
             former: self.former_slugs.iter().filter(|s| crate::valid_hub_slug(s)).cloned().collect(),
+            unknown: false,
         })
     }
 }

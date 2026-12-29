@@ -81,6 +81,38 @@ async fn a_mention_names_its_hub_by_the_short_name() {
     l.until(Duration::from_secs(30), |t| t.contains("--feed-id @feed:star-hub_c4d1e2/build"));
 }
 
+/// A hub that doesn't answer may have the same short name: hubtool neither posts to the other
+/// one instead, nor writes a mention without id digits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_that_does_not_answer_may_be_the_one_that_is_meant() {
+    let (a, b) = (MockHub::start().await, MockHub::start().await);
+    a.set_hub_id("c4d1e2f3-0a1b-4c2d-8e3f-000000000001");
+    b.set_hub_id("7a6b5c4d-3e2f-4a1b-9c0d-000000000002");
+    a.set_hub_slug(Some("star-hub"), &[]);
+    b.set_hub_slug(Some("star-hub"), &[]);
+    let home = scenarios::home();
+    let (h, u, gone) = (home.path(), a.url(), b.url().to_string());
+    for who in ["alice", "bob"] {
+        ok(&hubtool(bin(), h, u, &["register", who]).await, "register");
+        ok(&hubtool(bin(), h, u, &["addhub", who, &gone]).await, "addhub");
+    }
+    ok(&hubtool(bin(), h, u, &["feed", "alice", "send", "--hub", u, "--feed-id", "build", "--body", "first", "--create-if-missing"]).await, "first");
+    ok(&hubtool(bin(), h, u, &["feed", "bob", "subscribe", "--hub", u, "--feed-id", "build"]).await, "subscribe");
+    drop(b);
+
+    let sent = || a.feed_requests().iter().filter(|r| r.path.ends_with("/send")).count();
+    let before = sent();
+    for args in [["--feed-id", "@feed:star-hub/build"].as_slice(), &["--hub", "star-hub", "--feed-id", "build"]] {
+        let r = hubtool(bin(), h, u, &[&["feed", "alice", "send", "--body", "lost"], args].concat()).await;
+        let said = r.out.to_string();
+        assert!(r.code != 0 && said.contains("doesn't answer and may be the hub that is meant") && said.contains(gone.trim_start_matches("http://")), "{said}");
+    }
+    assert_eq!(sent(), before, "nothing was posted to the other hub");
+    let l = scenarios::Listener::start(bin(), h, u, "bob");
+    ok(&hubtool(bin(), h, u, &["feed", "alice", "send", "--feed-id", "@feed:star-hub_c4d1e2/build", "--body", &"long ".repeat(2000)]).await, "with id digits");
+    l.until(Duration::from_secs(60), |t| t.contains("--feed-id @feed:star-hub_c4d1e2/build"));
+}
+
 /// Mock only (the real hub can't be made to answer `reset` on demand). A6: after a news
 /// `reset` the listener reconciles history for its subscriptions, so a post whose hint the
 /// reset lost still reaches the digest without waiting for the feed's next post.

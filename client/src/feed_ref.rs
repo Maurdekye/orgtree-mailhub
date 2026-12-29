@@ -79,6 +79,9 @@ pub struct HubName {
     pub slug: Option<String>,
     /// Its earlier short names.
     pub former: Vec<String>,
+    /// Its names aren't known: it can't be asked now, and none are kept from before. It counts as
+    /// possibly having any name. (An app keeps the last names it knew of each hub.)
+    pub unknown: bool,
 }
 
 impl HubName {
@@ -90,8 +93,8 @@ impl HubName {
     }
 }
 
-/// The hub part a writer puts in a mention of a feed on `hub`, given the hubs it is connected to
-/// (`mine`, which may hold `hub` itself, also twice).
+/// The hub part a writer puts in a mention of a feed on `hub`, given ALL the hubs it is connected
+/// to (`mine`, which may hold `hub` itself, also twice).
 pub fn hub_part(hub: &HubName, mine: &[HubName]) -> HubPart {
     let id = hub.id();
     let digits = |from: usize, others: &[String]| {
@@ -105,7 +108,7 @@ pub fn hub_part(hub: &HubName, mine: &[HubName]) -> HubPart {
     match hub.slug.as_deref().filter(|s| valid_hub_slug(s)) {
         None => HubPart::Id(digits(8, &others.map(HubName::id).collect::<Vec<_>>())),
         Some(slug) => {
-            let same: Vec<String> = others.filter(|h| h.goes_by(slug)).map(HubName::id).collect();
+            let same: Vec<String> = others.filter(|h| h.unknown || h.goes_by(slug)).map(HubName::id).collect();
             HubPart::Name { slug: slug.into(), id: (!same.is_empty()).then(|| digits(6, &same)) }
         }
     }
@@ -122,7 +125,8 @@ pub enum Writer<'a> {
     /// The reader itself, or its own org.
     Me,
     /// Someone else: the reader's hubs (indices into `hubs`) where the writer is known to be, and
-    /// the hub that carried the text.
+    /// the hub that carried the text. For forwarded text the writer is the original author, and
+    /// the hub that carried the forward doesn't count.
     Other(&'a [usize]),
 }
 
@@ -136,6 +140,8 @@ pub enum HubMiss {
     /// The reader has a hub with this name, but the writer isn't known there: it may be another
     /// hub with the same name.
     Unproven(Vec<usize>),
+    /// The names of these hubs aren't known, and one of them may be the one that is meant.
+    Unsure(Vec<usize>),
 }
 
 impl HubMiss {
@@ -145,11 +151,13 @@ impl HubMiss {
             HubMiss::NoHub => "not on a hub you're connected to",
             HubMiss::Ambiguous(_) => "matches more than one of your hubs",
             HubMiss::Unproven(_) => "you're on a hub with this name, but the writer isn't, so this may be a different one",
+            HubMiss::Unsure(_) => "one of your hubs can't be asked for its name now, and it may be the one that is meant",
         }
     }
 }
 
-/// Which of the reader's `hubs` a hub part names, as an index. One hub saved under two addresses
+/// Which of the reader's `hubs` a hub part names, as an index. Give all of
+/// them, also one whose names aren't known ([`HubName::unknown`]): it may be the one that is meant. One hub saved under two addresses
 /// is one hub: its first entry.
 pub fn resolve_hub(part: &HubPart, hubs: &[HubName], writer: Writer<'_>) -> Result<usize, HubMiss> {
     let pick = |fits: &dyn Fn(&HubName) -> bool| {
@@ -172,13 +180,24 @@ pub fn resolve_hub(part: &HubPart, hubs: &[HubName], writer: Writer<'_>) -> Resu
         HubPart::Id(d) | HubPart::Name { id: Some(d), .. } => return one(pick(&|h| h.id().starts_with(d.as_str()))),
         HubPart::Name { slug, id: None } => slug,
     };
-    let named = pick(&|h| h.goes_by(slug));
-    let Writer::Other(on) = writer else { return one(named) };
+    let named = pick(&|h| !h.unknown && h.goes_by(slug));
+    // one saved under two addresses, known through the other, is known
+    let unknown = |i: &usize| hubs[*i].unknown && !hubs.iter().any(|h| !h.unknown && !h.hub_id.is_empty() && h.id() == hubs[*i].id());
+    let Writer::Other(on) = writer else {
+        let unsure: Vec<usize> = (0..hubs.len()).filter(unknown).collect();
+        return if named.len() < 2 && !unsure.is_empty() { Err(HubMiss::Unsure(unsure)) } else { one(named) };
+    };
     // the writer adds digits when two of its own hubs share a name, so on the one hub with this
-    // name that it is on, the name alone means that hub
+    // name that it is on, the name alone means that hub, whatever the unknown ones are called
     let there: Vec<usize> = named.iter().copied().filter(|&i| on.iter().any(|&o| hubs.get(o).is_some_and(|h| h.id() == hubs[i].id()))).collect();
-    if there.is_empty() && !named.is_empty() {
-        return Err(HubMiss::Unproven(named));
+    if there.is_empty() {
+        let unsure: Vec<usize> = on.iter().copied().filter(|&i| i < hubs.len()).filter(unknown).collect();
+        if !unsure.is_empty() {
+            return Err(HubMiss::Unsure(unsure));
+        }
+        if !named.is_empty() {
+            return Err(HubMiss::Unproven(named));
+        }
     }
     one(there)
 }
@@ -197,7 +216,14 @@ mod tests {
             hub_id: fx["_hubs"][key].as_str().unwrap_or(key).into(),
             slug: n["slug"].as_str().map(Into::into),
             former: n["former"].as_array().into_iter().flatten().map(|v| v.as_str().unwrap().into()).collect(),
+            unknown: false,
         }
+    }
+    /// The row's `hubs`; those in `unknown` with their id only.
+    fn hubs(fx: &V, row: &V) -> Vec<HubName> {
+        let unknown = keys(&row["unknown"]);
+        let known = |k: &str| if unknown.contains(&k) { HubName { hub_id: hub(fx, k).hub_id, unknown: true, ..Default::default() } } else { hub(fx, k) };
+        keys(&row["hubs"]).into_iter().map(known).collect()
     }
     fn keys(v: &V) -> Vec<&str> {
         v.as_array().into_iter().flatten().map(|h| h.as_str().unwrap()).collect()
@@ -229,11 +255,25 @@ mod tests {
         let fx = fixture();
         let rows = fx["write"].as_array().unwrap();
         for row in rows {
-            let mine: Vec<HubName> = keys(&row["hubs"]).into_iter().map(|k| hub(&fx, k)).collect();
+            let mine = hubs(&fx, row);
             let got = feed_mention(&hub(&fx, row["hub"].as_str().unwrap()), &mine, row["slug"].as_str().unwrap());
             assert_eq!(got, row["mention"].as_str().unwrap(), "{row}");
         }
-        assert!(rows.len() >= 24, "{}", rows.len());
+        assert!(rows.len() >= 27, "{}", rows.len());
+    }
+
+    #[test]
+    fn a_hub_known_through_its_other_address_is_known() {
+        let fx = fixture();
+        let f = hub(&fx, "F");
+        let twin = HubName { hub_id: f.hub_id.to_uppercase(), unknown: true, ..Default::default() };
+        let part = HubPart::parse("star-hub").unwrap();
+        assert_eq!(resolve_hub(&part, &[twin.clone(), f.clone()], Writer::Me), Ok(1));
+        assert_eq!(hub_part(&f, &[twin, f.clone()]), part);
+        // no id either: a hub that never answered
+        let silent = HubName { unknown: true, ..Default::default() };
+        assert_eq!(resolve_hub(&part, &[f.clone(), silent.clone()], Writer::Me), Err(HubMiss::Unsure(vec![1])));
+        assert_eq!(hub_part(&f, &[f.clone(), silent]).to_string(), "star-hub_c4d1e2");
     }
 
     #[test]
@@ -243,7 +283,7 @@ mod tests {
         for row in fx["resolve"].as_array().unwrap() {
             let (Some(part), _) = parse_feed_mention(row["mention"].as_str().unwrap()).unwrap() else { continue };
             let names = keys(&row["hubs"]);
-            let hubs: Vec<HubName> = names.iter().map(|k| hub(&fx, k)).collect();
+            let hubs = hubs(&fx, row);
             let on: Vec<usize> = (0..names.len())
                 .filter(|&i| keys(&row["writer"]).contains(&names[i]) || row["via"].as_str() == Some(names[i]))
                 .collect();
@@ -257,6 +297,7 @@ mod tests {
                         HubMiss::NoHub => "no_hub",
                         HubMiss::Ambiguous(_) => "ambiguous",
                         HubMiss::Unproven(_) => "unproven",
+                        HubMiss::Unsure(_) => "unsure",
                     };
                     assert_eq!(word, e, "{row}");
                     assert_eq!(miss.reason(), fx["_reasons"][e].as_str().unwrap());
@@ -264,6 +305,6 @@ mod tests {
             }
             n += 1;
         }
-        assert!(n >= 35, "{n}");
+        assert!(n >= 46, "{n}");
     }
 }
