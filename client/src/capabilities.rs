@@ -41,6 +41,12 @@ pub struct Health {
     pub name: String,
     #[serde(default)]
     pub hub_id: Option<String>,
+    /// The hub's short name in feed mentions (2.14.0); `None`: an older hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// Its earlier short names, the latest first. A secure hub tells them to admitted callers only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_slugs: Vec<String>,
     #[serde(default)]
     pub secure: bool,
     #[serde(default)]
@@ -95,6 +101,19 @@ pub struct RouteKey {
     pub previous: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endorsement: Option<String>,
+}
+
+impl Health {
+    /// This hub as feed mentions name it ([`crate::feed_mention`], [`crate::resolve_hub`]);
+    /// `None` when it reports no id.
+    pub fn hub_name(&self) -> Option<crate::HubName> {
+        let hub_id = self.hub_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        Some(crate::HubName {
+            hub_id: hub_id.into(),
+            slug: self.slug.clone().filter(|s| crate::valid_hub_slug(s)),
+            former: self.former_slugs.iter().filter(|s| crate::valid_hub_slug(s)).cloned().collect(),
+        })
+    }
 }
 
 /// Parsed hub feature flags, version, limits, and estimated clock offset from `/healthz`.

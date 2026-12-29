@@ -2,8 +2,8 @@
 //! share this one dispatcher (clarification K22). Every call goes through the
 //! mail hub client crate's feed methods; nothing here speaks raw HTTP.
 //!
-//! A feed belongs to ONE hub: the hub comes from `hub`, from a `@feed:<hex>/<slug>`
-//! mention (K18: a prefix of the hyphen-free hub id), or from an identity with a
+//! A feed belongs to ONE hub: the hub comes from `hub`, from a `@feed:<hub>/<slug>`
+//! mention (K18: the hub's short name, or the start of its id), or from an identity with a
 //! single hub. Never merged, never looked up through the roster, never tried elsewhere.
 use super::*;
 use mailhub_client as mh;
@@ -29,7 +29,7 @@ pub const CLI_ONLY: &[&str] = &["sync", "poll", "push", "unpush"];
 /// Largest long-post text returned inline (otherwise `out` is required).
 const INLINE_BODY_MAX: u64 = 1024 * 1024;
 
-pub const USAGE: &str = "feed <name> <action> [--hub <hub>] [--feed-id <slug|@feed:hex/slug>] [flags…]  actions: list resolve set-name send read subscribers subscribe state delivery mark-read read-state remove react upload download body picture set-picture sync poll push unpush";
+pub const USAGE: &str = "feed <name> <action> [--hub <hub>] [--feed-id <slug|@feed:hub/slug>] [flags…]  actions: list resolve set-name send read subscribers subscribe state delivery mark-read read-state remove react upload download body picture set-picture sync poll push unpush";
 
 const BOOL_FLAGS: &[&str] = &[
     "mine", "create-if-missing", "return-unread", "inspected", "remove", "clear",
@@ -102,47 +102,20 @@ pub fn parse_cli(a: &[String]) -> std::result::Result<V, String> {
     Ok(out)
 }
 
-/// Parse `@feed:<hex>/<slug>` (K18). `Ok(None)` for a plain slug.
-pub fn mention(raw: &str) -> Result<Option<(String, String)>> {
+/// Parse `@feed:<hub>/<slug>` (K18; `mh::parse_feed_mention`). `Ok(None)` for a plain slug.
+pub fn mention(raw: &str) -> Result<Option<(Option<mh::HubPart>, String)>> {
     let Some(rest) = raw.strip_prefix("@feed:") else {
         return Ok(None);
     };
-    let Some((hex, slug)) = rest.split_once('/') else {
-        // `@feed:<slug>` alone: the slug, hub chosen as for a plain slug.
-        ensure!(mh::valid_feed_id(rest), "'{rest}' is not a feed id");
-        return Ok(Some((String::new(), rest.to_string())));
-    };
+    if let Some((hub, slug)) = mh::parse_feed_mention(raw) {
+        return Ok(Some((hub, slug.to_string())));
+    }
+    let (hub, slug) = rest.split_once('/').map_or((None, rest), |(h, s)| (Some(h), s));
     ensure!(
-        (8..=32).contains(&hex.len()) && hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-        "'{raw}' is not a feed mention: the hub part is 8 to 32 lowercase hex digits of the hub's id"
+        hub.is_none_or(|h| mh::HubPart::parse(h).is_some()),
+        "'{raw}' is not a feed mention: the hub part is the hub's short name, like star-hub"
     );
-    ensure!(mh::valid_feed_id(slug), "'{slug}' is not a feed id");
-    Ok(Some((hex.to_string(), slug.to_string())))
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Miss {
-    NoHub,
-    Ambiguous(Vec<String>),
-}
-
-/// K18: the mention's hub part is a PREFIX of the hyphen-free id of exactly one hub.
-/// One hub saved under several URLs is still one hub: its first saved URL is used.
-pub fn resolve_prefix(hex: &str, hubs: &[(String, String)]) -> std::result::Result<String, Miss> {
-    let mut ids: Vec<String> = Vec::new();
-    let mut hits: Vec<String> = Vec::new();
-    for (h, id) in hubs {
-        let id = id.replace('-', "").to_lowercase();
-        if id.starts_with(hex) && !ids.contains(&id) {
-            ids.push(id);
-            hits.push(h.clone());
-        }
-    }
-    match hits.len() {
-        0 => Err(Miss::NoHub),
-        1 => Ok(hits.into_iter().next().unwrap()),
-        _ => Err(Miss::Ambiguous(hits)),
-    }
+    bail!("'{slug}' is not a feed id")
 }
 
 fn num(a: &V, k: &str) -> Result<Option<u64>> {
@@ -233,48 +206,63 @@ fn hint_unread(name: &str, feed: &str, n: u64) -> String {
 }
 
 impl App {
+    /// Which of `pool` (saved hub addresses) a mention's hub part names, among those that answer.
+    async fn named_hub(&self, p: &Profile, part: &mh::HubPart, pool: &[String]) -> std::result::Result<String, mh::HubMiss> {
+        let mut hubs = vec![];
+        for h in pool {
+            let health = async {
+                let c = self.client(p, h)?;
+                Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(10), c.capabilities()).await??.health)
+            }
+            .await;
+            hubs.push(health.ok().and_then(|h| h.hub_name()).unwrap_or_default());
+        }
+        mh::resolve_hub(part, &hubs, mh::Writer::Me).map(|i| pool[i].clone())
+    }
+
     /// Pick the hub and the feed slug for a call (K18 for mentions).
     async fn feed_target(&self, p: &Profile, a: &V, need_feed: bool) -> Result<(String, String)> {
-        let given = opt(a, "hub").map(|h| norm(&h));
-        if let Some(h) = &given {
-            ensure!(
-                p.hubs.contains(h),
-                "'{h}' is not one of this identity's hubs ({}); join it first with: hubtool addhub {} {h}",
-                p.hubs.join(", "),
-                p.name
-            );
+        let mut given = opt(a, "hub").map(|h| norm(&h));
+        // one of this identity's hubs by its short name
+        if let Some(h) = given.as_ref().filter(|h| !p.hubs.contains(h)) {
+            let part = mh::HubPart::parse(opt(a, "hub").unwrap_or_default().trim());
+            let named = match &part {
+                Some(part) => self.named_hub(p, part, &p.hubs).await,
+                None => Err(mh::HubMiss::NoHub),
+            };
+            match named {
+                Ok(url) => given = Some(url),
+                Err(mh::HubMiss::Ambiguous(_)) => bail!("'{}' matches more than one of your hubs: pass its address ({})", opt(a, "hub").unwrap_or_default(), p.hubs.join(", ")),
+                Err(_) => bail!(
+                    "'{h}' is not one of this identity's hubs ({}); join it first with: hubtool addhub {} {h}",
+                    p.hubs.join(", "),
+                    p.name
+                ),
+            }
         }
         let raw = opt(a, "feed").unwrap_or_default();
         if raw.is_empty() {
             ensure!(!need_feed, "feed is required: the feed's slug (build) or a mention (@feed:<hub>/build)");
         }
-        let (hex, slug) = match mention(&raw)? {
-            Some((hex, slug)) => (hex, slug),
-            None => (String::new(), raw.clone()),
+        let (part, slug) = match mention(&raw)? {
+            Some(m) => m,
+            None => (None, raw.clone()),
         };
         if need_feed {
             ensure!(mh::valid_feed_id(&slug), "'{slug}' is not a feed id: 1 to 64 lowercase letters and digits in groups joined by single hyphens, like build or shop-app");
         }
-        if !hex.is_empty() {
+        if let Some(part) = part {
             let pool: Vec<String> = match &given {
                 Some(h) => vec![h.clone()],
                 None => p.hubs.clone(),
             };
-            let mut ids = vec![];
-            for h in pool {
-                let id = async {
-                    let c = self.client(p, &h)?;
-                    Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(10), c.capabilities()).await??.health.hub_id)
-                }
-                .await;
-                if let Ok(Some(id)) = id {
-                    ids.push((h, id));
-                }
-            }
-            return match resolve_prefix(&hex, &ids) {
+            return match self.named_hub(p, &part, &pool).await {
                 Ok(h) => Ok((h, slug)),
-                Err(Miss::NoHub) => bail!("'{raw}' is not on a hub you're connected to"),
-                Err(Miss::Ambiguous(hs)) => bail!("'{raw}' matches more than one of your hubs ({}): pass hub", hs.join(", ")),
+                Err(mh::HubMiss::Ambiguous(is)) => bail!(
+                    "'{raw}' matches more than one of your hubs ({}): pass hub",
+                    is.iter().map(|&i| pool[i].as_str()).collect::<Vec<_>>().join(", ")
+                ),
+                Err(_) => bail!("'{raw}' is not on a hub you're connected to"),
             };
         }
         let hub = match given {
@@ -988,53 +976,16 @@ mod tests {
         assert!(parse_cli(&args("feed demo read --cursor a --cursor b")).is_err());
     }
 
-    /// The shared K18 fixture, pinned byte for byte (feeds-design/mention-fixture.json).
+    /// The shared K18 fixture (feeds-design/mention-fixture.json); the client library's own tests
+    /// run its `write` and `resolve` rows.
     #[test]
-    fn mention_fixture_parse_and_resolve() {
+    fn mention_fixture_parse() {
         let fx: V = serde_json::from_str(include_str!("../tests/feed-mention-fixture.json")).unwrap();
-        let mut n = 0;
-        for (text, want) in fx["parse"].as_object().unwrap() {
-            if !text.starts_with("@feed:") {
-                continue;
-            }
-            let got = mention(text).ok().flatten();
-            match want {
-                V::Null => assert!(got.is_none(), "{text} must not parse"),
-                w => {
-                    let (hex, slug) = got.unwrap_or_else(|| panic!("{text} must parse"));
-                    assert_eq!(slug, s(w, "id"), "{text}");
-                    assert_eq!(hex, w["hub"].as_str().unwrap_or(""), "{text}");
-                }
-            }
-            n += 1;
+        for (text, want) in fx["parse"].as_object().unwrap().iter().filter(|(t, _)| t.starts_with("@feed:")) {
+            let got = mention(text).ok().flatten().map(|(hub, slug)| (hub.map(|h| h.to_string()), slug));
+            let want = want["id"].as_str().map(|id| (want["hub"].as_str().map(Into::into), id.into()));
+            assert_eq!(got, want, "{text}");
         }
-        assert!(n >= 20, "only {n} parse rows checked");
-        let ids = fx["_hubs"].as_object().unwrap();
-        let mut m = 0;
-        for row in fx["resolve"].as_array().unwrap() {
-            if !row["via"].is_null() || !row["feeds"].is_null() {
-                continue; // the bare form's rules are not hubtool's (it asks for hub)
-            }
-            let Some(Some((hex, _))) = mention(s(row, "mention")).ok() else { continue };
-            if hex.is_empty() {
-                continue;
-            }
-            let hubs: Vec<(String, String)> = row["hubs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|h| (h.as_str().unwrap().to_string(), ids[h.as_str().unwrap()].as_str().unwrap().to_string()))
-                .collect();
-            let got = resolve_prefix(&hex, &hubs);
-            match row["result"]["error"].as_str() {
-                None => assert_eq!(got, Ok(s(&row["result"], "hub").to_string()), "{row}"),
-                Some("no_hub") => assert_eq!(got, Err(Miss::NoHub), "{row}"),
-                Some("ambiguous") => assert!(matches!(got, Err(Miss::Ambiguous(_))), "{row}"),
-                Some(other) => panic!("unexpected {other} in {row}"),
-            }
-            m += 1;
-        }
-        assert!(m >= 6, "only {m} resolve rows checked");
     }
 
     #[test]
@@ -1048,10 +999,13 @@ mod tests {
 
     #[test]
     fn mentions_follow_k18() {
-        assert_eq!(mention("build").unwrap(), None);
-        assert_eq!(mention("@feed:6f1c2c8e/build").unwrap(), Some(("6f1c2c8e".into(), "build".into())));
-        assert_eq!(mention("@feed:build").unwrap(), Some((String::new(), "build".into())));
-        for bad in ["@feed:6f1c2c8/build", "@feed:6F1C2C8E/build", "@feed:6f1c-2c8e/build", "@feed:hub.example/build", "@feed:6f1c2c8e/Build"] {
+        let hub = |s: &str| mention(s).unwrap().map(|(h, f)| (h.map(|h| h.to_string()).unwrap_or_default(), f));
+        assert_eq!(hub("build"), None);
+        for h in ["star-hub", "star-hub_c4d1e2", "6f1c2c8e"] {
+            assert_eq!(hub(&format!("@feed:{h}/build")), Some((h.into(), "build".into())));
+        }
+        assert_eq!(hub("@feed:build"), Some((String::new(), "build".into())));
+        for bad in ["@feed:6F1C2C8E/build", "@feed:Star/build", "@feed:hub.example/build", "@feed:6f1c2c8e/Build", "@feed:/build"] {
             assert!(mention(bad).is_err(), "{bad}");
         }
     }

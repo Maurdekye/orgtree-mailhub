@@ -126,6 +126,8 @@ pub struct FeedRequestRecord {
 
 pub(crate) struct FeedsState {
     pub(crate) hub_id: String,
+    pub(crate) hub_slug: Option<String>,
+    pub(crate) former_slugs: Vec<String>,
     pub(crate) max_feed_history: Option<u32>,
     boards: BTreeMap<String, Board>,
     accounts: HashMap<(String, String), Account>,
@@ -145,6 +147,8 @@ impl Default for FeedsState {
     fn default() -> Self {
         Self {
             hub_id: MOCK_HUB_ID.to_string(),
+            hub_slug: None,
+            former_slugs: Vec::new(),
             max_feed_history: Some(256),
             boards: BTreeMap::new(),
             accounts: HashMap::new(),

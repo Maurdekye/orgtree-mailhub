@@ -10,6 +10,7 @@ pub mod client;
 pub mod connector;
 pub mod error;
 mod feed_api;
+pub mod feed_ref;
 pub mod kind;
 #[cfg(all(feature = "mock-hub", not(target_arch = "wasm32")))]
 pub mod mock;
@@ -43,6 +44,9 @@ pub use error::{
     classify_error, hub_token_error_from_code, CancelRejectReason, CopyErrorKind, Error, FeedErrorKind,
     FeedRefusal, HubTokenError,
     HubTokenErrorKind, Refusal, Result,
+};
+pub use feed_ref::{
+    feed_mention, hub_part, parse_feed_mention, resolve_hub, valid_hub_slug, HubMiss, HubName, HubPart, Writer, HUB_SLUG_MAX,
 };
 pub use kind::{ClientKind, KIND_MAX_CHARS};
 pub use poll::PollSession;

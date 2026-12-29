@@ -48,7 +48,7 @@ pub struct Digest {
     pub feed: String,
     /// The display name, set by anyone on the hub: outside text.
     pub name: Option<String>,
-    /// `@feed:<hex>/<slug>` (K18), or `None` when the hub id is unknown.
+    /// `@feed:<hub>/<slug>` (K18), or `None` when the hub id is unknown.
     pub mention: Option<String>,
     pub shown: Vec<Shown>,
     /// New posts only counted (not shown); they stay unread.
@@ -107,19 +107,6 @@ pub fn quote(text: &str) -> String {
 /// A body on listener lines: line breaks become indented continuation lines.
 fn indent(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\n    ")
-}
-
-/// K18 writer: the first 8 hex digits of the hub id, 4 more at a time while another of
-/// the writer's hubs shares them (the same hub twice is one hub), up to all 32.
-pub fn write_mention(hub_id: &str, others: &[String], slug: &str) -> String {
-    let flat = |id: &str| id.replace('-', "").to_lowercase();
-    let mine = flat(hub_id);
-    let others: Vec<String> = others.iter().map(|o| flat(o)).filter(|o| *o != mine).collect();
-    let mut len = 8.min(mine.len());
-    while len < mine.len() && others.iter().any(|o| o.starts_with(&mine[..len])) {
-        len = (len + 4).min(mine.len());
-    }
-    format!("@feed:{}/{slug}", &mine[..len])
 }
 
 impl Digest {
@@ -741,7 +728,7 @@ impl App {
     }
 
     /// The pending digests of one hub, with their mentions (K18 against every hub of this
-    /// identity whose id is known).
+    /// identity that answers).
     pub async fn feed_take(&self, p: &Profile, h: &str) -> Vec<Digest> {
         let Ok(mut digests) = take(&self.store.db, &p.name, h) else { return vec![] };
         if digests.is_empty() {
@@ -752,7 +739,7 @@ impl App {
         for hub in &p.hubs {
             let id = async {
                 let c = self.client(p, hub)?;
-                Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(5), c.capabilities()).await??.health.hub_id)
+                Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(5), c.capabilities()).await??.health.hub_name())
             }
             .await;
             if let Ok(Some(id)) = id {
@@ -763,7 +750,7 @@ impl App {
             }
         }
         for d in &mut digests {
-            d.mention = mine.as_deref().map(|m| write_mention(m, &ids, &d.feed));
+            d.mention = mine.as_ref().map(|m| mh::feed_mention(m, &ids, &d.feed));
         }
         digests
     }
@@ -981,21 +968,6 @@ mod tests {
         assert!(v.get("hint").is_none() && v.get("more").is_none());
         let d = digest((1..=33).map(|i| post(&format!("p{i}"), i, "peer.1", "x")).collect(), 0, None);
         assert_eq!(d.json()["hint"], json!("1 more new post stay unread: hub_feed(action=\"read\", feed=\"@feed:96f6f426/build\", unread_only=true)"));
-    }
-
-    #[test]
-    fn mention_fixture_write() {
-        let fx: V = serde_json::from_str(include_str!("../tests/feed-mention-fixture.json")).unwrap();
-        let ids = fx["_hubs"].as_object().unwrap();
-        let id = |k: &str| ids.get(k).and_then(|v| v.as_str()).unwrap_or(k).to_string();
-        let mut n = 0;
-        for row in fx["write"].as_array().unwrap() {
-            let hubs: Vec<String> = row["hubs"].as_array().unwrap().iter().map(|h| id(h.as_str().unwrap())).collect();
-            let got = write_mention(&id(s(row, "hub")), &hubs, s(row, "slug"));
-            assert_eq!(got, s(row, "mention"), "{row}");
-            n += 1;
-        }
-        assert!(n >= 13, "only {n} write rows");
     }
 
     #[test]

@@ -416,6 +416,13 @@ impl MockHub {
         self.state.lock().unwrap().feeds.hub_id = hub_id.to_string();
     }
 
+    /// The short names `/healthz` advertises while `feeds` is on (default none, as a hub before 2.14.0).
+    pub fn set_hub_slug(&self, slug: Option<&str>, former: &[&str]) {
+        let mut s = self.state.lock().unwrap();
+        s.feeds.hub_slug = slug.map(Into::into);
+        s.feeds.former_slugs = former.iter().map(|f| f.to_string()).collect();
+    }
+
     /// `/healthz` `max_feed_history` while `feeds` is advertised (default `Some(256)`; `None` omits it).
     pub fn set_max_feed_history(&self, max: Option<u32>) {
         self.state.lock().unwrap().feeds.max_feed_history = max;
@@ -899,6 +906,10 @@ async fn handle_http(State(state): State<Arc<Mutex<MockState>>>, req: Request<Bo
             }
             if s.features.iter().any(|f| f == "feeds") {
                 out["hub_id"] = json!(s.feeds.hub_id);
+                if let Some(slug) = &s.feeds.hub_slug {
+                    out["slug"] = json!(slug);
+                    out["former_slugs"] = json!(s.feeds.former_slugs);
+                }
                 if let Some(max) = s.feeds.max_feed_history {
                     out["max_feed_history"] = json!(max);
                 }
