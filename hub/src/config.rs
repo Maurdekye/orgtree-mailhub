@@ -15,8 +15,16 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Config {
     pub hub_name: String,
-    /// True when `HUB_NAME` was explicitly configured (false when falling back to hostname).
+    /// `HUB_NAME` holds a name (false: `hub_name` is this machine's, and the server won't start).
+    pub hub_name_given: bool,
+    /// Orgtree passed the computer's name, because its user gave the hub none (`HUB_NAME_FROM=computer`).
+    pub hub_name_from_computer: bool,
+    /// Someone chose the name. Only such a name goes into invite files and delivery facts.
     pub hub_name_explicit: bool,
+    /// `HUB_SLUG`: the hub's short name, as set (`crate::slug`).
+    pub hub_slug: Option<String>,
+    /// `HUB_SLUG_FALLBACK`: the short name when the name gives none (Orgtree sets it).
+    pub hub_slug_fallback: Option<String>,
     pub port: u16,
     pub bind: String,
     pub public: bool,
@@ -224,10 +232,16 @@ impl Config {
             }
         };
         let raw_hub_name = py_strip(get("HUB_NAME").unwrap_or("")).to_string();
-        let hub_name_explicit = !raw_hub_name.is_empty();
+        let hub_name_given = !raw_hub_name.is_empty();
+        let hub_name_from_computer = get("HUB_NAME_FROM").is_some_and(|v| py_strip(v) == "computer");
+        let text = |k: &str| get(k).map(py_strip).filter(|v| !v.is_empty()).map(str::to_string);
         Ok(Config {
-            hub_name: if hub_name_explicit { raw_hub_name } else { hostname() },
-            hub_name_explicit,
+            hub_name: if hub_name_given { raw_hub_name } else { hostname() },
+            hub_name_given,
+            hub_name_from_computer,
+            hub_name_explicit: hub_name_given && !hub_name_from_computer,
+            hub_slug: text("HUB_SLUG"),
+            hub_slug_fallback: text("HUB_SLUG_FALLBACK"),
             port,
             bind: stripped_or("HUB_BIND", "0.0.0.0"),
             public: !py_strip(get("HUB_PUBLIC").unwrap_or("")).is_empty(),
@@ -326,7 +340,7 @@ fn token_reconcile_ms(test_override: Option<&str>) -> u64 {
     5000
 }
 
-/// `socket.gethostname()`: the hub's name when `HUB_NAME` is unset.
+/// `socket.gethostname()`: what the operator commands call the hub when `HUB_NAME` is unset.
 pub fn hostname() -> String {
     #[cfg(windows)]
     {

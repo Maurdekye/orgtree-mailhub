@@ -79,7 +79,7 @@ async fn v2_behaviour() {
 
     // one hub process per database
     let mut vars: std::collections::HashMap<String, String> =
-        [("HUB_DATABASE_URL", url.as_str()), ("HUB_DATA", data.to_str().unwrap())].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        [("HUB_DATABASE_URL", url.as_str()), ("HUB_DATA", data.to_str().unwrap()), ("HUB_NAME", "test-hub")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let cfg = mailhub::Config::from_vars(&vars).unwrap();
     let first_claim = mailhub::db::Db::claim_instance(&cfg).await.expect("the first claim");
     let second = mailhub::db::Db::claim_instance(&cfg).await;

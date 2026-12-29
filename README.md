@@ -213,7 +213,7 @@ positional command-line arguments (passing one exits `2`):
 
 ```sh
 cd orgtree-mailhub
-cp .env.example .env      # then set HUB_DB_PASSWORD (required) and HUB_NAME
+cp .env.example .env      # then set HUB_DB_PASSWORD and HUB_NAME (both required)
 docker compose up -d --build
 ```
 
@@ -234,9 +234,10 @@ docker compose -f compose.yaml -f compose.release.yaml up -d
 - `restart: unless-stopped` gives start-on-boot once the Docker daemon itself
   starts with the machine (Docker Desktop default; `systemctl enable docker`
   on Linux).
-- `HUB_NAME` is the hub's display name — clients discover it on connect and
-  show it beside the address; it also titles the hub's own web UI. Defaults
-  to the container hostname.
+- `HUB_NAME` (required since 2.14.0) is the hub's display name — clients
+  discover it on connect and show it beside the address; it also titles the
+  hub's own web UI. The hub makes its short name from it, the one in feed
+  mentions such as `@feed:star-hub/shop-app`; set another with `HUB_SLUG`.
 - `HUB_RETENTION_DAYS` (default: unset): mail and files are kept until their
   owners delete them. Set a number of days to sweep older mail and files
   hourly, as v1 did (this overrides the kept-until-deleted history).

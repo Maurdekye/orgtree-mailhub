@@ -472,8 +472,9 @@
   K18, K40, K46). `hubtool feed <name> <action> [--flag value]` and the MCP
   tool `hub_feed` take the same argument object (`feeds::parse_cli` maps the
   flags onto it); `sync`, `poll`, `push` and `unpush` are CLI-only. Mentions
-  `@feed:<hex>/<slug>` resolve by K18 (`feeds::resolve_prefix`: a prefix of
-  exactly one hub's id; one hub saved under two URLs is one hub), pinned by
+  `@feed:<hub>/<slug>` resolve by K18 (2.14.0: the hub's short name, with id
+  digits after an underscore when two hubs share it, or the older id form; the
+  rules are `client/src/feed_ref.rs`), pinned by
   `hubtool/tests/feed-mention-fixture.json` (a byte copy of the team's shared
   fixture). Retry keys (`op`, `Idempotency-Key`) live in `feed_ops` until an
   answer arrives; an uncertain failure (transport, stream, a timed-out upload)

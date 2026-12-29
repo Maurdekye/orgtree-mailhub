@@ -60,6 +60,7 @@ mod receiver_routes;
 mod route_history;
 pub mod route_inspection;
 pub mod server;
+pub mod slug;
 pub mod sweep;
 pub mod threads;
 pub mod tokens;

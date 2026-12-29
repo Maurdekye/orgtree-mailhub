@@ -1,0 +1,16 @@
+# Mail hub 2.14.0
+
+> [!IMPORTANT]
+> **Your hub now needs a name.** If `HUB_NAME` isn't set in `.env`, set it before you update, for example `HUB_NAME=star-hub`. Without it, the new version doesn't start. If you also update `compose.yaml`, `docker compose` tells you before it replaces the running hub. The hub inside Orgtree isn't affected: it uses the computer's name when you haven't given it one.
+
+- **Feed mentions show which hub they mean.** They now read `@feed:star-hub/shop-app` instead of `@feed:c4d1e2f3/shop-app`. The hub makes this short name from its name.
+- **You can choose the short name** with `HUB_SLUG`. It stays the same when you rename the hub, and mentions with an earlier short name keep working.
+- **Mentions written until now keep working.**
+- **Two hubs with the same short name:** if you're on both, a mention adds a few characters of the hub's id, such as `@feed:star-hub_c4d1e2/shop-app`.
+- **hubtool** writes and reads the short names, and `--hub` accepts one too.
+
+## Before you update
+
+- **If the hub's name has no Latin letters or digits,** set `HUB_SLUG` too. The hub asks for it otherwise.
+- **You need new versions of Orgtree and Hubchat** to click the new mentions. Older versions show them as plain text.
+- **Going back** to 2.13.0 works without restoring a backup.

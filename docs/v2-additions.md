@@ -2694,3 +2694,30 @@ on a hub that lists `feed_references`, where an older hub would refuse the
 key with 422. A client sends `feeds_view` and `view` only to a hub that lists
 `feed_view`: an older hub ignores `feeds_view` on `sync` and refuses `view` on
 `delivery` with 422.
+
+## The hub's short name (v2.14.0, no schema change)
+
+What feed mentions call the hub: `@feed:star-hub/shop-app` instead of
+`@feed:c4d1e2f3/shop-app`.
+
+- `/healthz` has `slug`, and, for admitted callers, `former_slugs` (at most 10,
+  the latest first). A hub without `slug` is older, and mentions use its id.
+- **Form:** `[a-z0-9]+(-[a-z0-9]+)*`, 1 to 32 characters, never 8 or more
+  characters that are all hex digits: those are the start of a hub's id.
+- **Which one:** `HUB_SLUG` when it is set and valid (an invalid one is logged
+  and ignored); else the one kept in `hub_meta` (`hub_slug`); else one made
+  from `HUB_NAME` (`Café am Markt` gives `cafe-am-markt`, `deadbeef` gives
+  `hub-deadbeef`). A name without a Latin letter or digit gives none: the hub
+  then refuses to start and asks for `HUB_SLUG`.
+- **A new `HUB_NAME` doesn't change it.** The exception is the hub Orgtree runs
+  on a computer whose user gave it no name (`HUB_NAME_FROM=computer`): the
+  first given name replaces the short name made from the computer's name.
+- **`HUB_NAME` is required** for the server. It refuses to start before it
+  touches the database, so a refused upgrade leaves the older hub's schema.
+  `migrate`, `token`, `invite` and the other commands work without it.
+- **Mentions** (contract K18; `client/src/feed_ref.rs`; the shared fixture
+  `hubtool/tests/feed-mention-fixture.json`): the short name; with an
+  underscore and 6 or more digits of the id when two of the writer's hubs have
+  or had it (`star-hub_c4d1e2`); or 8 to 32 digits of the id, the form before
+  2.14.0, which keeps working. The hub itself reads no feed mention.
+- Older apps show a mention with a short name as plain text.

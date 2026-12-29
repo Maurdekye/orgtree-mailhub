@@ -48,6 +48,8 @@ pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
         "ok": true,
         "name": hub.cfg.hub_name,
         "hub_id": hub.hub_id,
+        // v2.14.0: what feed mentions call this hub (docs/v2-additions.md)
+        "slug": hub.slug.slug,
         "secure": secure,
         "retention_days": hub.cfg.retention_days,
         "max_attachment_bytes": limit,
@@ -66,6 +68,9 @@ pub async fn healthz(hub: &Arc<Hub>, req: &mut Req) -> ApiResult {
     });
     let on_door = req.on_door;
     if !redacted {
+        if let Value::Object(o) = &mut health {
+            o.insert("former_slugs".into(), json!(hub.slug.former));
+        }
         super::copies::health(hub, &mut health);
         // A hub whose connections are all in use is busy, not down: it says so
         // soon, without what it would have to count. (The container's health

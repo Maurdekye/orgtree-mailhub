@@ -1415,6 +1415,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "uuid",
  "web-push-native",
  "windows-sys 0.59.0",

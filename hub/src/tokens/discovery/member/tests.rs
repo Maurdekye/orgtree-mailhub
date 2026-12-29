@@ -321,6 +321,7 @@ fn fixture_hub(url: &str) -> Hub {
         cfg,
         db,
         hub_id: INSTANCE.into(),
+        slug: Default::default(),
         route_key: None,
         route_keys: Vec::new(),
         presence: Default::default(),

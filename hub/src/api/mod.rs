@@ -71,6 +71,8 @@ pub struct Hub {
     pub db: Db,
     /// Stable non-secret hub identity UUID persisted in `hub_meta` (`hub_id`, v2.10.0).
     pub hub_id: String,
+    /// The hub's short name and its earlier ones (v2.14.0).
+    pub slug: crate::slug::HubSlug,
     /// The key this hub signs accepted copies with. `None` only in unit-test hubs.
     pub(crate) route_key: Option<crate::route_history::SignerState>,
     pub(crate) route_keys: Vec<crate::route_history::public::Entry>,

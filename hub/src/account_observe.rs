@@ -2503,6 +2503,7 @@ mod tests {
             cfg,
             db,
             hub_id: VALID_HUB_UUID.into(),
+            slug: Default::default(),
             route_key: None,
             route_keys: Vec::new(),
             presence: Default::default(),

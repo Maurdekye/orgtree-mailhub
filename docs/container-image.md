@@ -22,7 +22,7 @@ no Hubchat app.
 | Port 7370 | The full app, including the operator page with **unauthenticated access to all mail**. Publish it only where everyone who can reach it may read all mail (loopback, a trusted tailnet; see [the Trust model](OPERATIONS.md#trust-model-read-before-exposing-anything)); `HUB_BIND` chooses the host interface under compose. |
 | Port 7371 | The API-only public listener, off unless `HUB_PUBLIC=1`; compose maps it to host port `HUB_PUBLIC_HOST_PORT` (default 7378). Expose or tunnel this one, never 7370. |
 | Volume `/data` | Attachment bytes (`blobs/`). The records are in PostgreSQL's own volume. Back up both. |
-| Required env | `HUB_DB_PASSWORD` in `.env` (compose passes it to both services). Optional: `HUB_NAME`, retention, `HUB_WEB_ORIGINS` and the rest in [OPERATIONS.md, Configuration](OPERATIONS.md#configuration). |
+| Required env | `HUB_DB_PASSWORD` (compose passes it to both services) and, since 2.14.0, `HUB_NAME` in `.env`. Optional: `HUB_SLUG`, retention, `HUB_WEB_ORIGINS` and the rest in [OPERATIONS.md, Configuration](OPERATIONS.md#configuration). |
 | Health | `GET /healthz` (`ok`, `version`, `name`); the image's `HEALTHCHECK` runs `orgtree-mailhub healthcheck`. |
 | Upgrade | Back up, `pull`, `up -d` ([Use it](#use-it)); the first start migrates the schema. Going back to an older version means restoring the backup ([OPERATIONS.md, Upgrades](OPERATIONS.md#upgrades)). |
 | Backup | Both volumes, or `pg_dump` plus `blobs/`: [OPERATIONS.md, Backup and restore](OPERATIONS.md#backup-and-restore). |
@@ -54,7 +54,7 @@ With this checkout's compose file (keeps `.env`, ports, volumes and the
 PostgreSQL service exactly as they are):
 
 ```sh
-cp .env.example .env      # first time only: set HUB_DB_PASSWORD (required) and HUB_NAME
+cp .env.example .env      # first time only: set HUB_DB_PASSWORD and HUB_NAME (both required)
 echo HUB_VERSION=2.5.1 >> .env   # optional: pin a release; unset follows latest
 docker compose -f compose.yaml -f compose.release.yaml pull
 docker compose -f compose.yaml -f compose.release.yaml up -d

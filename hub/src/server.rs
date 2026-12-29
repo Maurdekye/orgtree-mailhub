@@ -22,10 +22,13 @@ use crate::{blobs, clock, import, log, sweep};
 /// one-time v1 import, leftover partial uploads.
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
+    crate::slug::require_name(&cfg)?;
     std::fs::create_dir_all(cfg.blob_dir()).with_context(|| format!("could not create {}", cfg.blob_dir().display()))?;
     let db = Db::new(&cfg)?;
+    let slug = crate::slug::read(&cfg, &db).await?;
     let version = db.migrate().await.context("could not prepare the database")?;
     tracing::info!(version, "database schema ready");
+    crate::slug::keep(&db, &slug).await.context("could not keep the hub's short name")?;
     if let Some(report) = import::auto_import(&cfg, &db).await.context("importing the v1 store failed")? {
         log::line(&json!({ "ts": clock::now_iso(), "import_sqlite": report.json }));
     }
@@ -41,6 +44,7 @@ pub async fn prepare(cfg: Config) -> Result<Arc<Hub>> {
         route_keys: crate::route_history::public::receiver(&db, &hub_id).await?,
         db,
         hub_id,
+        slug,
         route_key,
         presence: Presence::default(),
         typing: Default::default(),
@@ -117,6 +121,7 @@ pub fn public_app(hub: Arc<Hub>) -> Router {
 pub async fn serve(cfg: Config) -> Result<()> {
     log::init_stdout();
     log::init_tracing(cfg.verbose);
+    crate::slug::require_name(&cfg)?;
     // presence and wake-ups live in this process: one hub per database
     let _claim = Db::claim_instance(&cfg).await?;
     let hub = prepare(cfg).await?;

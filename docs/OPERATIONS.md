@@ -37,7 +37,9 @@ All configuration is environment variables (compose reads `.env`; see
 
 | variable | default | meaning |
 |---|---|---|
-| `HUB_NAME` | container hostname | display name; clients discover it on connect, and it titles the hub UI |
+| `HUB_NAME` | — (required, v2.14.0) | display name; clients discover it on connect, and it titles the hub UI. Without it the server doesn't start; the hub's own operator commands work without it. With `compose.yaml` it has to be in `.env` for every `docker compose` command, `exec` and `stop` too, as `HUB_DB_PASSWORD` does |
+| `HUB_SLUG` | made from `HUB_NAME` | the hub's short name in feed mentions (`@feed:star-hub/shop-app`; v2.14.0): lowercase letters and digits in groups joined by single hyphens, at most 32 characters, not 8 or more hex digits alone. Made once, at the first start, and then kept in the database, also when `HUB_NAME` changes. Setting it changes the short name; the last 10 earlier ones keep working in mentions. Required when `HUB_NAME` has no Latin letter or digit |
+| `HUB_NAME_FROM`, `HUB_SLUG_FALLBACK` | unset | for Orgtree, which runs its own hub: `computer` says that `HUB_NAME` is the computer's name because the user gave none (it stays out of invite files and delivery facts, and the first given name replaces the short name made from it); the short name when a name gives none |
 | `HUB_PORT` | `7370` | the FULL app: API + the unauthenticated read-only UI |
 | `HUB_DATA` | `/data` | data root: `blobs/` (attachment bytes); a v1 `hub.sqlite3` found here is imported at the first v2 start and kept |
 | `HUB_DATABASE_URL` | — (required, v2) | the hub's PostgreSQL (URL or key=value); tables in schema `mailhub`. Compose sets it to its own `postgres` service |

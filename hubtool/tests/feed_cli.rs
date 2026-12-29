@@ -38,6 +38,49 @@ async fn an_ordinary_png_becomes_the_feeds_picture() {
     scenarios::an_ordinary_png_becomes_the_feeds_picture(bin(), hub.url()).await;
 }
 
+/// The hub's short name (2.14.0) in a mention and in `--hub`, on two hubs that share one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mention_names_its_hub_by_the_short_name() {
+    let (a, b) = (MockHub::start().await, MockHub::start().await);
+    a.set_hub_id("c4d1e2f3-0a1b-4c2d-8e3f-000000000001");
+    b.set_hub_id("7a6b5c4d-3e2f-4a1b-9c0d-000000000002");
+    a.set_hub_slug(Some("star-hub"), &[]);
+    b.set_hub_slug(Some("office"), &["old-office"]);
+    let home = scenarios::home();
+    let (h, u) = (home.path(), a.url());
+    ok(&hubtool(bin(), h, u, &["register", "alice"]).await, "register");
+    ok(&hubtool(bin(), h, u, &["addhub", "alice", b.url()]).await, "addhub");
+    let post = |feed: &'static str, body: &'static str| async move { hubtool(bin(), h, u, &["feed", "alice", "send", "--feed-id", feed, "--body", body, "--create-if-missing"]).await };
+    let bodies = |hub: &MockHub| -> Vec<String> {
+        hub.feed_requests().iter().filter(|r| r.path.ends_with("/send")).map(|r| r.params["body"].as_str().unwrap_or_default().to_string()).collect()
+    };
+
+    ok(&post("@feed:star-hub/build", "one").await, "by short name");
+    ok(&post("@feed:office/build", "two").await, "the other hub");
+    ok(&post("@feed:old-office/build", "three").await, "by an earlier short name");
+    ok(&post("@feed:c4d1e2f3/build", "four").await, "by the id, as before");
+    ok(&hubtool(bin(), h, u, &["feed", "alice", "send", "--hub", "office", "--feed-id", "build", "--body", "five"]).await, "--hub");
+    let r = post("@feed:elsewhere/build", "lost").await;
+    assert!(r.code != 0 && r.out.to_string().contains("not on a hub you're connected to"), "{}", r.out);
+    let r = hubtool(bin(), h, u, &["feed", "alice", "read", "--hub", "elsewhere", "--feed-id", "build"]).await;
+    assert!(r.code != 0 && r.out.to_string().contains("not one of this identity's hubs"), "{}", r.out);
+
+    b.set_hub_slug(Some("star-hub"), &["office"]);
+    let r = post("@feed:star-hub/build", "lost").await;
+    assert!(r.code != 0 && r.out.to_string().contains("matches more than one of your hubs"), "{}", r.out);
+    ok(&post("@feed:star-hub_7a6b5c/build", "six").await, "with id digits");
+    assert_eq!(bodies(&a), ["one", "four"]);
+    assert_eq!(bodies(&b), ["two", "three", "five", "six"]);
+
+    // what the listener writes can be used as it is
+    ok(&hubtool(bin(), h, u, &["register", "bob"]).await, "register bob");
+    ok(&hubtool(bin(), h, u, &["addhub", "bob", b.url()]).await, "addhub bob");
+    ok(&hubtool(bin(), h, u, &["feed", "bob", "subscribe", "--feed-id", "@feed:star-hub_c4d1e2/build"]).await, "subscribe");
+    let l = scenarios::Listener::start(bin(), h, u, "bob");
+    ok(&post("@feed:star-hub_c4d1e2/build", Box::leak("long ".repeat(2000).into_boxed_str())).await, "a long post");
+    l.until(Duration::from_secs(30), |t| t.contains("--feed-id @feed:star-hub_c4d1e2/build"));
+}
+
 /// Mock only (the real hub can't be made to answer `reset` on demand). A6: after a news
 /// `reset` the listener reconciles history for its subscriptions, so a post whose hint the
 /// reset lost still reaches the digest without waiting for the feed's next post.

@@ -30,8 +30,11 @@ services:
       - "${HUB_PUBLIC_BIND:-0.0.0.0}:${HUB_PUBLIC_HOST_PORT:-7378}:7371"
     environment:
       # the hub's NAME — discovered by clients on connect, shown in their UI
-      # and the hub's own header. Defaults to the container hostname if unset.
-      HUB_NAME: ${HUB_NAME:-}
+      # and the hub's own header. Required since v2.14.0.
+      HUB_NAME: ${HUB_NAME:?set HUB_NAME in .env, the name people see for this hub, for example star-hub}
+      # its short name in feed mentions, @feed:star-hub/shop-app (empty: made
+      # from HUB_NAME once, then kept)
+      HUB_SLUG: ${HUB_SLUG:-}
       HUB_RETENTION_DAYS: ${HUB_RETENTION_DAYS:-}
       HUB_ORG_RETENTION_DAYS: ${HUB_ORG_RETENTION_DAYS:-}
       HUB_PUSH_ALLOW: ${HUB_PUSH_ALLOW:-}

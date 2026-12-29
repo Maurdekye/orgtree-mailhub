@@ -976,6 +976,7 @@ fn fixture_hub(url: &str, route_keys: Vec<Entry>) -> Hub {
         cfg,
         db,
         hub_id: INSTANCE.into(),
+        slug: Default::default(),
         route_key: None,
         route_keys,
         presence: Default::default(),

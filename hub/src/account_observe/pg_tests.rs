@@ -643,6 +643,7 @@ impl Fixture {
             cfg,
             db,
             hub_id,
+            slug: Default::default(),
             route_key: None,
             route_keys: Vec::new(),
             presence: Default::default(),
