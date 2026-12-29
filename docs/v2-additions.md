@@ -2736,12 +2736,14 @@ one transaction (`hub/src/restored.rs`; `tests/restored.rs`):
   the hub has them, with a `rev` above any earlier one.
 - **Feeds**: each account gets a `state` hint; deliveries go on. A feed's next
   post number is higher than any before. The numbers left out are counted as
-  withdrawn posts, so `more` and `newer` stay exact, and reading back crosses
-  them in one step. The numbers of posts and changes can have gaps.
+  withdrawn posts, so `more` and `newer` stay exact, and a page goes on
+  across them (its scan budget counts posts, not numbers). The numbers of posts and changes can have gaps.
 - **An address or feed that isn't in the backup** starts behind the same mark
   when it comes (back).
 - Not moved: lockdown revisions (the owner's own count, which only has to be
   the highest), `key_version` and a subscription's `rev`. A client whose `rev`
-  is ahead gets the ordinary 409 and asks again.
+  is ahead gets the ordinary 409 and asks again. Route news positions
+  (`route_update_heads`) need nothing: they are signed with a key made at each
+  hub start, so every start begins them anew.
 
 Without the variable, a cursor ahead of the hub is a `reset`, as before.

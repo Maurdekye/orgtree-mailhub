@@ -135,10 +135,18 @@ pub async fn select(c: &impl GenericClient, feed: &FeedRow, me: &Account, view: 
     let top = ask.boundary.unwrap_or(feed.head + 1).min(feed.head + 1);
     // an unread page needs nothing at or below the read prefix
     let floor = if ask.unread_only { feed.floor.max(state.read_through) } else { feed.floor };
-    // past numbers no post has (left out after a restore, `crate::restored`), which would use up the scan budget
-    let below: Option<i64> = db::query_one(c, "SELECT max(seq) FROM feed_posts WHERE feed_n = $1 AND seq < $2", &[&feed.n, &top]).await?.get(0);
-    let top = top.min(below.map_or(floor, |s| s.max(floor)) + 1);
-    let window_lo = (floor + 1).max(top - SCAN_BUDGET);
+    // the scan budget counts posts, not numbers: some are left out after a restore (`crate::restored`),
+    // and a page that ended among those would neither show the older posts nor count them right
+    let mut window_lo = floor + 1;
+    if top - SCAN_BUDGET > window_lo {
+        let last = db::query_opt(
+            c,
+            &format!("SELECT seq FROM feed_posts WHERE feed_n = $1 AND seq < $2 AND seq > $3 ORDER BY seq DESC OFFSET {} LIMIT 1", SCAN_BUDGET - 1),
+            &[&feed.n, &top, &floor],
+        )
+        .await?;
+        window_lo = last.map_or(window_lo, |r| r.get(0));
+    }
     let allow = view.allow().cloned();
     let limit = ask.limit as i64;
     let rows = if ask.unread_only {

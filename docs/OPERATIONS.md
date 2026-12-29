@@ -432,8 +432,9 @@ docker volume inspect "$VOL" >/dev/null             # errors if it does not exis
   Clients need no action: identities live client-side, and re-registration is
   idempotent (same secret → same fingerprint → same address).
 - **What a restore doesn't bring back or undoes**: messages, posts and files
-  from after the backup are gone from the hub (devices that have them keep
-  them; someone who hadn't received them won't). Messages deleted or unsent
+  from after the backup are gone from the hub. Devices that have the messages
+  keep them; someone who hadn't received them won't. Feed posts disappear from
+  the devices too, once the feed is read again. Messages deleted or unsent
   since then are back. Threads opened since then are gone, and one closed
   since then is open again; Hubchat moves the messages of a gone thread into
   the main conversation. Blocks, lockdown changes and feed subscriptions made

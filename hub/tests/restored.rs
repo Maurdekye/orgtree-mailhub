@@ -238,8 +238,7 @@ async fn after_a_restore_devices_go_on_and_miss_nothing() {
     assert_eq!(new.len(), 3, "{d}");
     assert!(new.iter().all(|s| *s > w.top), "{new:?}");
 
-    // reading back over the numbers that were left out, two at a time, with exact counts; the page
-    // that ends at them is short, as one is that has used up the scan budget
+    // reading back over the numbers that were left out, two at a time, with exact counts
     let mut body = json!({ "feed_id": "build", "limit": 2 });
     let mut pages = Vec::new();
     for _ in 0..10 {
@@ -253,7 +252,7 @@ async fn after_a_restore_devices_go_on_and_miss_nothing() {
     let page = |t: &[&str], more, newer| (t.iter().map(|s| s.to_string()).collect::<Vec<_>>(), more, newer);
     assert_eq!(
         pages,
-        [page(&["new post 2", "new post 3"], 5, None), page(&["new post 1"], 4, Some(2)), page(&["post 4", "post 5"], 2, Some(3)), page(&["post 1", "post 2"], 0, Some(5))],
+        [page(&["new post 2", "new post 3"], 5, None), page(&["post 5", "new post 1"], 3, Some(2)), page(&["post 2", "post 4"], 1, Some(4)), page(&["post 1"], 0, Some(6))],
     );
 
     // a feed the backup doesn't have, and one the numbers of which nobody may use again
@@ -277,6 +276,38 @@ async fn after_a_restore_devices_go_on_and_miss_nothing() {
     let r = feed_read(&h, &w.bob, &op(), json!({ "feed_id": "build" })).await.json();
     assert_eq!((texts(&r), &r["more"]), (vec!["new post 2", "new post 3"], &json!(0)), "{r}");
     drop(h);
+}
+
+/// A page the new posts don't fill goes on with the old ones, across the numbers left out.
+#[tokio::test]
+async fn a_page_without_new_posts_shows_the_old_ones() {
+    let w = world("page").await;
+    let h = hub(&w.backup, &w.data, &[("HUB_RESTORED", "r1")]).await;
+    let read = |body: Value| {
+        let (h, bob) = (h.clone(), w.bob.clone());
+        async move {
+            let r = feed_read(&h, &bob, &op(), body).await;
+            assert_eq!(r.code(), 200, "{}", r.text());
+            r.json()
+        }
+    };
+    // Bob has read the only new post, and none of the old ones
+    let id = post_text(&h, &w.ann, "build", "new").await["post_id"].clone();
+    let r = feed_post(&h, &w.bob, "/api/feeds/mark_read", json!({ "feed_id": "build", "op": op(), "ids": [id] })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let unread = read(json!({ "feed_id": "build", "limit": 2, "unread_only": true })).await;
+    assert_eq!((texts(&unread), &unread["more"], &unread["more_unread"]), (vec!["post 4", "post 5"], &json!(2), &json!(2)), "{unread}");
+
+    // the newest one is from someone Bob blocks
+    let mal = register(&h, "mal").await;
+    post_text(&h, &mal, "build", "hidden").await;
+    block(&h, &w.bob, &mal.0).await;
+    let all = read(json!({ "feed_id": "build", "limit": 3 })).await;
+    assert_eq!((texts(&all), &all["more"]), (vec!["post 4", "post 5", "new"], &json!(2)), "{all}");
+    let r = feed_post(&h, &w.ann, "/api/feeds/remove", json!({ "feed_id": "build", "post_id": all["posts"][2]["id"], "op": op() })).await;
+    assert_eq!(r.code(), 200, "{}", r.text());
+    let old = read(json!({ "feed_id": "build", "limit": 2 })).await;
+    assert_eq!((texts(&old), &old["more"]), (vec!["post 4", "post 5"], &json!(2)), "{old}");
 }
 
 /// The same backup used twice: what was given out after the first restore isn't used again.
