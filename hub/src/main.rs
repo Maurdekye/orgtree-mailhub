@@ -10,6 +10,8 @@
 //!     orgtree-mailhub invite <create|list|revoke> ...
 //!                                             manage hub access invites (v2.10.0)
 //!     orgtree-mailhub feed <command> ...       the operator's feed commands (v2.11.0)
+//!     orgtree-mailhub restored ID             after a restore, for a hub that stays at its version:
+//!                                             what HUB_RESTORED does, without upgrading the database
 //!     orgtree-mailhub healthcheck             exit 0 when the local hub answers /healthz
 //!     orgtree-mailhub version
 
@@ -19,7 +21,7 @@ use std::process::ExitCode;
 use mailhub::{import, server, Config, VERSION};
 
 const USAGE: &str =
-    "usage: orgtree-mailhub [serve | migrate | import-sqlite [PATH] [--merge] | remove-address SLUG... | token <create|list|revoke> | invite <create|list|revoke> | feed <command> | healthcheck | version]";
+    "usage: orgtree-mailhub [serve | migrate | import-sqlite [PATH] [--merge] | remove-address SLUG... | token <create|list|revoke> | invite <create|list|revoke> | feed <command> | restored ID | healthcheck | version]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -108,6 +110,17 @@ fn main() -> ExitCode {
                 for s in &slugs {
                     println!("{s}: {}", if gone.contains(s) { "removed" } else { "not registered" });
                 }
+                Ok(())
+            }
+            "restored" => {
+                // stderr is for the one reason it wasn't done
+                if cfg.verbose {
+                    mailhub::log::init_tracing(true);
+                }
+                let [_, id] = args.as_slice() else { anyhow::bail!("name one restore id\n{USAGE}") };
+                let db = mailhub::db::Db::new(&cfg)?;
+                let moved = mailhub::restored::alone(&cfg, &db, id).await?;
+                println!("{}", if moved { "done" } else { "already done" });
                 Ok(())
             }
             "token" => {

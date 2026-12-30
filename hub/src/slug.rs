@@ -19,7 +19,7 @@ use crate::db::{self, Db};
 pub const MAX: usize = 32;
 /// How many earlier short names a hub remembers.
 const FORMER: usize = 10;
-const KEY: &str = "hub_slug";
+pub(crate) const KEY: &str = "hub_slug";
 
 /// The short name and what is known of it, as `hub_meta` keeps it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

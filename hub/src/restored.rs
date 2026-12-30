@@ -14,6 +14,10 @@
 //! Threads are the exception. What the hub says of them (open, closed, there at all) has to be
 //! what the app believes, or its mail in them is refused. Their positions from before a restore
 //! start over (`threads::news`), and their entries are written again behind the new start.
+//!
+//! `orgtree-mailhub restored ID` does the same without starting the hub or upgrading the
+//! database, for a host that goes back to an older hub. So `move_on` has to work on every schema
+//! from `OLDEST` on: use nothing in it that a later migration added without checking for it.
 
 use anyhow::{bail, Context, Result};
 use deadpool_postgres::GenericClient;
@@ -24,6 +28,8 @@ use crate::db::{self, Db};
 use crate::feeds::counts;
 
 const KEY: &str = "restored";
+/// The oldest schema `move_on` works on.
+const OLDEST: i64 = 37;
 /// How far past a counter's present value it moves at least, should the clock be behind.
 const PAST: i64 = 1 << 20;
 /// Where the seconds of feed post numbers start (2023-11-14): 64 numbers a second stay within
@@ -48,7 +54,40 @@ pub fn parse(v: &str) -> Result<Option<String>> {
 pub async fn run(cfg: &Config, db: &Db) -> Result<bool> {
     let Some(id) = cfg.restored.as_deref() else { return Ok(false) };
     let mut c = db.get().await?;
+    once(c.transaction().await?, id).await
+}
+
+/// `orgtree-mailhub restored ID`: the same for a hub that stays as old as its database is.
+pub async fn alone(cfg: &Config, db: &Db, id: &str) -> Result<bool> {
+    let Some(id) = parse(id)? else { bail!("name the restore: any id not used for this database before") };
+    let _claim = Db::claim_instance(cfg).await?;
+    let mut c = db.get().await?;
     let tx = c.transaction().await?;
+    let there: bool = db::query_one(&tx, "SELECT to_regclass('hub_meta') IS NOT NULL", &[]).await?.get(0);
+    if !there {
+        bail!("this database holds no mail hub");
+    }
+    let r = db::query_one(
+        &tx,
+        "SELECT COALESCE((SELECT (v #>> '{}')::bigint FROM hub_meta WHERE k = 'schema_version'), 0),
+                EXISTS (SELECT 1 FROM hub_meta WHERE k = $1)",
+        &[&crate::slug::KEY],
+    )
+    .await?;
+    let (schema, by_2_14): (i64, bool) = (r.get(0), r.get(1));
+    if schema > db::latest_schema() {
+        bail!("the database schema is version {schema}, newer than this hub understands ({}); use a newer hub", db::latest_schema());
+    }
+    // A hub before 2.14.0 can't go on from moved counters: it stops showing the older posts of a
+    // feed, and starts an address or feed that comes back at 1. It has schema 37 as well, but only
+    // from 2.14.0 on does a hub keep its short name.
+    if schema < OLDEST || !by_2_14 {
+        bail!("this database is from a hub older than 2.14.0, which can't go on from a restore");
+    }
+    once(tx, &id).await
+}
+
+async fn once(tx: deadpool_postgres::Transaction<'_>, id: &str) -> Result<bool> {
     let done = db::query_opt(&tx, "SELECT v FROM hub_meta WHERE k = $1", &[&KEY]).await?.map(|r| r.get::<_, Value>(0));
     if done.is_some_and(|v| v["id"] == id) {
         return Ok(false);
@@ -56,7 +95,7 @@ pub async fn run(cfg: &Config, db: &Db) -> Result<bool> {
     let now = crate::clock::now();
     move_on(&tx, id, now.timestamp_millis()).await.context("could not move the counters on after a restore")?;
     tx.commit().await?;
-    tracing::info!(restore = id, "first start after a restore: every counter was moved past what the hub gave out before");
+    tracing::info!(restore = id, "after a restore: every counter was moved past what the hub gave out before");
     Ok(true)
 }
 

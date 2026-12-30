@@ -335,3 +335,67 @@ async fn a_second_restore_of_the_same_backup() {
     let sent = post_text(&h, &w.ann, "build", "second").await;
     assert!(sent["seq"].as_str().unwrap().parse::<u64>().unwrap() > top);
 }
+
+/// `orgtree-mailhub restored ...` on the database `url`: its exit code, stdout and stderr.
+fn command(url: &str, args: &[&str]) -> (Option<i32>, String, String) {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_orgtree-mailhub"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("HUB_")) {
+        c.env_remove(k);
+    }
+    let o = c.arg("restored").args(args).env("HUB_DATABASE_URL", url).output().unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    (o.status.code(), text(&o.stdout), text(&o.stderr))
+}
+
+/// The step by itself (`orgtree-mailhub restored ID`), for a host that goes back to an older hub.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_does_it_for_a_hub_that_never_sets_it() {
+    let w = world("command").await;
+    let db = sql_client(&w.backup).await;
+    let meta = || async {
+        let r = db.query_one("SELECT jsonb_object_agg(k, v), (SELECT max(seq) FROM mailbox_heads) FROM hub_meta", &[]).await.unwrap();
+        (r.get::<_, Value>(0), r.get::<_, i64>(1))
+    };
+    let before = meta().await;
+
+    // refused, with nothing changed: no id, a running hub, a hub before 2.14.0, a newer schema
+    let refused = |args: &[&str], why: &str| {
+        let (code, out, err) = command(&w.backup, args);
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+        assert!(err.contains(why), "{err}");
+    };
+    refused(&[], "name one restore id");
+    refused(&["two words"], "without spaces");
+    let cfg = mailhub::Config::from_vars(&[("HUB_DATABASE_URL".to_string(), w.backup.clone())].into_iter().collect()).unwrap();
+    let running = mailhub::db::Db::claim_instance(&cfg).await.unwrap();
+    refused(&["r1"], "already serving");
+    drop(running);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    db.batch_execute("UPDATE hub_meta SET k = 'x' WHERE k = 'hub_slug'").await.unwrap();
+    refused(&["r1"], "older than 2.14.0");
+    db.batch_execute("UPDATE hub_meta SET k = 'hub_slug' WHERE k = 'x'; UPDATE hub_meta SET v = '9999' WHERE k = 'schema_version'").await.unwrap();
+    refused(&["r1"], "newer than this hub understands");
+    db.execute("UPDATE hub_meta SET v = $1 WHERE k = 'schema_version'", &[&before.0["schema_version"]]).await.unwrap();
+    assert_eq!(meta().await, before);
+    let (code, _, err) = command(&w.pg.fresh_db("nothing").await, &["r1"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("holds no mail hub"), "{err}");
+
+    // done, once
+    assert_eq!(command(&w.backup, &["r1"]), (Some(0), "done".into(), String::new()));
+    let after = meta().await;
+    assert_eq!((&after.0["restored"]["id"], &after.0["schema_version"]), (&json!("r1"), &before.0["schema_version"]));
+    assert!(after.1 > before.1 + 1_000_000, "{before:?} {after:?}");
+    assert_eq!(command(&w.backup, &["r1"]), (Some(0), "already done".into(), String::new()));
+    assert_eq!(meta().await, after);
+
+    // a hub that knows nothing of the restore: devices go on
+    let h = hub(&w.backup, &w.data, &[]).await;
+    let mut bob = w.bob_now.clone();
+    let heard = bob.sync(&h, &w.bob).await;
+    assert_eq!((heard.resets, heard.mail.len()), (vec!["threads"], 0));
+    mail(&h, &w.ann, &w.bob, "new").await;
+    assert_eq!(bob.sync(&h, &w.bob).await.mail, ["new"]);
+    let sent = post_text(&h, &w.ann, "build", "new post").await;
+    assert!(sent["seq"].as_str().unwrap().parse::<u64>().unwrap() > w.top, "{sent}");
+}

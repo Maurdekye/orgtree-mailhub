@@ -2747,3 +2747,15 @@ one transaction (`hub/src/restored.rs`; `tests/restored.rs`):
   hub start, so every start begins them anew.
 
 Without the variable, a cursor ahead of the hub is a `reset`, as before.
+
+**`orgtree-mailhub restored ID`** (after 2.14.0) does the same step by itself,
+once per id: no migration, no server. It is for a host that goes back to an
+older hub, which gets a database from before the upgrade and never sets
+`HUB_RESTORED`. It prints `done` or `already done` and exits with 0. Otherwise
+it exits with 1, says why on stderr and changes nothing:
+
+- a hub is running on the database;
+- the database is from a hub older than 2.14.0. Such a hub can't go on from
+  moved counters: it no longer shows the older posts of a feed, and starts an
+  address or feed that comes back at 1, behind its devices;
+- the schema is newer than the command's own.
