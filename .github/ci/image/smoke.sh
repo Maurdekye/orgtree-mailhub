@@ -32,8 +32,9 @@ echo "platform: $arch"
 docker network create "$id" >/dev/null
 docker run -d --name "$id-db" --network "$id" -v "$id-pg:/var/lib/postgresql" \
   -e POSTGRES_USER=mailhub -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=mailhub postgres:18 >/dev/null
-for _ in $(seq 60); do docker exec "$id-db" pg_isready -U mailhub -d mailhub >/dev/null 2>&1 && break; sleep 1; done
-docker exec "$id-db" pg_isready -U mailhub -d mailhub >/dev/null || fail "PostgreSQL did not start"
+# over TCP: while it sets up its folder, PostgreSQL answers on its socket only, then restarts
+for _ in $(seq 60); do docker exec "$id-db" pg_isready -h 127.0.0.1 -U mailhub -d mailhub >/dev/null 2>&1 && break; sleep 1; done
+docker exec "$id-db" pg_isready -h 127.0.0.1 -U mailhub -d mailhub >/dev/null || fail "PostgreSQL did not start"
 
 docker run -d --name "$id-hub" "${plat[@]}" --network "$id" -v "$id-data:/data" -p 127.0.0.1::7370 \
   --health-interval 2s --health-start-period 0s \
