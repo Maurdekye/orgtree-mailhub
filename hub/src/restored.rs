@@ -54,7 +54,8 @@ pub fn parse(v: &str) -> Result<Option<String>> {
 pub async fn run(cfg: &Config, db: &Db) -> Result<bool> {
     let Some(id) = cfg.restored.as_deref() else { return Ok(false) };
     let mut c = db.get().await?;
-    once(c.transaction().await?, id).await
+    let tx = c.transaction().await?;
+    once(tx, id).await
 }
 
 /// `orgtree-mailhub restored ID`: the same for a hub that stays as old as its database is.
