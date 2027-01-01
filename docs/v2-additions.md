@@ -2748,7 +2748,7 @@ one transaction (`hub/src/restored.rs`; `tests/restored.rs`):
 
 Without the variable, a cursor ahead of the hub is a `reset`, as before.
 
-**`orgtree-mailhub restored ID`** (after 2.14.0) does the same step by itself,
+**`orgtree-mailhub restored ID`** (v2.14.1) does the same step by itself,
 once per id: no migration, no server. It is for a host that goes back to an
 older hub, which gets a database from before the upgrade and never sets
 `HUB_RESTORED`. It prints `done` or `already done` and exits with 0. Otherwise
